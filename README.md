@@ -5,10 +5,13 @@ A lightweight, embeddable C SDK for unified access to multiple AI model provider
 
 ## Features
 
+- **Multi-provider** — OpenAI Chat, Anthropic Messages, Gemini generateContent
 - **Unified Chat API** — single `cm_chat()` / `cm_chat_stream()` for all providers
-- **Streaming (SSE)** — incremental event callbacks: `TEXT_DELTA`, `USAGE`, `FINISH`
-- **Tool calling** — unified tool definitions mapped to provider-native formats
-- **Endpoint/Model registry** — configure multiple providers, route by model ID
+- **Streaming (SSE)** — incremental event callbacks: `TEXT_DELTA`, `TOOL_CALL_*`, `USAGE`, `FINISH`
+- **Tool calling** — unified tool definitions + streaming tool-call assembly (up to 16 parallel calls)
+- **Embedding & Rerank** — `cm_embed()` / `cm_rerank()` via OpenAI-compatible endpoints
+- **Async mode** — `cm_chat_async()` + `cm_client_poll()` with curl-multi for concurrent requests
+- **Endpoint/Model registry** — configure multiple providers, route by model ID and protocol
 - **Retry with backoff** — automatic exponential backoff on transient errors
 - **Cancellation** — cooperative cancel tokens for long-running requests
 - **Clean error model** — structured `cm_error_t` with HTTP status, retry hints
@@ -96,16 +99,17 @@ ctest --test-dir build --output-on-failure
 Application
     │
     ▼
-Public API (cmod.h): cm_client_t, cm_chat(), cm_chat_stream()
+Public API (cmod.h): cm_chat(), cm_chat_stream(), cm_chat_async(),
+                     cm_embed(), cm_rerank()
     │
     ▼
-Core: endpoint/model registry, retry, cancel, error model
+Core: endpoint/model registry, retry backoff, cancel, async (curl-multi)
     │
     ▼
-Provider adapters: OpenAI Chat (sync + SSE stream)
-    │
+Provider adapters: OpenAI Chat | Anthropic Messages | Gemini generateContent
+    │                     (+ embeddings, rerank, SSE tool-call assembly)
     ▼
-Transport: libcurl HTTP (buffered + streaming)
+Transport: libcurl HTTP (buffered + streaming + multi)
 ```
 
 ## Project Layout
@@ -115,13 +119,13 @@ cmod/
 ├─ CMakeLists.txt
 ├─ include/cmod/       # Public headers
 ├─ src/
-│  ├─ core/            # client, config, error, request, response, tool
-│  ├─ providers/       # OpenAI Chat adapter
-│  ├─ transport/       # libcurl HTTP
-│  └─ stream/          # SSE parser, cancel token, stream events
-├─ tests/              # Unit tests (CTest)
+│  ├─ core/            # client, config, error, request, response, tool, embed, async
+│  ├─ providers/       # OpenAI (chat/embed), Anthropic, Gemini adapters
+│  ├─ transport/       # libcurl HTTP (buffered + streaming)
+│  └─ stream/          # SSE parser, cancel token, tool assembly
+├─ tests/              # 13 unit tests (CTest)
 ├─ examples/           # basic_chat, stream_chat
-└─ third_party/yyjson/ # Header-only JSON library
+└─ third_party/yyjson/ # JSON library (header + impl)
 ```
 
 ## Dependencies
