@@ -4,77 +4,181 @@
  *
  * Encodes unified cm_chat_request_t to OpenAI-compatible JSON
  * and decodes responses back to cm_chat_response_t.
+ *
+ * JSON encoding/decoding is done manually to avoid a hard dependency
+ * on yyjson's non-inline symbols (this build ships yyjson.h only).
  */
 
-#include "cmod/cm_types.h"
-#include "cmod/cm_types.h"
+#define _GNU_SOURCE
+#include "cmod/cm_provider.h"
 #include "cmod/cm_error.h"
-#include "cmod/cm_request.h"
-#include "cmod/cm_response.h"
 #include "cmod/cm_transport.h"
-#include <yyjson.h>
 #include <stdlib.h>
 #include <string.h>
+#include <stdio.h>
 
 #define OPENAI_CHAT_PATH "/chat/completions"
 
-/* Helper to build JSON body */
-char* build_json_body(const cm_chat_request_t* req) {
-    yyjson_mut_doc* doc = yyjson_mut_new();
-    yyjson_mut_val* root = yyjson_mut_obj(doc);
-    yyjson_mut_set_root(doc, root);
+/* Escape a JSON string into dst. Returns bytes written (excluding NUL). */
+static size_t json_escape(const char* src, size_t len, char* dst, size_t dst_size) {
+    size_t pos = 0;
+    for (size_t i = 0; i < len && pos + 1 < dst_size; ++i) {
+        unsigned char c = (unsigned char)src[i];
+        switch (c) {
+            case '"':  if (pos + 2 < dst_size) { dst[pos++]='\\'; dst[pos++]='"'; } break;
+            case '\\': if (pos + 2 < dst_size) { dst[pos++]='\\'; dst[pos++]='\\'; } break;
+            case '\n': if (pos + 2 < dst_size) { dst[pos++]='\\'; dst[pos++]='n'; } break;
+            case '\r': if (pos + 2 < dst_size) { dst[pos++]='\\'; dst[pos++]='r'; } break;
+            case '\t': if (pos + 2 < dst_size) { dst[pos++]='\\'; dst[pos++]='t'; } break;
+            default:
+                if (c < 0x20) {
+                    if (pos + 6 < dst_size) {
+                        pos += snprintf(dst + pos, dst_size - pos, "\\u%04x", c);
+                    }
+                } else {
+                    dst[pos++] = (char)c;
+                }
+                break;
+        }
+    }
+    dst[pos] = '\0';
+    return pos;
+}
 
-    /* model */
-    yyjson_mut_set(root, "model", yyjson_mut_str(doc, req->model_id.data));
+/* Find the start of a JSON string value after a key like "content":" */
+static const char* find_json_string_value(const char* json, const char* key) {
+    const char* p = strstr(json, key);
+    if (!p) return NULL;
+    p += strlen(key);
+    /* Skip whitespace and colon */
+    while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++;
+    if (*p != ':') return NULL;
+    p++;
+    while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++;
+    if (*p != '"') return NULL;
+    p++; /* skip opening quote */
+    return p;
+}
 
-    /* messages */
-    yyjson_mut_val* msgs = yyjson_mut_arr(doc);
-    yyjson_mut_set(root, "messages", msgs);
+/* Copy a JSON string value (until unescaped quote) into out buffer.
+   Returns length, or -1 on truncation. */
+static int copy_json_string(const char* p, char* out, size_t out_size) {
+    size_t pos = 0;
+    while (*p && *p != '"' && pos + 1 < out_size) {
+        if (*p == '\\' && *(p+1)) {
+            p++; /* skip backslash */
+            switch (*p) {
+                case '"': out[pos++]='"'; break;
+                case '\\': out[pos++]='\\'; break;
+                case '/': out[pos++]='/'; break;
+                case 'b': out[pos++]='\b'; break;
+                case 'f': out[pos++]='\f'; break;
+                case 'n': out[pos++]='\n'; break;
+                case 'r': out[pos++]='\r'; break;
+                case 't': out[pos++]='\t'; break;
+                default: out[pos++]=*p; break;
+            }
+        } else {
+            out[pos++] = *p;
+        }
+        p++;
+    }
+    out[pos] = '\0';
+    return *p == '"' ? (int)pos : -1;
+}
+
+/* Helper to build JSON body manually. */
+static char* build_json_body(const cm_chat_request_t* req) {
+    size_t cap = 8192;
+    char* buf = (char*)malloc(cap);
+    if (!buf) return NULL;
+
+    size_t pos = 0;
+    int n;
+
+    n = snprintf(buf + pos, cap - pos, "{\"model\":\"");
+    if (n < 0 || (size_t)n >= cap - pos) goto fail;
+    pos += (size_t)n;
+
+    {
+        char esc[1024];
+        size_t elen = json_escape(req->model_id.data, req->model_id.len, esc, sizeof(esc));
+        if (elen + pos >= cap) goto fail;
+        memcpy(buf + pos, esc, elen);
+        pos += elen;
+    }
+
+    n = snprintf(buf + pos, cap - pos, "\",\"messages\":[");
+    if (n < 0 || (size_t)n >= cap - pos) goto fail;
+    pos += (size_t)n;
 
     for (size_t i = 0; i < req->message_count; ++i) {
         const cm_message_t* m = &req->messages[i];
-        yyjson_mut_val* item = yyjson_mut_obj(doc);
+        if (i > 0) {
+            if (pos + 1 >= cap) goto fail;
+            buf[pos++] = ',';
+        }
+        n = snprintf(buf + pos, cap - pos, "{\"role\":\"");
+        if (n < 0 || (size_t)n >= cap - pos) goto fail;
+        pos += (size_t)n;
+
         const char* role_str = "user";
         switch (m->role) {
             case CM_ROLE_SYSTEM: role_str = "system"; break;
             case CM_ROLE_USER: role_str = "user"; break;
             case CM_ROLE_ASSISTANT: role_str = "assistant"; break;
+            case CM_ROLE_DEVELOPER: role_str = "developer"; break;
+            case CM_ROLE_TOOL: role_str = "tool"; break;
             default: role_str = "user"; break;
         }
-        yyjson_mut_set(item, "role", yyjson_mut_str(doc, role_str));
+        size_t rlen = strlen(role_str);
+        if (rlen + pos >= cap) goto fail;
+        memcpy(buf + pos, role_str, rlen);
+        pos += rlen;
 
-        /* Concatenate all text parts */
-        char content[4096] = {0};
-        size_t pos = 0;
-        for (size_t j = 0; j < m->part_count && pos < sizeof(content)-1; ++j) {
+        n = snprintf(buf + pos, cap - pos, "\",\"content\":\"");
+        if (n < 0 || (size_t)n >= cap - pos) goto fail;
+        pos += (size_t)n;
+
+        for (size_t j = 0; j < m->part_count; ++j) {
             if (m->parts[j].type == CM_PART_TEXT) {
-                size_t len = m->parts[j].as.text.len;
-                if (pos + len < sizeof(content)) {
-                    memcpy(content + pos, m->parts[j].as.text.data, len);
-                    pos += len;
-                }
+                char esc[2048];
+                size_t elen = json_escape(m->parts[j].as.text.data, m->parts[j].as.text.len, esc, sizeof(esc));
+                if (elen + pos >= cap) goto fail;
+                memcpy(buf + pos, esc, elen);
+                pos += elen;
             }
         }
-        yyjson_mut_set(item, "content", yyjson_mut_str(doc, content));
-        yyjson_mut_arr_push(msgs, item);
+
+        if (pos + 2 >= cap) goto fail;
+        buf[pos++] = '"';
+        buf[pos++] = '}';
     }
 
-    /* temperature */
+    n = snprintf(buf + pos, cap - pos, "],\"stream\":false");
+    if (n < 0 || (size_t)n >= cap - pos) goto fail;
+    pos += (size_t)n;
+
     if (req->options.has_temperature) {
-        yyjson_mut_set(root, "temperature", req->options.temperature);
+        n = snprintf(buf + pos, cap - pos, ",\"temperature\":%g", req->options.temperature);
+        if (n < 0 || (size_t)n >= cap - pos) goto fail;
+        pos += (size_t)n;
     }
 
-    /* stream */
-    yyjson_mut_set(root, "stream", yyjson_mut_bool(doc, req->stream != 0));
+    if (pos + 1 >= cap) goto fail;
+    buf[pos++] = '}';
+    buf[pos] = '\0';
 
-    char* json = yyjson_mut_write(doc, NULL);
-    yyjson_mut_free(doc);
-    return json;
+    return buf;
+
+fail:
+    free(buf);
+    return NULL;
 }
 
-/* Encode auth header and request */
 int openai_http_chat(
     cm_http_client_t* http,
+    const char* base_url,
     const char* api_key,
     const char* model,
     const cm_message_t* messages,
@@ -82,31 +186,40 @@ int openai_http_chat(
     cm_chat_response_t** resp,
     cm_error_t* error
 ) {
-    cm_str_view_t model_id = cm_str_from_cstr(model);
     cm_chat_request_t req = {0};
-    req.model_id = model_id;
+    req.struct_size = sizeof(cm_chat_request_t);
+    req.model_id = cm_str_from_cstr(model);
     req.messages = (cm_message_t*)messages;
     req.message_count = msg_count;
     req.stream = 0;
+    req.tool_choice = CM_TOOL_CHOICE_AUTO;
+    cm_generation_options_init(&req.options);
 
     char* json = build_json_body(&req);
     if (!json) {
-        error->code = CM_ERR_NOMEM;
+        if (error) error->code = CM_ERR_NOMEM;
         return CM_ERR_NOMEM;
     }
 
-    /* Build auth header */
     char auth[512];
     snprintf(auth, sizeof(auth), "Authorization: Bearer %s", api_key);
 
     const char* hdrs[] = { auth, "Content-Type: application/json", NULL };
 
+    char url[512];
+    int n = snprintf(url, sizeof(url), "%s%s", base_url, OPENAI_CHAT_PATH);
+    if (n < 0 || (size_t)n >= sizeof(url)) {
+        free(json);
+        if (error) error->code = CM_ERR_INVALID_ARG;
+        return CM_ERR_INVALID_ARG;
+    }
+
     cm_http_response_t http_resp = {0};
     int rc = cm_http_post(
         http,
-        CM_STR_LIT("https://api.openai.com/v1/chat/completions"),
+        cm_str_from_cstr(url),
         CM_STR_LIT("application/json"),
-        CM_STR_LIT(json),
+        cm_str_from_cstr(json),
         hdrs, 2,
         &http_resp,
         30000
@@ -115,59 +228,142 @@ int openai_http_chat(
     free(json);
 
     if (rc != CM_OK) {
-        error->code = rc;
+        if (error) error->code = rc;
         return rc;
     }
 
     if (http_resp.status_code != 200) {
-        error->code = CM_ERR_HTTP;
-        error->http_status = http_resp.status_code;
+        if (error) {
+            error->code = CM_ERR_HTTP;
+            error->http_status = http_resp.status_code;
+        }
         cm_http_response_free(&http_resp);
         return CM_ERR_HTTP;
     }
 
-    /* Decode response (simplified) */
-    yyjson_read_err rerr;
-    yyjson_doc* doc = yyjson_read(http_resp.body, 0, &rerr);
-    if (!doc) {
-        cm_http_response_free(&http_resp);
-        error->code = CM_ERR_PROVIDER;
-        return CM_ERR_PROVIDER;
-    }
+    /* Manual JSON decode of the response body */
+    const char* body = http_resp.body;
 
-    *resp = calloc(1, sizeof(cm_chat_response_t));
-    if (!*resp) {
-        yyjson_doc_free(doc);
+    cm_chat_response_t* r = (cm_chat_response_t*)calloc(1, sizeof(*r));
+    if (!r) {
         cm_http_response_free(&http_resp);
-        error->code = CM_ERR_NOMEM;
+        if (error) error->code = CM_ERR_NOMEM;
         return CM_ERR_NOMEM;
     }
 
-    yyjson_val* root = yyjson_doc_root(doc);
-    yyjson_val* id_val = yyjson_obj_get(root, "id");
-    if (id_val && yyjson_is_str(id_val)) {
-        (*resp)->id = strdup(yyjson_str(id_val));
+    /* id */
+    const char* p = find_json_string_value(body, "\"id\"");
+    if (p) {
+        char tmp[256];
+        if (copy_json_string(p, tmp, sizeof(tmp)) >= 0) {
+            r->id = strdup(tmp);
+        }
     }
 
-    yyjson_val* choices = yyjson_obj_get(root, "choices");
-    if (yyjson_is_arr(choices)) {
-        size_t n = yyjson_arr_size(choices);
-        (*resp)->choices = calloc(n, sizeof(cm_message_t));
-        (*resp)->choices_count = n;
-        for (size_t i = 0; i < n; ++i) {
-            yyjson_val* choice = yyjson_arr_get(choices, i);
-            yyjson_val* msg = yyjson_obj_get(choice, "message");
-            if (yyjson_is_obj(msg)) {
-                yyjson_val* txt = yyjson_obj_get(msg, "content");
-                if (yyjson_is_str(txt)) {
-                    (*resp)->choices[i].content = strdup(yyjson_str(txt));
-                    (*resp)->choices[i].role = CM_ROLE_ASSISTANT;
+    /* model */
+    p = find_json_string_value(body, "\"model\"");
+    if (p) {
+        char tmp[256];
+        if (copy_json_string(p, tmp, sizeof(tmp)) >= 0) {
+            r->model = strdup(tmp);
+        }
+    }
+
+    /* created */
+    const char* cp = strstr(body, "\"created\"");
+    if (cp) {
+        cp += strlen("\"created\"");
+        while (*cp == ' ' || *cp == '\t' || *cp == '\n' || *cp == '\r') cp++;
+        if (*cp == ':') cp++;
+        while (*cp == ' ' || *cp == '\t' || *cp == '\n' || *cp == '\r') cp++;
+        r->created = atoi(cp);
+    }
+
+    /* choices */
+    const char* choices = strstr(body, "\"choices\"");
+    if (choices) {
+        choices = strchr(choices, '[');
+        if (choices) {
+            size_t nn = 0;
+            const char* q = choices;
+            while (*q) {
+                if (*q == '{') nn++;
+                if (*q == ']') break;
+                q++;
+            }
+            r->choices = (cm_message_t*)calloc(nn, sizeof(cm_message_t));
+            r->choices_count = nn;
+
+            q = choices;
+            size_t ci = 0;
+            while (*q && ci < nn) {
+                if (*q == '{') {
+                    /* Find message object */
+                    const char* msg = strstr(q, "\"message\"");
+                    if (msg) {
+                        msg = strchr(msg, '{');
+                        if (msg) {
+                            cm_message_t* cm = &r->choices[ci];
+                            cm->struct_size = sizeof(cm_message_t);
+                            cm->role = CM_ROLE_ASSISTANT;
+
+                            const char* content_p = find_json_string_value(msg, "\"content\"");
+                            if (content_p) {
+                                char tmp[4096];
+                                if (copy_json_string(content_p, tmp, sizeof(tmp)) >= 0) {
+                                    cm_content_part_t* part = (cm_content_part_t*)calloc(1, sizeof(cm_content_part_t));
+                                    if (part) {
+                                        part->struct_size = sizeof(cm_content_part_t);
+                                        part->type = CM_PART_TEXT;
+                                        part->as.text.data = strdup(tmp);
+                                        part->as.text.len = strlen(tmp);
+                                        cm->parts = part;
+                                        cm->part_count = 1;
+                                    }
+                                }
+                            }
+                            ci++;
+                        }
+                    }
                 }
+                q++;
             }
         }
     }
 
-    yyjson_doc_free(doc);
+    /* usage */
+    const char* usage = strstr(body, "\"usage\"");
+    if (usage) {
+        const char* pt = strstr(usage, "\"prompt_tokens\"");
+        if (pt) {
+            pt += strlen("\"prompt_tokens\"");
+            while (*pt == ' ' || *pt == '\t' || *pt == '\n' || *pt == '\r') pt++;
+            if (*pt == ':') pt++;
+            while (*pt == ' ' || *pt == '\t' || *pt == '\n' || *pt == '\r') pt++;
+            r->usage.prompt_tokens = (uint64_t)atoi(pt);
+            r->usage.available = true;
+        }
+        const char* ct = strstr(usage, "\"completion_tokens\"");
+        if (ct) {
+            ct += strlen("\"completion_tokens\"");
+            while (*ct == ' ' || *ct == '\t' || *ct == '\n' || *ct == '\r') ct++;
+            if (*ct == ':') ct++;
+            while (*ct == ' ' || *ct == '\t' || *ct == '\n' || *ct == '\r') ct++;
+            r->usage.completion_tokens = (uint64_t)atoi(ct);
+        }
+        const char* tt = strstr(usage, "\"total_tokens\"");
+        if (tt) {
+            tt += strlen("\"total_tokens\"");
+            while (*tt == ' ' || *tt == '\t' || *tt == '\n' || *tt == '\r') tt++;
+            if (*tt == ':') tt++;
+            while (*tt == ' ' || *tt == '\t' || *tt == '\n' || *tt == '\r') tt++;
+            r->usage.total_tokens = (uint64_t)atoi(tt);
+        }
+    }
+
     cm_http_response_free(&http_resp);
+
+    *resp = r;
+    if (error) error->code = CM_OK;
     return CM_OK;
 }
