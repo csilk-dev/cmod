@@ -337,11 +337,6 @@ static void parse_tool_calls(const char* json, cm_tool_assembler_t* asm,
 }
 
 /* Parse one SSE data payload (OpenAI chat completion chunk) and emit events. */
-static void parse_sse_data(const char* data, size_t len, cm_event_callback_fn cb, void* userdata) {
-    parse_sse_data_ex(data, len, cb, userdata, NULL);
-}
-
-/* Extended version with tool assembler. */
 static void parse_sse_data_ex(const char* data, size_t len, cm_event_callback_fn cb, void* userdata,
                               cm_tool_assembler_t* asm) {
     if (!data || len == 0) return;
