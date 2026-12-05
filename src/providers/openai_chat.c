@@ -13,6 +13,7 @@
 #include "cmod/cm_provider.h"
 #include "cmod/cm_error.h"
 #include "cmod/cm_transport.h"
+#include "cmod/cm_sse_parser.h"
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
@@ -165,6 +166,19 @@ static char* build_json_body(const cm_chat_request_t* req) {
         pos += (size_t)n;
     }
 
+    if (req->stream) {
+        /* Replace the trailing "stream":false with true */
+        const char* sf = "\"stream\":false";
+        const char* st = "\"stream\":true";
+        char* found = strstr(buf, sf);
+        if (found) {
+            memmove(found + strlen(st), found + strlen(sf),
+                    pos - (size_t)(found + strlen(sf) - buf) + 1);
+            memcpy(found, st, strlen(st));
+            pos = pos - strlen(sf) + strlen(st);
+        }
+    }
+
     if (pos + 1 >= cap) goto fail;
     buf[pos++] = '}';
     buf[pos] = '\0';
@@ -174,6 +188,85 @@ static char* build_json_body(const cm_chat_request_t* req) {
 fail:
     free(buf);
     return NULL;
+}
+
+/* Extract a JSON string field value (after "key":") into out.
+   Returns length, -1 if not found or truncated. */
+static int extract_json_str(const char* json, const char* key, char* out, size_t out_size) {
+    const char* p = find_json_string_value(json, key);
+    if (!p) return -1;
+    return copy_json_string(p, out, out_size);
+}
+
+/* Extract a numeric field (after "key":) as long long. Returns 1 if found. */
+static int extract_json_num(const char* json, const char* key, long long* out) {
+    const char* p = strstr(json, key);
+    if (!p) return 0;
+    p += strlen(key);
+    while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++;
+    if (*p != ':') return 0;
+    p++;
+    while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++;
+    *out = atoll(p);
+    return 1;
+}
+
+/* Parse one SSE data payload (OpenAI chat completion chunk) and emit events. */
+static void parse_sse_data(const char* data, size_t len, cm_event_callback_fn cb, void* userdata) {
+    if (!data || len == 0) return;
+    if (len == 6 && memcmp(data, "[DONE]", 6) == 0) return; /* handled by caller as FINISH */
+
+    /* Make a NUL-terminated copy for strstr-based parsing */
+    char* json = (char*)malloc(len + 1);
+    if (!json) return;
+    memcpy(json, data, len);
+    json[len] = '\0';
+
+    /* Extract delta content */
+    const char* delta = strstr(json, "\"delta\"");
+    if (delta) {
+        char content[4096];
+        if (extract_json_str(delta, "\"content\"", content, sizeof(content)) > 0) {
+            cm_event_t ev = {0};
+            ev.type = CM_EVENT_TEXT_DELTA;
+            ev.as.text.data = content;
+            ev.as.text.len = strlen(content);
+            if (cb) cb(&ev, userdata);
+        }
+    }
+
+    /* Extract finish_reason */
+    char finish[64];
+    if (extract_json_str(json, "\"finish_reason\"", finish, sizeof(finish)) > 0) {
+        cm_event_t ev = {0};
+        ev.type = CM_EVENT_FINISH;
+        if (strcmp(finish, "stop") == 0) ev.as.finish.reason = CM_FINISH_STOP;
+        else if (strcmp(finish, "length") == 0) ev.as.finish.reason = CM_FINISH_LENGTH;
+        else if (strcmp(finish, "tool_calls") == 0) ev.as.finish.reason = CM_FINISH_TOOL_CALL;
+        else if (strcmp(finish, "content_filter") == 0) ev.as.finish.reason = CM_FINISH_CONTENT_FILTER;
+        else ev.as.finish.reason = CM_FINISH_UNKNOWN;
+        if (cb) cb(&ev, userdata);
+    }
+
+    /* Extract usage */
+    const char* usage = strstr(json, "\"usage\"");
+    if (usage) {
+        long long pt = 0, ct = 0, tt = 0;
+        extract_json_num(usage, "\"prompt_tokens\"", &pt);
+        extract_json_num(usage, "\"completion_tokens\"", &ct);
+        extract_json_num(usage, "\"total_tokens\"", &tt);
+        if (pt || ct || tt) {
+            cm_event_t ev = {0};
+            ev.type = CM_EVENT_USAGE;
+            ev.as.usage.prompt_tokens = (uint64_t)pt;
+            ev.as.usage.completion_tokens = (uint64_t)ct;
+            ev.as.usage.total_tokens = (uint64_t)tt;
+            ev.as.usage.available = true;
+            if (cb) cb(&ev, userdata);
+        }
+    }
+
+    free(json);
 }
 
 int openai_http_chat(
@@ -364,6 +457,155 @@ int openai_http_chat(
     cm_http_response_free(&http_resp);
 
     *resp = r;
+    if (error) error->code = CM_OK;
+    return CM_OK;
+}
+
+/* ---- Streaming ---- */
+
+/* Context passed through curl chunk callback → SSE parser → event callback */
+typedef struct {
+    cm_event_callback_fn cb;
+    void* userdata;
+    int done; /* set when [DONE] received */
+} stream_parse_ctx_t;
+
+/* SSE parser callback: receives raw "data:" payload as TEXT_DELTA */
+static cm_stream_action_t sse_data_handler(const cm_event_t* event, void* userdata) {
+    stream_parse_ctx_t* ctx = (stream_parse_ctx_t*)userdata;
+    if (event->type == CM_EVENT_TEXT_DELTA) {
+        const char* data = event->as.text.data;
+        size_t len = event->as.text.len;
+        if (len == 6 && memcmp(data, "[DONE]", 6) == 0) {
+            ctx->done = 1;
+            /* Emit FINISH event */
+            cm_event_t ev = {0};
+            ev.type = CM_EVENT_FINISH;
+            ev.as.finish.reason = CM_FINISH_STOP;
+            if (ctx->cb) ctx->cb(&ev, ctx->userdata);
+            return CM_STREAM_STOP;
+        }
+        parse_sse_data(data, len, ctx->cb, ctx->userdata);
+    }
+    return CM_STREAM_CONTINUE;
+}
+
+/* Curl chunk callback: feeds bytes into the SSE parser */
+struct sse_feed_ctx {
+    cm_sse_parser_t* parser;
+    cm_event_callback_fn sse_cb;
+    void* sse_userdata;
+};
+
+static int curl_chunk_to_sse(const char* data, size_t len, void* userdata) {
+    struct sse_feed_ctx* fc = (struct sse_feed_ctx*)userdata;
+    int consumed = cm_sse_parser_feed(fc->parser, data, len, fc->sse_cb, fc->sse_userdata);
+    if (consumed < 0) return 1; /* abort */
+    return 0;
+}
+
+int openai_http_chat_stream(
+    cm_http_client_t* http,
+    const char* base_url,
+    const char* api_key,
+    const char* model,
+    const cm_message_t* messages,
+    size_t msg_count,
+    cm_event_callback_fn cb,
+    void* userdata,
+    cm_error_t* error
+) {
+    cm_chat_request_t req = {0};
+    req.struct_size = sizeof(cm_chat_request_t);
+    req.model_id = cm_str_from_cstr(model);
+    req.messages = (cm_message_t*)messages;
+    req.message_count = msg_count;
+    req.stream = 1;
+    req.tool_choice = CM_TOOL_CHOICE_AUTO;
+    cm_generation_options_init(&req.options);
+
+    char* json = build_json_body(&req);
+    if (!json) {
+        if (error) error->code = CM_ERR_NOMEM;
+        return CM_ERR_NOMEM;
+    }
+
+    char auth[512];
+    snprintf(auth, sizeof(auth), "Authorization: Bearer %s", api_key);
+
+    const char* hdrs[] = { auth, "Content-Type: application/json", NULL };
+
+    char url[512];
+    int n = snprintf(url, sizeof(url), "%s%s", base_url, OPENAI_CHAT_PATH);
+    if (n < 0 || (size_t)n >= sizeof(url)) {
+        free(json);
+        if (error) error->code = CM_ERR_INVALID_ARG;
+        return CM_ERR_INVALID_ARG;
+    }
+
+    /* Emit START event */
+    cm_event_t start_ev = {0};
+    start_ev.type = CM_EVENT_START;
+    if (cb) {
+        cm_stream_action_t act = cb(&start_ev, userdata);
+        if (act == CM_STREAM_STOP) {
+            free(json);
+            if (error) error->code = CM_ERR_CANCELLED;
+            return CM_ERR_CANCELLED;
+        }
+    }
+
+    /* Set up SSE parser pipeline */
+    stream_parse_ctx_t parse_ctx = { cb, userdata, 0 };
+    cm_sse_parser_t* parser = cm_sse_parser_create();
+    if (!parser) {
+        free(json);
+        if (error) error->code = CM_ERR_NOMEM;
+        return CM_ERR_NOMEM;
+    }
+
+    struct sse_feed_ctx feed_ctx = { parser, sse_data_handler, &parse_ctx };
+
+    int status = 0;
+    int rc = cm_http_post_stream(
+        http,
+        cm_str_from_cstr(url),
+        CM_STR_LIT("application/json"),
+        cm_str_from_cstr(json),
+        hdrs, 2,
+        curl_chunk_to_sse,
+        &feed_ctx,
+        &status,
+        60000 /* streaming timeout */
+    );
+
+    cm_sse_parser_destroy(parser);
+    free(json);
+
+    if (rc != CM_OK) {
+        if (error) {
+            error->code = rc;
+            error->http_status = status;
+        }
+        /* Emit ERROR event */
+        if (cb) {
+            cm_event_t ev = {0};
+            ev.type = CM_EVENT_ERROR;
+            ev.as.error.code = rc;
+            ev.as.error.http_status = status;
+            cb(&ev, userdata);
+        }
+        return rc;
+    }
+
+    if (status != 200) {
+        if (error) {
+            error->code = CM_ERR_HTTP;
+            error->http_status = status;
+        }
+        return CM_ERR_HTTP;
+    }
+
     if (error) error->code = CM_OK;
     return CM_OK;
 }

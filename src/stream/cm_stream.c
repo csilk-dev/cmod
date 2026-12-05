@@ -1,5 +1,7 @@
 #include "cmod/cm_stream.h"
 #include "cmod/cm_request.h"
+#include "cmod/cm_provider.h"
+#include "cm_client_internal.h"
 #include <string.h>
 #include <stdlib.h>
 
@@ -8,7 +10,7 @@ struct cm_cancel_token {
 };
 
 cm_cancel_token_t* cm_cancel_token_create(void) {
-    cm_cancel_token_t* token = calloc(1, sizeof(*token));
+    cm_cancel_token_t* token = (cm_cancel_token_t*)calloc(1, sizeof(*token));
     return token;
 }
 
@@ -17,7 +19,7 @@ void cm_cancel_token_cancel(cm_cancel_token_t* token) {
 }
 
 bool cm_cancel_token_is_cancelled(const cm_cancel_token_t* token) {
-    return token ? token->cancelled : false;
+    return token ? token->cancelled != 0 : false;
 }
 
 void cm_cancel_token_destroy(cm_cancel_token_t* token) {
@@ -32,14 +34,45 @@ cm_status_t cm_chat_stream(
     void* userdata,
     cm_error_t* error
 ) {
-    (void)client; (void)req; (void)cancel; (void)error;
+    if (!client || !req || !cb || !error) {
+        if (error) error->code = CM_ERR_INVALID_ARG;
+        return CM_ERR_INVALID_ARG;
+    }
 
-    /* Emit a simple event just to verify callback path */
-    cm_event_t event = {0};
-    event.type = CM_EVENT_START;
+    error->code = CM_OK;
 
-    if (cb) cb(&event, userdata);
+    if (cancel && cm_cancel_token_is_cancelled(cancel)) {
+        error->code = CM_ERR_CANCELLED;
+        return CM_ERR_CANCELLED;
+    }
 
-    (void)error;
-    return CM_OK;
+    /* Look up model in registry */
+    const cm_model_entry_t* model = cm_client_find_model(client, req->model_id);
+    if (!model) {
+        error->code = CM_ERR_INVALID_ARG;
+        return CM_ERR_INVALID_ARG;
+    }
+
+    /* Look up endpoint */
+    const cm_endpoint_entry_t* ep = cm_client_find_endpoint(client,
+        cm_str_from_cstr(model->endpoint_id));
+    if (!ep) {
+        error->code = CM_ERR_INVALID_ARG;
+        return CM_ERR_INVALID_ARG;
+    }
+
+    /* Route to OpenAI streaming adapter */
+    int rc = openai_http_chat_stream(
+        client->http,
+        ep->base_url,
+        ep->api_key ? ep->api_key : "",
+        model->remote_model,
+        req->messages,
+        req->message_count,
+        cb,
+        userdata,
+        error
+    );
+
+    return (cm_status_t)rc;
 }

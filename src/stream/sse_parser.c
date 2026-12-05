@@ -66,31 +66,23 @@ int cm_sse_parser_feed(
 ) {
     if (!parser || !data) return -1;
 
-    size_t processed = 0;
-    for (size_t i = 0; i < len && processed < len; ++i) {
+    for (size_t i = 0; i < len; ++i) {
         char c = data[i];
         if (c == '\n') {
-            /* Line complete */
+            /* Line complete: dispatch it */
             int ret = decode_sse_line(parser->line_buf, parser->line_len, parser, callback, userdata);
             if (ret < 0) return -1;
             parser->line_len = 0;
-            processed = i + 1;
         } else if (c == '\r') {
-            /* Skip \r */
+            /* Skip CR */
         } else if (parser->line_len < sizeof(parser->line_buf) - 1) {
             parser->line_buf[parser->line_len++] = c;
+        } else {
+            return -1; /* Line too long */
         }
     }
 
-    /* Copy remaining data to buffer for next call */
-    if (parser->filled + (len - processed) < BUFFER_SIZE) {
-        memcpy(parser->buffer, data + processed, len - processed);
-        parser->filled = len - processed;
-    } else {
-        return -1; /* Buffer overflow */
-    }
-
-    return (int)processed;
+    return (int)len;
 }
 
 void cm_sse_parser_destroy(cm_sse_parser_t* parser) {
