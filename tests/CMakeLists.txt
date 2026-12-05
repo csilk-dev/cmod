@@ -25,3 +25,11 @@ add_test(NAME test_client_registry COMMAND test_client_registry)
 add_executable(test_stream test_stream.c)
 target_link_libraries(test_stream PRIVATE cmod)
 add_test(NAME test_stream COMMAND test_stream)
+
+add_executable(test_tool test_tool.c)
+target_link_libraries(test_tool PRIVATE cmod)
+add_test(NAME test_tool COMMAND test_tool)
+
+add_executable(test_transport test_transport.c)
+target_link_libraries(test_transport PRIVATE cmod)
+add_test(NAME test_transport COMMAND test_transport)
