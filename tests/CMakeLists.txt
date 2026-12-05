@@ -1,0 +1,15 @@
+add_executable(test_error test_error.c)
+target_link_libraries(test_error PRIVATE cmod)
+add_test(NAME test_error COMMAND test_error)
+
+add_executable(test_types ../src/core/test_types.c)
+target_link_libraries(test_types PRIVATE cmod)
+add_test(NAME test_types COMMAND test_types)
+
+add_executable(test_provider test_provider.c)
+target_link_libraries(test_provider PRIVATE cmod)
+add_test(NAME test_provider COMMAND test_provider)
+
+add_executable(test_sse_parser test_sse_parser.c)
+target_link_libraries(test_sse_parser PRIVATE cmod)
+add_test(NAME test_sse_parser COMMAND test_sse_parser)
