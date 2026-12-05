@@ -1,16 +1,44 @@
-#include "cmod/cm_client.h"
+#define _POSIX_C_SOURCE 199309L
+#include "cm_client_internal.h"
 #include "cmod/cm_provider.h"
 #include "cmod/cm_transport.h"
 #include "cmod/cm_config.h"
 #include <string.h>
 #include <stdlib.h>
+#include <stdio.h>
+#include <time.h>
 
-struct cm_client {
-    cm_client_config_t config;
-    cm_http_client_t* http;
-    bool started;
-};
+/* ---- helpers ---- */
+static char* dup_str_view(cm_str_view_t sv) {
+    if (!sv.data || sv.len == 0) return NULL;
+    char* s = (char*)malloc(sv.len + 1);
+    if (!s) return NULL;
+    memcpy(s, sv.data, sv.len);
+    s[sv.len] = '\0';
+    return s;
+}
 
+const cm_endpoint_entry_t* cm_client_find_endpoint(const cm_client_t* c, cm_str_view_t id) {
+    for (size_t i = 0; i < c->endpoint_count; ++i) {
+        if (strlen(c->endpoints[i].id ? c->endpoints[i].id : "") == id.len &&
+            memcmp(c->endpoints[i].id, id.data, id.len) == 0) {
+            return &c->endpoints[i];
+        }
+    }
+    return NULL;
+}
+
+const cm_model_entry_t* cm_client_find_model(const cm_client_t* c, cm_str_view_t id) {
+    for (size_t i = 0; i < c->model_count; ++i) {
+        if (strlen(c->models[i].id ? c->models[i].id : "") == id.len &&
+            memcmp(c->models[i].id, id.data, id.len) == 0) {
+            return &c->models[i];
+        }
+    }
+    return NULL;
+}
+
+/* ---- lifecycle ---- */
 void cm_client_config_init(cm_client_config_t* cfg) {
     memset(cfg, 0, sizeof(*cfg));
     cfg->struct_size = sizeof(cm_client_config_t);
@@ -25,7 +53,7 @@ cm_client_t* cm_client_create(const cm_client_config_t* cfg, cm_error_t* error) 
         return NULL;
     }
 
-    cm_client_t* client = calloc(1, sizeof(*client));
+    cm_client_t* client = (cm_client_t*)calloc(1, sizeof(*client));
     if (!client) {
         if (error) { error->code = CM_ERR_NOMEM; }
         return NULL;
@@ -42,6 +70,103 @@ cm_client_t* cm_client_create(const cm_client_config_t* cfg, cm_error_t* error) 
     return client;
 }
 
+cm_status_t cm_client_add_endpoint(
+    cm_client_t* client,
+    const cm_endpoint_config_t* cfg,
+    cm_error_t* error
+) {
+    if (!client || !cfg || cfg->struct_size < sizeof(cm_endpoint_config_t)) {
+        if (error) error->code = CM_ERR_INVALID_ARG;
+        return CM_ERR_INVALID_ARG;
+    }
+    if (client->started) {
+        if (error) error->code = CM_ERR_INVALID_ARG;
+        return CM_ERR_INVALID_ARG;
+    }
+
+    /* Grow array */
+    if (client->endpoint_count >= client->endpoint_cap) {
+        size_t new_cap = client->endpoint_cap ? client->endpoint_cap * 2 : 4;
+        cm_endpoint_entry_t* arr = (cm_endpoint_entry_t*)realloc(
+            client->endpoints, new_cap * sizeof(cm_endpoint_entry_t));
+        if (!arr) {
+            if (error) error->code = CM_ERR_NOMEM;
+            return CM_ERR_NOMEM;
+        }
+        client->endpoints = arr;
+        client->endpoint_cap = new_cap;
+    }
+
+    cm_endpoint_entry_t* e = &client->endpoints[client->endpoint_count];
+    memset(e, 0, sizeof(*e));
+    e->id = dup_str_view(cfg->id);
+    e->base_url = dup_str_view(cfg->base_url);
+    e->api_key = dup_str_view(cfg->api_key);
+    e->timeout_ms = cfg->timeout_ms;
+    e->connect_timeout_ms = cfg->connect_timeout_ms;
+    e->verify_tls = cfg->verify_tls;
+
+    if (!e->id || !e->base_url) {
+        free(e->id); free(e->base_url); free(e->api_key);
+        if (error) error->code = CM_ERR_NOMEM;
+        return CM_ERR_NOMEM;
+    }
+
+    client->endpoint_count++;
+    return CM_OK;
+}
+
+cm_status_t cm_client_add_model(
+    cm_client_t* client,
+    const cm_model_config_t* cfg,
+    cm_error_t* error
+) {
+    if (!client || !cfg || cfg->struct_size < sizeof(cm_model_config_t)) {
+        if (error) error->code = CM_ERR_INVALID_ARG;
+        return CM_ERR_INVALID_ARG;
+    }
+    if (client->started) {
+        if (error) error->code = CM_ERR_INVALID_ARG;
+        return CM_ERR_INVALID_ARG;
+    }
+
+    /* Validate that the referenced endpoint exists */
+    if (!cm_client_find_endpoint(client, cfg->endpoint_id)) {
+        if (error) error->code = CM_ERR_INVALID_ARG;
+        return CM_ERR_INVALID_ARG;
+    }
+
+    if (client->model_count >= client->model_cap) {
+        size_t new_cap = client->model_cap ? client->model_cap * 2 : 4;
+        cm_model_entry_t* arr = (cm_model_entry_t*)realloc(
+            client->models, new_cap * sizeof(cm_model_entry_t));
+        if (!arr) {
+            if (error) error->code = CM_ERR_NOMEM;
+            return CM_ERR_NOMEM;
+        }
+        client->models = arr;
+        client->model_cap = new_cap;
+    }
+
+    cm_model_entry_t* m = &client->models[client->model_count];
+    memset(m, 0, sizeof(*m));
+    m->id = dup_str_view(cfg->id);
+    m->endpoint_id = dup_str_view(cfg->endpoint_id);
+    m->remote_model = dup_str_view(cfg->remote_model);
+    m->capabilities = cfg->capabilities;
+    m->context_window = cfg->context_window;
+    m->max_output_tokens = cfg->max_output_tokens;
+
+    if (!m->id || !m->endpoint_id || !m->remote_model) {
+        free(m->id); free(m->endpoint_id); free(m->remote_model);
+        if (error) error->code = CM_ERR_NOMEM;
+        return CM_ERR_NOMEM;
+    }
+
+    client->model_count++;
+    return CM_OK;
+}
+
 cm_status_t cm_client_start(cm_client_t* client, cm_error_t* error) {
     (void)error;
     if (!client) return CM_ERR_INVALID_ARG;
@@ -54,9 +179,36 @@ void cm_client_destroy(cm_client_t* client) {
     if (client->http) {
         cm_http_client_destroy(client->http);
     }
+    for (size_t i = 0; i < client->endpoint_count; ++i) {
+        free(client->endpoints[i].id);
+        free(client->endpoints[i].base_url);
+        free(client->endpoints[i].api_key);
+    }
+    free(client->endpoints);
+    for (size_t i = 0; i < client->model_count; ++i) {
+        free(client->models[i].id);
+        free(client->models[i].endpoint_id);
+        free(client->models[i].remote_model);
+    }
+    free(client->models);
     free(client);
 }
 
+/* ---- retry helper ---- */
+static cm_status_t is_retryable_http(int http_status) {
+    return (http_status == 408 || http_status == 429 ||
+            http_status == 500 || http_status == 502 ||
+            http_status == 503 || http_status == 504) ? CM_OK : CM_ERR_HTTP;
+}
+
+static void sleep_ms(int ms) {
+    struct timespec ts;
+    ts.tv_sec = ms / 1000;
+    ts.tv_nsec = (long)(ms % 1000) * 1000000L;
+    nanosleep(&ts, NULL);
+}
+
+/* ---- chat ---- */
 cm_status_t cm_chat(
     cm_client_t* client,
     const cm_chat_request_t* req,
@@ -78,20 +230,60 @@ cm_status_t cm_chat(
 
     *response = NULL;
 
-    /* Phase 1: route to OpenAI-compatible adapter with default endpoint */
-    const char* base_url = "https://api.openai.com/v1";
-    const char* api_key = ""; /* caller-provided key not yet plumbed in Phase 1 */
+    /* Look up model in registry */
+    const cm_model_entry_t* model = cm_client_find_model(client, req->model_id);
+    if (!model) {
+        error->code = CM_ERR_INVALID_ARG;
+        return CM_ERR_INVALID_ARG;
+    }
 
-    int rc = openai_http_chat(
-        client->http,
-        base_url,
-        api_key,
-        req->model_id.data,
-        req->messages,
-        req->message_count,
-        response,
-        error
-    );
+    /* Look up endpoint */
+    const cm_endpoint_entry_t* ep = cm_client_find_endpoint(client,
+        cm_str_from_cstr(model->endpoint_id));
+    if (!ep) {
+        error->code = CM_ERR_INVALID_ARG;
+        return CM_ERR_INVALID_ARG;
+    }
+
+    /* Retry with exponential backoff (per spec: 100ms * 2^attempt + jitter, max 30s) */
+    int max_retries = client->config.max_retries > 0 ? client->config.max_retries : 3;
+    (void)ep;
+
+    cm_status_t rc = CM_ERR_UNKNOWN;
+    for (int attempt = 0; attempt <= max_retries; ++attempt) {
+        if (cancel && cm_cancel_token_is_cancelled(cancel)) {
+            error->code = CM_ERR_CANCELLED;
+            return CM_ERR_CANCELLED;
+        }
+
+        rc = (cm_status_t)openai_http_chat(
+            client->http,
+            ep->base_url,
+            ep->api_key ? ep->api_key : "",
+            model->remote_model,
+            req->messages,
+            req->message_count,
+            response,
+            error
+        );
+
+        if (rc == CM_OK) return CM_OK;
+
+        /* Don't retry on non-retryable errors */
+        if (rc != CM_ERR_HTTP && rc != CM_ERR_NETWORK && rc != CM_ERR_TIMEOUT) {
+            return rc;
+        }
+        if (error->http_status > 0 && is_retryable_http((int)error->http_status) != CM_OK) {
+            return rc;
+        }
+
+        /* Backoff before next attempt */
+        if (attempt < max_retries) {
+            int delay = 100 * (1 << attempt); /* 100, 200, 400, ... */
+            if (delay > 30000) delay = 30000;
+            sleep_ms(delay);
+        }
+    }
 
     return rc;
 }

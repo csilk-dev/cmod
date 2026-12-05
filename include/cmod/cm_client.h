@@ -50,6 +50,32 @@ void cm_client_config_init(cm_client_config_t* cfg);
 cm_client_t* cm_client_create(const cm_client_config_t* cfg, cm_error_t* error);
 
 /**
+ * @brief Register an endpoint with the client (before cm_client_start).
+ * @param client The client handle.
+ * @param cfg The endpoint configuration (copied internally).
+ * @param error Receives error details on failure.
+ * @return CM_OK on success, CM_ERR_* on failure.
+ */
+cm_status_t cm_client_add_endpoint(
+    cm_client_t* client,
+    const cm_endpoint_config_t* cfg,
+    cm_error_t* error
+);
+
+/**
+ * @brief Register a model with the client (before cm_client_start).
+ * @param client The client handle.
+ * @param cfg The model configuration (copied internally).
+ * @param error Receives error details on failure.
+ * @return CM_OK on success, CM_ERR_* on failure.
+ */
+cm_status_t cm_client_add_model(
+    cm_client_t* client,
+    const cm_model_config_t* cfg,
+    cm_error_t* error
+);
+
+/**
  * @brief Start the client (freeze endpoint/model registry).
  * @param client The client handle.
  * @param error Receives error details on failure.
