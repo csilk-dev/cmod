@@ -13,3 +13,7 @@ add_test(NAME test_provider COMMAND test_provider)
 add_executable(test_sse_parser test_sse_parser.c)
 target_link_libraries(test_sse_parser PRIVATE cmod)
 add_test(NAME test_sse_parser COMMAND test_sse_parser)
+
+add_executable(test_openai_chat test_openai_chat.c)
+target_link_libraries(test_openai_chat PRIVATE cmod)
+add_test(NAME test_openai_chat COMMAND test_openai_chat)
