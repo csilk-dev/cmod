@@ -33,12 +33,14 @@ set(CMODEL_SOURCES
     src/core/cm_tool.c
     src/core/cm_allocator.c
     src/core/cmod.c
+    src/core/cm_embed.c
     src/transport/curl_http.c
     src/stream/cm_stream.c
     src/stream/cm_cancel.c
     src/stream/sse_parser.c
     src/stream/tool_assembly.c
     src/providers/openai_chat.c
+    src/providers/openai_embed.c
     src/providers/anthropic_messages.c
     src/providers/gemini_generate.c
 )
@@ -56,6 +58,7 @@ set(CMODEL_PUBLIC_HEADERS
     include/cmod/cm_tool.h
     include/cmod/cm_transport.h
     include/cmod/cm_provider.h
+    include/cmod/cm_embed.h
     include/cmod/cm_allocator.h
     include/cmod/cm_sse_parser.h
 )

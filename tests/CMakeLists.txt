@@ -42,3 +42,7 @@ add_executable(test_tool_assembly test_tool_assembly.c)
 target_link_libraries(test_tool_assembly PRIVATE cmod)
 target_include_directories(test_tool_assembly PRIVATE ${CMAKE_SOURCE_DIR}/src)
 add_test(NAME test_tool_assembly COMMAND test_tool_assembly)
+
+add_executable(test_embed test_embed.c)
+target_link_libraries(test_embed PRIVATE cmod)
+add_test(NAME test_embed COMMAND test_embed)

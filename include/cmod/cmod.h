@@ -19,6 +19,7 @@
 #include "cmod/cm_tool.h"
 #include "cmod/cm_transport.h"
 #include "cmod/cm_provider.h"
+#include "cmod/cm_embed.h"
 #include "cmod/cm_allocator.h"
 
 #ifdef __cplusplus

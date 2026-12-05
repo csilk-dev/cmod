@@ -119,10 +119,40 @@ int gemini_http_chat(
     cm_error_t* error
 );
 
+#include "cmod/cm_embed.h"
+
 /* ---- Test-only: body builders (exposed for unit testing) ---- */
 char* cm_test_build_openai_body(const cm_chat_request_t* req);
 char* cm_test_build_anthropic_body(const cm_chat_request_t* req, const char* remote_model);
 char* cm_test_build_gemini_body(const cm_chat_request_t* req);
+
+/**
+ * @brief OpenAI Embeddings adapter.
+ * POST {base_url}/embeddings
+ */
+int openai_http_embed(
+    cm_http_client_t* http,
+    const char* base_url,
+    const char* api_key,
+    const cm_embed_request_t* req,
+    const char* remote_model,
+    cm_embed_response_t** resp,
+    cm_error_t* error
+);
+
+/**
+ * @brief OpenAI-compatible Rerank adapter (Cohere-style).
+ * POST {base_url}/rerank
+ */
+int openai_http_rerank(
+    cm_http_client_t* http,
+    const char* base_url,
+    const char* api_key,
+    const cm_rerank_request_t* req,
+    const char* remote_model,
+    cm_rerank_response_t** resp,
+    cm_error_t* error
+);
 
 #ifdef __cplusplus
 }
