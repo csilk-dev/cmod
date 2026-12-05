@@ -73,6 +73,57 @@ int openai_http_chat_stream(
     cm_error_t* error
 );
 
+/**
+ * @brief Anthropic Messages API adapter (sync).
+ *
+ * @param http         HTTP client handle.
+ * @param base_url     e.g. "https://api.anthropic.com"
+ * @param api_key      API key (sent as x-api-key header).
+ * @param api_version  Anthropic-Version header value (e.g. "2023-06-01").
+ * @param req          Full chat request.
+ * @param remote_model Actual model name at provider (e.g. "claude-3-5-sonnet-latest").
+ * @param resp         Receives the decoded response.
+ * @param error        Receives error details on failure.
+ * @return CM_OK on success, CM_ERR_* on failure.
+ */
+int anthropic_http_chat(
+    cm_http_client_t* http,
+    const char* base_url,
+    const char* api_key,
+    const char* api_version,
+    const cm_chat_request_t* req,
+    const char* remote_model,
+    cm_chat_response_t** resp,
+    cm_error_t* error
+);
+
+/**
+ * @brief Google Gemini generateContent API adapter (sync).
+ *
+ * @param http         HTTP client handle.
+ * @param base_url     e.g. "https://generativelanguage.googleapis.com"
+ * @param api_key      API key (sent as ?key= query param).
+ * @param req          Full chat request.
+ * @param remote_model Actual model name (e.g. "gemini-1.5-flash").
+ * @param resp         Receives the decoded response.
+ * @param error        Receives error details on failure.
+ * @return CM_OK on success, CM_ERR_* on failure.
+ */
+int gemini_http_chat(
+    cm_http_client_t* http,
+    const char* base_url,
+    const char* api_key,
+    const cm_chat_request_t* req,
+    const char* remote_model,
+    cm_chat_response_t** resp,
+    cm_error_t* error
+);
+
+/* ---- Test-only: body builders (exposed for unit testing) ---- */
+char* cm_test_build_openai_body(const cm_chat_request_t* req);
+char* cm_test_build_anthropic_body(const cm_chat_request_t* req, const char* remote_model);
+char* cm_test_build_gemini_body(const cm_chat_request_t* req);
+
 #ifdef __cplusplus
 }
 #endif

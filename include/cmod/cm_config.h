@@ -38,13 +38,24 @@ typedef struct {
 } cm_capabilities_t;
 
 /**
+ * @brief Provider protocol type.
+ */
+typedef enum {
+    CM_PROTOCOL_OPENAI_CHAT = 0,       /**< OpenAI Chat Completions API */
+    CM_PROTOCOL_ANTHROPIC_MESSAGES = 1,/**< Anthropic Messages API */
+    CM_PROTOCOL_GEMINI_GENERATE = 2,   /**< Google Gemini generateContent API */
+} cm_protocol_t;
+
+/**
  * @brief Endpoint configuration.
  */
 typedef struct {
     uint32_t struct_size;
     cm_str_view_t id;           /**< Unique endpoint ID */
     cm_str_view_t base_url;     /**< e.g. "https://api.openai.com/v1" */
+    cm_protocol_t protocol;     /**< Provider protocol */
     cm_str_view_t api_key;      /**< API key (may be empty for local) */
+    cm_str_view_t api_version;  /**< Anthropic: "2023-06-01"; Gemini: "v1beta" */
     int timeout_ms;             /**< Request timeout */
     int connect_timeout_ms;     /**< Connection timeout */
     bool verify_tls;            /**< Verify TLS certificate */

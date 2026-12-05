@@ -101,13 +101,15 @@ cm_status_t cm_client_add_endpoint(
     memset(e, 0, sizeof(*e));
     e->id = dup_str_view(cfg->id);
     e->base_url = dup_str_view(cfg->base_url);
+    e->protocol = cfg->protocol;
     e->api_key = dup_str_view(cfg->api_key);
+    e->api_version = dup_str_view(cfg->api_version);
     e->timeout_ms = cfg->timeout_ms;
     e->connect_timeout_ms = cfg->connect_timeout_ms;
     e->verify_tls = cfg->verify_tls;
 
     if (!e->id || !e->base_url) {
-        free(e->id); free(e->base_url); free(e->api_key);
+        free(e->id); free(e->base_url); free(e->api_key); free(e->api_version);
         if (error) error->code = CM_ERR_NOMEM;
         return CM_ERR_NOMEM;
     }
@@ -183,6 +185,7 @@ void cm_client_destroy(cm_client_t* client) {
         free(client->endpoints[i].id);
         free(client->endpoints[i].base_url);
         free(client->endpoints[i].api_key);
+        free(client->endpoints[i].api_version);
     }
     free(client->endpoints);
     for (size_t i = 0; i < client->model_count; ++i) {
@@ -247,7 +250,6 @@ cm_status_t cm_chat(
 
     /* Retry with exponential backoff (per spec: 100ms * 2^attempt + jitter, max 30s) */
     int max_retries = client->config.max_retries > 0 ? client->config.max_retries : 3;
-    (void)ep;
 
     cm_status_t rc = CM_ERR_UNKNOWN;
     for (int attempt = 0; attempt <= max_retries; ++attempt) {
@@ -256,15 +258,31 @@ cm_status_t cm_chat(
             return CM_ERR_CANCELLED;
         }
 
-        rc = (cm_status_t)openai_http_chat(
-            client->http,
-            ep->base_url,
-            ep->api_key ? ep->api_key : "",
-            req,
-            model->remote_model,
-            response,
-            error
-        );
+        /* Route by protocol */
+        switch (ep->protocol) {
+            case CM_PROTOCOL_OPENAI_CHAT:
+                rc = (cm_status_t)openai_http_chat(
+                    client->http, ep->base_url,
+                    ep->api_key ? ep->api_key : "",
+                    req, model->remote_model, response, error);
+                break;
+            case CM_PROTOCOL_ANTHROPIC_MESSAGES:
+                rc = (cm_status_t)anthropic_http_chat(
+                    client->http, ep->base_url,
+                    ep->api_key ? ep->api_key : "",
+                    ep->api_version ? ep->api_version : "2023-06-01",
+                    req, model->remote_model, response, error);
+                break;
+            case CM_PROTOCOL_GEMINI_GENERATE:
+                rc = (cm_status_t)gemini_http_chat(
+                    client->http, ep->base_url,
+                    ep->api_key ? ep->api_key : "",
+                    req, model->remote_model, response, error);
+                break;
+            default:
+                error->code = CM_ERR_INVALID_ARG;
+                return CM_ERR_INVALID_ARG;
+        }
 
         if (rc == CM_OK) return CM_OK;
 

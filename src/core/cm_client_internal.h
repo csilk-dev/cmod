@@ -14,7 +14,9 @@
 typedef struct {
     char* id;
     char* base_url;
+    cm_protocol_t protocol;
     char* api_key;
+    char* api_version;
     int timeout_ms;
     int connect_timeout_ms;
     bool verify_tls;

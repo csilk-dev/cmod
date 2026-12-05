@@ -33,3 +33,7 @@ add_test(NAME test_tool COMMAND test_tool)
 add_executable(test_transport test_transport.c)
 target_link_libraries(test_transport PRIVATE cmod)
 add_test(NAME test_transport COMMAND test_transport)
+
+add_executable(test_providers test_providers.c)
+target_link_libraries(test_providers PRIVATE cmod)
+add_test(NAME test_providers COMMAND test_providers)

@@ -38,6 +38,8 @@ set(CMODEL_SOURCES
     src/stream/cm_cancel.c
     src/stream/sse_parser.c
     src/providers/openai_chat.c
+    src/providers/anthropic_messages.c
+    src/providers/gemini_generate.c
 )
 
 set(CMODEL_PUBLIC_HEADERS
@@ -64,7 +66,9 @@ if(CMODEL_BUILD_STATIC)
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
     )
     target_link_libraries(cmod PUBLIC CURL::libcurl m yyjson)
-    target_include_directories(cmod PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/core)
+    target_include_directories(cmod PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/core
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/providers)
     target_compile_options(cmod PRIVATE -Wall -Wextra -Wpedantic)
     set_target_properties(cmod PROPERTIES OUTPUT_NAME cmod)
 endif()
@@ -75,7 +79,9 @@ if(CMODEL_BUILD_SHARED)
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
     )
     target_link_libraries(cmod_shared PUBLIC CURL::libcurl m yyjson)
-    target_include_directories(cmod_shared PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/core)
+    target_include_directories(cmod_shared PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/core
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/providers)
     target_compile_options(cmod_shared PRIVATE -Wall -Wextra -Wpedantic)
     set_target_properties(cmod_shared PROPERTIES OUTPUT_NAME cmod)
 endif()

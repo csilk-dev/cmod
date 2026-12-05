@@ -89,7 +89,7 @@ static int copy_json_string(const char* p, char* out, size_t out_size) {
 }
 
 /* Helper to build JSON body manually. */
-static char* build_json_body(const cm_chat_request_t* req) {
+static char* build_json_body_impl(const cm_chat_request_t* req) {
     size_t cap = 8192;
     char* buf = (char*)malloc(cap);
     if (!buf) return NULL;
@@ -211,10 +211,9 @@ static char* build_json_body(const cm_chat_request_t* req) {
                 buf[pos++] = '{';
                 buf[pos++] = '}';
             }
-            if (pos + 3 >= cap) goto fail;
-            buf[pos++] = '}';
-            buf[pos++] = '}';
-            buf[pos++] = '}';
+            if (pos + 2 >= cap) goto fail;
+            buf[pos++] = '}';  /* close function */
+            buf[pos++] = '}';  /* close tool object */
         }
         if (pos + 1 >= cap) goto fail;
         buf[pos++] = ']';
@@ -250,6 +249,11 @@ static char* build_json_body(const cm_chat_request_t* req) {
 fail:
     free(buf);
     return NULL;
+}
+
+/* Test hook: expose body builder */
+char* cm_test_build_openai_body(const cm_chat_request_t* req) {
+    return build_json_body_impl(req);
 }
 
 /* Extract a JSON string field value (after "key":") into out.
@@ -345,7 +349,7 @@ int openai_http_chat(
     local.model_id = cm_str_from_cstr(remote_model);
     local.stream = 0;
 
-    char* json = build_json_body(&local);
+    char* json = build_json_body_impl(&local);
     if (!json) {
         if (error) error->code = CM_ERR_NOMEM;
         return CM_ERR_NOMEM;
@@ -575,7 +579,7 @@ int openai_http_chat_stream(
     local.model_id = cm_str_from_cstr(remote_model);
     local.stream = 1;
 
-    char* json = build_json_body(&local);
+    char* json = build_json_body_impl(&local);
     if (!json) {
         if (error) error->code = CM_ERR_NOMEM;
         return CM_ERR_NOMEM;
