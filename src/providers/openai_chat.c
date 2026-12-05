@@ -14,6 +14,7 @@
 #include "cmod/cm_error.h"
 #include "cmod/cm_transport.h"
 #include "cmod/cm_sse_parser.h"
+#include "../stream/tool_assembly.h"
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
@@ -277,10 +278,74 @@ static int extract_json_num(const char* json, const char* key, long long* out) {
     return 1;
 }
 
+/* Forward declarations */
+static void parse_sse_data_ex(const char* data, size_t len, cm_event_callback_fn cb, void* userdata,
+                              cm_tool_assembler_t* asm);
+
+/* Parse tool_calls array from an OpenAI SSE delta. Feeds the assembler. */
+static void parse_tool_calls(const char* json, cm_tool_assembler_t* asm,
+                             cm_event_callback_fn cb, void* userdata) {
+    const char* tc = strstr(json, "\"tool_calls\"");
+    if (!tc) return;
+
+    /* Iterate over each tool_call object in the array */
+    const char* p = strchr(tc, '[');
+    if (!p) return;
+    p++;
+
+    while (*p && *p != ']') {
+        if (*p != '{') { p++; continue; }
+
+        /* Find the matching close brace of this tool_call object */
+        int depth = 1;
+        const char* start = p + 1;
+        p++;
+        while (*p && depth > 0) {
+            if (*p == '{') depth++;
+            else if (*p == '}') depth--;
+            if (depth > 0) p++;
+        }
+        size_t obj_len = (size_t)(p - start);
+
+        /* Make a NUL-terminated copy of this tool_call object */
+        char* obj = (char*)malloc(obj_len + 1);
+        if (!obj) return;
+        memcpy(obj, start, obj_len);
+        obj[obj_len] = '\0';
+
+        /* Extract index */
+        long long idx = 0;
+        extract_json_num(obj, "\"index\"", &idx);
+
+        /* Extract id, name, arguments */
+        char id[128] = {0}, name[256] = {0}, args[4096] = {0};
+        int has_id = extract_json_str(obj, "\"id\"", id, sizeof(id)) > 0;
+        int has_name = extract_json_str(obj, "\"name\"", name, sizeof(name)) > 0;
+        int has_args = extract_json_str(obj, "\"arguments\"", args, sizeof(args)) > 0;
+
+        cm_str_view_t id_v = has_id ? cm_str_from_cstr(id) : (cm_str_view_t){0};
+        cm_str_view_t name_v = has_name ? cm_str_from_cstr(name) : (cm_str_view_t){0};
+        cm_str_view_t args_v = has_args ? cm_str_from_cstr(args) : (cm_str_view_t){0};
+
+        if (asm) {
+            cm_tool_assembler_feed(asm, (int)idx, id_v, name_v, args_v, cb, userdata);
+        }
+
+        free(obj);
+        p++; /* skip closing } */
+    }
+}
+
 /* Parse one SSE data payload (OpenAI chat completion chunk) and emit events. */
 static void parse_sse_data(const char* data, size_t len, cm_event_callback_fn cb, void* userdata) {
+    parse_sse_data_ex(data, len, cb, userdata, NULL);
+}
+
+/* Extended version with tool assembler. */
+static void parse_sse_data_ex(const char* data, size_t len, cm_event_callback_fn cb, void* userdata,
+                              cm_tool_assembler_t* asm) {
     if (!data || len == 0) return;
-    if (len == 6 && memcmp(data, "[DONE]", 6) == 0) return; /* handled by caller as FINISH */
+    if (len == 6 && memcmp(data, "[DONE]", 6) == 0) return;
 
     /* Make a NUL-terminated copy for strstr-based parsing */
     char* json = (char*)malloc(len + 1);
@@ -299,11 +364,18 @@ static void parse_sse_data(const char* data, size_t len, cm_event_callback_fn cb
             ev.as.text.len = strlen(content);
             if (cb) cb(&ev, userdata);
         }
+
+        /* Tool calls */
+        parse_tool_calls(delta, asm, cb, userdata);
     }
 
     /* Extract finish_reason */
     char finish[64];
     if (extract_json_str(json, "\"finish_reason\"", finish, sizeof(finish)) > 0) {
+        /* Flush tool calls before emitting FINISH */
+        if (asm && strcmp(finish, "tool_calls") == 0) {
+            cm_tool_assembler_flush(asm, cb, userdata);
+        }
         cm_event_t ev = {0};
         ev.type = CM_EVENT_FINISH;
         if (strcmp(finish, "stop") == 0) ev.as.finish.reason = CM_FINISH_STOP;
@@ -528,6 +600,7 @@ int openai_http_chat(
 typedef struct {
     cm_event_callback_fn cb;
     void* userdata;
+    cm_tool_assembler_t* asm;
     int done; /* set when [DONE] received */
 } stream_parse_ctx_t;
 
@@ -539,6 +612,8 @@ static cm_stream_action_t sse_data_handler(const cm_event_t* event, void* userda
         size_t len = event->as.text.len;
         if (len == 6 && memcmp(data, "[DONE]", 6) == 0) {
             ctx->done = 1;
+            /* Flush any pending tool calls */
+            if (ctx->asm) cm_tool_assembler_flush(ctx->asm, ctx->cb, ctx->userdata);
             /* Emit FINISH event */
             cm_event_t ev = {0};
             ev.type = CM_EVENT_FINISH;
@@ -546,7 +621,7 @@ static cm_stream_action_t sse_data_handler(const cm_event_t* event, void* userda
             if (ctx->cb) ctx->cb(&ev, ctx->userdata);
             return CM_STREAM_STOP;
         }
-        parse_sse_data(data, len, ctx->cb, ctx->userdata);
+        parse_sse_data_ex(data, len, ctx->cb, ctx->userdata, ctx->asm);
     }
     return CM_STREAM_CONTINUE;
 }
@@ -611,13 +686,16 @@ int openai_http_chat_stream(
     }
 
     /* Set up SSE parser pipeline */
-    stream_parse_ctx_t parse_ctx = { cb, userdata, 0 };
     cm_sse_parser_t* parser = cm_sse_parser_create();
-    if (!parser) {
+    cm_tool_assembler_t* asm = cm_tool_assembler_create();
+    if (!parser || !asm) {
+        cm_sse_parser_destroy(parser);
+        cm_tool_assembler_destroy(asm);
         free(json);
         if (error) error->code = CM_ERR_NOMEM;
         return CM_ERR_NOMEM;
     }
+    stream_parse_ctx_t parse_ctx = { cb, userdata, asm, 0 };
 
     struct sse_feed_ctx feed_ctx = { parser, sse_data_handler, &parse_ctx };
 
@@ -635,6 +713,7 @@ int openai_http_chat_stream(
     );
 
     cm_sse_parser_destroy(parser);
+    cm_tool_assembler_destroy(asm);
     free(json);
 
     if (rc != CM_OK) {

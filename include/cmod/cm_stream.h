@@ -33,13 +33,22 @@ typedef enum {
     CM_EVENT_ERROR
 } cm_event_type_t;
 
-/* Forward declare for tool call */
+/* Tool call delta (streaming) */
+typedef struct {
+    uint32_t struct_size;
+    int index;                  /**< Tool call index (for parallel calls) */
+    cm_str_view_t id;           /**< Set on first chunk */
+    cm_str_view_t function_name;/**< Set on first chunk */
+    cm_str_view_t arguments_json;/**< Fragment; accumulated across chunks */
+} cm_tool_call_delta_t;
+
+/* Complete tool call (emitted as CM_EVENT_TOOL_CALL_READY) */
 typedef struct {
     uint32_t struct_size;
     cm_str_view_t id;
     cm_str_view_t function_name;
-    cm_str_view_t arguments_json;
-} cm_tool_call_delta_t;
+    cm_str_view_t arguments_json; /**< Complete accumulated JSON */
+} cm_tool_call_t;
 
 /* Event union */
 typedef struct {
@@ -47,7 +56,8 @@ typedef struct {
     union {
         cm_str_view_t text;              /* CM_EVENT_TEXT_DELTA */
         struct { cm_str_view_t text; cm_str_view_t signature; } thinking_delta;  /* CM_EVENT_THINKING_DELTA */
-        cm_tool_call_delta_t tool_call_delta;  /* CM_EVENT_TOOL_CALL_* */
+        cm_tool_call_delta_t tool_call_delta;  /* CM_EVENT_TOOL_CALL_START/DELTA */
+        cm_tool_call_t tool_call;              /* CM_EVENT_TOOL_CALL_READY */
         cm_usage_t usage;                /* CM_EVENT_USAGE */
         struct { cm_finish_reason_t reason; } finish;  /* CM_EVENT_FINISH */
         cm_error_t error;                /* CM_EVENT_ERROR */

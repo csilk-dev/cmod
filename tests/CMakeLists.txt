@@ -37,3 +37,8 @@ add_test(NAME test_transport COMMAND test_transport)
 add_executable(test_providers test_providers.c)
 target_link_libraries(test_providers PRIVATE cmod)
 add_test(NAME test_providers COMMAND test_providers)
+
+add_executable(test_tool_assembly test_tool_assembly.c)
+target_link_libraries(test_tool_assembly PRIVATE cmod)
+target_include_directories(test_tool_assembly PRIVATE ${CMAKE_SOURCE_DIR}/src)
+add_test(NAME test_tool_assembly COMMAND test_tool_assembly)
