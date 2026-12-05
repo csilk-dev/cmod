@@ -10,6 +10,9 @@
 #define CMOD_CM_CLIENT_H
 
 #include "cm_error.h"
+#include "cm_request.h"
+#include "cm_response.h"
+#include "cm_stream.h"
 #include <stddef.h>
 
 #ifdef __cplusplus
@@ -59,6 +62,23 @@ cm_status_t cm_client_start(cm_client_t* client, cm_error_t* error);
  * @param client The client handle (may be NULL).
  */
 void cm_client_destroy(cm_client_t* client);
+
+/**
+ * @brief Send a chat completion request (sync).
+ * @param client The client handle.
+ * @param req The chat request.
+ * @param cancel Optional cancel token (may be NULL).
+ * @param response Receives the response (caller must destroy with cm_chat_response_destroy).
+ * @param error Receives error details on failure.
+ * @return CM_OK on success, CM_ERR_* on failure.
+ */
+cm_status_t cm_chat(
+    cm_client_t* client,
+    const cm_chat_request_t* req,
+    cm_cancel_token_t* cancel,
+    cm_chat_response_t** response,
+    cm_error_t* error
+);
 
 #ifdef __cplusplus
 }

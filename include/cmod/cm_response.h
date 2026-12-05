@@ -33,8 +33,17 @@ typedef struct {
     bool available;
 } cm_usage_t;
 
-/* Opaque response type */
-typedef struct cm_chat_response cm_chat_response_t;
+/* Chat response (non-opaque in Phase 1 for adapter convenience) */
+typedef struct cm_chat_response {
+    char* id;
+    char* object;
+    int created;
+    char* model;
+    cm_message_t* choices;
+    size_t choices_count;
+    cm_usage_t usage;
+    cm_finish_reason_t finish_reason;
+} cm_chat_response_t;
 
 /**
  * @brief Accessor for response ID.
@@ -57,7 +66,7 @@ cm_usage_t cm_response_usage(const cm_chat_response_t* resp);
 size_t cm_response_choices_count(const cm_chat_response_t* resp);
 
 /**
- * @brief Destroy a response object.
+ * @brief Destroy a response object and all owned fields.
  * @param resp Response to destroy.
  */
 void cm_chat_response_destroy(cm_chat_response_t* resp);

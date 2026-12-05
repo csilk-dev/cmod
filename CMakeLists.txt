@@ -33,6 +33,7 @@ set(CMODEL_SOURCES
     src/transport/curl_http.c
     src/stream/cm_stream.c
     src/stream/sse_parser.c
+    src/providers/openai_chat.c
 )
 
 set(CMODEL_PUBLIC_HEADERS
@@ -46,6 +47,7 @@ set(CMODEL_PUBLIC_HEADERS
     include/cmod/cm_stream.h
     include/cmod/cm_tool.h
     include/cmod/cm_transport.h
+    include/cmod/cm_provider.h
     include/cmod/cm_allocator.h
     include/cmod/cm_sse_parser.h
 )
@@ -78,4 +80,9 @@ install(FILES ${CMODEL_PUBLIC_HEADERS} DESTINATION include/cmod)
 if(CMODEL_BUILD_TESTS)
     enable_testing()
     add_subdirectory(tests)
+endif()
+
+# Examples
+if(CMODEL_BUILD_EXAMPLES)
+    add_subdirectory(examples)
 endif()
