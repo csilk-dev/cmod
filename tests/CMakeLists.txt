@@ -17,3 +17,11 @@ add_test(NAME test_sse_parser COMMAND test_sse_parser)
 add_executable(test_openai_chat test_openai_chat.c)
 target_link_libraries(test_openai_chat PRIVATE cmod)
 add_test(NAME test_openai_chat COMMAND test_openai_chat)
+
+add_executable(test_client_registry test_client_registry.c)
+target_link_libraries(test_client_registry PRIVATE cmod)
+add_test(NAME test_client_registry COMMAND test_client_registry)
+
+add_executable(test_stream test_stream.c)
+target_link_libraries(test_stream PRIVATE cmod)
+add_test(NAME test_stream COMMAND test_stream)
