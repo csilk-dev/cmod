@@ -1,0 +1,81 @@
+# cmod - Universal C Language Model Adapter SDK
+cmake_minimum_required(VERSION 3.21)
+project(cmod
+    VERSION 0.1.0
+    LANGUAGES C
+    DESCRIPTION "Universal C language model adapter SDK"
+)
+
+set(CMAKE_C_STANDARD 11)
+set(CMAKE_C_STANDARD_REQUIRED ON)
+set(CMAKE_C_EXTENSIONS OFF)
+
+# Options
+option(CMODEL_BUILD_SHARED "Build shared library" ON)
+option(CMODEL_BUILD_STATIC "Build static library" ON)
+option(CMODEL_BUILD_TESTS "Build tests" ON)
+option(CMODEL_BUILD_EXAMPLES "Build examples" ON)
+
+# libcurl
+find_package(CURL REQUIRED)
+
+# Include yyjson (header-only)
+add_library(yyjson INTERFACE)
+target_include_directories(yyjson INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/third_party/yyjson)
+
+# Sources
+set(CMODEL_SOURCES
+    src/core/cm_error.c
+    src/core/cm_client.c
+    src/core/cm_config.c
+    src/core/cm_request.c
+    src/core/cm_response.c
+    src/transport/curl_http.c
+    src/stream/cm_stream.c
+    src/stream/sse_parser.c
+)
+
+set(CMODEL_PUBLIC_HEADERS
+    include/cmod/cmod.h
+    include/cmod/cm_types.h
+    include/cmod/cm_error.h
+    include/cmod/cm_client.h
+    include/cmod/cm_config.h
+    include/cmod/cm_request.h
+    include/cmod/cm_response.h
+    include/cmod/cm_stream.h
+    include/cmod/cm_tool.h
+    include/cmod/cm_transport.h
+    include/cmod/cm_allocator.h
+    include/cmod/cm_sse_parser.h
+)
+
+# Library target
+if(CMODEL_BUILD_STATIC)
+    add_library(cmod STATIC ${CMODEL_SOURCES})
+    target_include_directories(cmod PUBLIC
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+    )
+    target_link_libraries(cmod PUBLIC CURL::libcurl m yyjson)
+    target_compile_options(cmod PRIVATE -Wall -Wextra -Wpedantic)
+    set_target_properties(cmod PROPERTIES OUTPUT_NAME cmod)
+endif()
+
+if(CMODEL_BUILD_SHARED)
+    add_library(cmod_shared SHARED ${CMODEL_SOURCES})
+    target_include_directories(cmod_shared PUBLIC
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+    )
+    target_link_libraries(cmod_shared PUBLIC CURL::libcurl m yyjson)
+    target_compile_options(cmod_shared PRIVATE -Wall -Wextra -Wpedantic)
+    set_target_properties(cmod_shared PROPERTIES OUTPUT_NAME cmod)
+endif()
+
+# Install
+install(FILES ${CMODEL_PUBLIC_HEADERS} DESTINATION include/cmod)
+
+# Tests
+if(CMODEL_BUILD_TESTS)
+    enable_testing()
+    add_subdirectory(tests)
+endif()
