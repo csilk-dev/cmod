@@ -21,7 +21,7 @@ extern "C" {
 #endif
 
 /**
- * @brief OpenAI Chat Completions adapter.
+ * @brief OpenAI Chat Completions adapter (sync).
  *
  * Performs an HTTP POST to the OpenAI chat/completions endpoint,
  * encodes the unified request as OpenAI JSON, and decodes the
@@ -30,9 +30,8 @@ extern "C" {
  * @param http      HTTP client handle.
  * @param base_url  Provider base URL (e.g. "https://api.openai.com/v1").
  * @param api_key   API key for Bearer authentication.
- * @param model     Model name.
- * @param messages  Array of messages.
- * @param msg_count Number of messages.
+ * @param req       Full chat request (messages, tools, options).
+ * @param remote_model  Actual model name at provider.
  * @param resp      Receives the decoded response (caller owns it).
  * @param error     Receives error details on failure.
  * @return CM_OK on success, CM_ERR_* on failure.
@@ -41,9 +40,8 @@ int openai_http_chat(
     cm_http_client_t* http,
     const char* base_url,
     const char* api_key,
-    const char* model,
-    const cm_message_t* messages,
-    size_t msg_count,
+    const cm_chat_request_t* req,
+    const char* remote_model,
     cm_chat_response_t** resp,
     cm_error_t* error
 );
@@ -57,9 +55,8 @@ int openai_http_chat(
  * @param http      HTTP client handle.
  * @param base_url  Provider base URL.
  * @param api_key   API key for Bearer authentication.
- * @param model     Model name.
- * @param messages  Array of messages.
- * @param msg_count Number of messages.
+ * @param req       Full chat request (stream must be 1).
+ * @param remote_model  Actual model name at provider.
  * @param cb        Event callback (receives CM_EVENT_* events).
  * @param userdata  User data for callback.
  * @param error     Receives error details on failure.
@@ -69,9 +66,8 @@ int openai_http_chat_stream(
     cm_http_client_t* http,
     const char* base_url,
     const char* api_key,
-    const char* model,
-    const cm_message_t* messages,
-    size_t msg_count,
+    const cm_chat_request_t* req,
+    const char* remote_model,
     cm_event_callback_fn cb,
     void* userdata,
     cm_error_t* error

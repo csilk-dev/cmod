@@ -260,9 +260,8 @@ cm_status_t cm_chat(
             client->http,
             ep->base_url,
             ep->api_key ? ep->api_key : "",
+            req,
             model->remote_model,
-            req->messages,
-            req->message_count,
             response,
             error
         );

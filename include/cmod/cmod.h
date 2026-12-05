@@ -15,6 +15,7 @@
 #include "cmod/cm_request.h"
 #include "cmod/cm_response.h"
 #include "cmod/cm_stream.h"
+#include "cmod/cm_cancel.h"
 #include "cmod/cm_tool.h"
 #include "cmod/cm_transport.h"
 #include "cmod/cm_provider.h"

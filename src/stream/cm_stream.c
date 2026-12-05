@@ -5,27 +5,6 @@
 #include <string.h>
 #include <stdlib.h>
 
-struct cm_cancel_token {
-    volatile int cancelled;
-};
-
-cm_cancel_token_t* cm_cancel_token_create(void) {
-    cm_cancel_token_t* token = (cm_cancel_token_t*)calloc(1, sizeof(*token));
-    return token;
-}
-
-void cm_cancel_token_cancel(cm_cancel_token_t* token) {
-    if (token) token->cancelled = 1;
-}
-
-bool cm_cancel_token_is_cancelled(const cm_cancel_token_t* token) {
-    return token ? token->cancelled != 0 : false;
-}
-
-void cm_cancel_token_destroy(cm_cancel_token_t* token) {
-    free(token);
-}
-
 cm_status_t cm_chat_stream(
     struct cm_client* client,
     const cm_chat_request_t* req,
@@ -66,9 +45,8 @@ cm_status_t cm_chat_stream(
         client->http,
         ep->base_url,
         ep->api_key ? ep->api_key : "",
+        req,
         model->remote_model,
-        req->messages,
-        req->message_count,
         cb,
         userdata,
         error

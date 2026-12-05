@@ -11,6 +11,7 @@
 #include "cmod/cm_types.h"
 #include "cmod/cm_response.h"
 #include "cmod/cm_error.h"
+#include "cmod/cm_cancel.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -61,16 +62,6 @@ typedef enum {
 
 /* Callback type */
 typedef cm_stream_action_t (*cm_event_callback_fn)(const cm_event_t* event, void* userdata);
-
-/**
- * @brief Create a cancel token for streaming operations.
- */
-typedef struct cm_cancel_token cm_cancel_token_t;
-
-cm_cancel_token_t* cm_cancel_token_create(void);
-void cm_cancel_token_cancel(cm_cancel_token_t* token);
-bool cm_cancel_token_is_cancelled(const cm_cancel_token_t* token);
-void cm_cancel_token_destroy(cm_cancel_token_t* token);
 
 /**
  * @brief Stream a chat request.

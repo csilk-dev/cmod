@@ -62,6 +62,7 @@ typedef struct cm_tool_t {
     cm_str_view_t description;
     cm_str_view_t parameters_json_schema;
     bool strict;
+    void* _storage;  /**< Internal: owned copies when set via cm_tool_set_* */
 } cm_tool_t;
 
 /* Tool choice */
@@ -103,6 +104,7 @@ typedef struct {
 void cm_content_part_init(cm_content_part_t* part);
 void cm_message_init(cm_message_t* msg);
 void cm_tool_init(cm_tool_t* tool);
+void cm_tool_cleanup(cm_tool_t* tool);
 void cm_generation_options_init(cm_generation_options_t* opts);
 void cm_chat_request_init(cm_chat_request_t* req);
 

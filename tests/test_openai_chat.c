@@ -62,8 +62,9 @@ int main(void) {
     /* We do not call it here since it requires network access.
      * Just verify the symbol compiles and the function pointer type is sane. */
     int (*chat_fn)(
-        cm_http_client_t*, const char*, const char*, const char*,
-        const cm_message_t*, size_t, cm_chat_response_t**, cm_error_t*
+        cm_http_client_t*, const char*, const char*,
+        const cm_chat_request_t*, const char*,
+        cm_chat_response_t**, cm_error_t*
     ) = openai_http_chat;
     (void)chat_fn;
 

@@ -30,8 +30,12 @@ set(CMODEL_SOURCES
     src/core/cm_config.c
     src/core/cm_request.c
     src/core/cm_response.c
+    src/core/cm_tool.c
+    src/core/cm_allocator.c
+    src/core/cmod.c
     src/transport/curl_http.c
     src/stream/cm_stream.c
+    src/stream/cm_cancel.c
     src/stream/sse_parser.c
     src/providers/openai_chat.c
 )
@@ -45,6 +49,7 @@ set(CMODEL_PUBLIC_HEADERS
     include/cmod/cm_request.h
     include/cmod/cm_response.h
     include/cmod/cm_stream.h
+    include/cmod/cm_cancel.h
     include/cmod/cm_tool.h
     include/cmod/cm_transport.h
     include/cmod/cm_provider.h

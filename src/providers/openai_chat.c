@@ -166,6 +166,68 @@ static char* build_json_body(const cm_chat_request_t* req) {
         pos += (size_t)n;
     }
 
+    /* tools */
+    if (req->tool_count > 0 && req->tools) {
+        n = snprintf(buf + pos, cap - pos, ",\"tools\":[");
+        if (n < 0 || (size_t)n >= cap - pos) goto fail;
+        pos += (size_t)n;
+        for (size_t i = 0; i < req->tool_count; ++i) {
+            const cm_tool_t* t = &req->tools[i];
+            if (i > 0) {
+                if (pos + 1 >= cap) goto fail;
+                buf[pos++] = ',';
+            }
+            n = snprintf(buf + pos, cap - pos,
+                "{\"type\":\"function\",\"function\":{\"name\":\"");
+            if (n < 0 || (size_t)n >= cap - pos) goto fail;
+            pos += (size_t)n;
+            {
+                char esc[1024];
+                size_t elen = json_escape(t->name.data, t->name.len, esc, sizeof(esc));
+                if (elen + pos >= cap) goto fail;
+                memcpy(buf + pos, esc, elen);
+                pos += elen;
+            }
+            n = snprintf(buf + pos, cap - pos, "\",\"description\":\"");
+            if (n < 0 || (size_t)n >= cap - pos) goto fail;
+            pos += (size_t)n;
+            {
+                char esc[2048];
+                size_t elen = json_escape(t->description.data, t->description.len, esc, sizeof(esc));
+                if (elen + pos >= cap) goto fail;
+                memcpy(buf + pos, esc, elen);
+                pos += elen;
+            }
+            n = snprintf(buf + pos, cap - pos, "\",\"parameters\":");
+            if (n < 0 || (size_t)n >= cap - pos) goto fail;
+            pos += (size_t)n;
+            /* parameters is already a JSON object string, insert raw */
+            if (t->parameters_json_schema.data && t->parameters_json_schema.len) {
+                if (pos + t->parameters_json_schema.len >= cap) goto fail;
+                memcpy(buf + pos, t->parameters_json_schema.data, t->parameters_json_schema.len);
+                pos += t->parameters_json_schema.len;
+            } else {
+                if (pos + 2 >= cap) goto fail;
+                buf[pos++] = '{';
+                buf[pos++] = '}';
+            }
+            if (pos + 3 >= cap) goto fail;
+            buf[pos++] = '}';
+            buf[pos++] = '}';
+            buf[pos++] = '}';
+        }
+        if (pos + 1 >= cap) goto fail;
+        buf[pos++] = ']';
+
+        /* tool_choice */
+        const char* tc = "\"auto\"";
+        if (req->tool_choice == CM_TOOL_CHOICE_NONE) tc = "\"none\"";
+        else if (req->tool_choice == CM_TOOL_CHOICE_REQUIRED) tc = "\"required\"";
+        n = snprintf(buf + pos, cap - pos, ",\"tool_choice\":%s", tc);
+        if (n < 0 || (size_t)n >= cap - pos) goto fail;
+        pos += (size_t)n;
+    }
+
     if (req->stream) {
         /* Replace the trailing "stream":false with true */
         const char* sf = "\"stream\":false";
@@ -273,22 +335,17 @@ int openai_http_chat(
     cm_http_client_t* http,
     const char* base_url,
     const char* api_key,
-    const char* model,
-    const cm_message_t* messages,
-    size_t msg_count,
+    const cm_chat_request_t* req,
+    const char* remote_model,
     cm_chat_response_t** resp,
     cm_error_t* error
 ) {
-    cm_chat_request_t req = {0};
-    req.struct_size = sizeof(cm_chat_request_t);
-    req.model_id = cm_str_from_cstr(model);
-    req.messages = (cm_message_t*)messages;
-    req.message_count = msg_count;
-    req.stream = 0;
-    req.tool_choice = CM_TOOL_CHOICE_AUTO;
-    cm_generation_options_init(&req.options);
+    /* Build a local copy with the remote model name and stream=0 */
+    cm_chat_request_t local = *req;
+    local.model_id = cm_str_from_cstr(remote_model);
+    local.stream = 0;
 
-    char* json = build_json_body(&req);
+    char* json = build_json_body(&local);
     if (!json) {
         if (error) error->code = CM_ERR_NOMEM;
         return CM_ERR_NOMEM;
@@ -508,23 +565,17 @@ int openai_http_chat_stream(
     cm_http_client_t* http,
     const char* base_url,
     const char* api_key,
-    const char* model,
-    const cm_message_t* messages,
-    size_t msg_count,
+    const cm_chat_request_t* req,
+    const char* remote_model,
     cm_event_callback_fn cb,
     void* userdata,
     cm_error_t* error
 ) {
-    cm_chat_request_t req = {0};
-    req.struct_size = sizeof(cm_chat_request_t);
-    req.model_id = cm_str_from_cstr(model);
-    req.messages = (cm_message_t*)messages;
-    req.message_count = msg_count;
-    req.stream = 1;
-    req.tool_choice = CM_TOOL_CHOICE_AUTO;
-    cm_generation_options_init(&req.options);
+    cm_chat_request_t local = *req;
+    local.model_id = cm_str_from_cstr(remote_model);
+    local.stream = 1;
 
-    char* json = build_json_body(&req);
+    char* json = build_json_body(&local);
     if (!json) {
         if (error) error->code = CM_ERR_NOMEM;
         return CM_ERR_NOMEM;

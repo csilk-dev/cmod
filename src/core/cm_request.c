@@ -1,5 +1,6 @@
 #include "cmod/cm_request.h"
 #include <string.h>
+#include <stdlib.h>
 
 void cm_content_part_init(cm_content_part_t* part) {
     memset(part, 0, sizeof(*part));
@@ -16,6 +17,16 @@ void cm_tool_init(cm_tool_t* tool) {
     memset(tool, 0, sizeof(*tool));
     tool->struct_size = sizeof(cm_tool_t);
     tool->strict = false;
+}
+
+void cm_tool_cleanup(cm_tool_t* tool) {
+    if (!tool) return;
+    /* _storage is a single block holding all owned strings */
+    free(tool->_storage);
+    tool->_storage = NULL;
+    tool->name = (cm_str_view_t){0};
+    tool->description = (cm_str_view_t){0};
+    tool->parameters_json_schema = (cm_str_view_t){0};
 }
 
 void cm_generation_options_init(cm_generation_options_t* opts) {
