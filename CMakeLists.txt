@@ -34,6 +34,7 @@ set(CMODEL_SOURCES
     src/core/cm_allocator.c
     src/core/cmod.c
     src/core/cm_embed.c
+    src/core/cm_async.c
     src/transport/curl_http.c
     src/stream/cm_stream.c
     src/stream/cm_cancel.c
@@ -59,6 +60,7 @@ set(CMODEL_PUBLIC_HEADERS
     include/cmod/cm_transport.h
     include/cmod/cm_provider.h
     include/cmod/cm_embed.h
+    include/cmod/cm_async.h
     include/cmod/cm_allocator.h
     include/cmod/cm_sse_parser.h
 )

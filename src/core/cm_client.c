@@ -1,8 +1,10 @@
 #define _POSIX_C_SOURCE 199309L
+#define _GNU_SOURCE
 #include "cm_client_internal.h"
 #include "cmod/cm_provider.h"
 #include "cmod/cm_transport.h"
 #include "cmod/cm_config.h"
+#include <curl/curl.h>
 #include <string.h>
 #include <stdlib.h>
 #include <stdio.h>
@@ -62,6 +64,13 @@ cm_client_t* cm_client_create(const cm_client_config_t* cfg, cm_error_t* error) 
     client->config = *cfg;
     client->http = cm_http_client_create();
     if (!client->http) {
+        free(client);
+        if (error) { error->code = CM_ERR_NOMEM; }
+        return NULL;
+    }
+    client->multi = curl_multi_init();
+    if (!client->multi) {
+        cm_http_client_destroy(client->http);
         free(client);
         if (error) { error->code = CM_ERR_NOMEM; }
         return NULL;
@@ -178,6 +187,18 @@ cm_status_t cm_client_start(cm_client_t* client, cm_error_t* error) {
 
 void cm_client_destroy(cm_client_t* client) {
     if (!client) return;
+    /* Clean up pending async requests */
+    cm_async_req_t* ar = client->pending;
+    while (ar) {
+        cm_async_req_t* next = ar->next;
+        if (ar->easy && client->multi) curl_multi_remove_handle((CURLM*)client->multi, (CURL*)ar->easy);
+        if (ar->easy) curl_easy_cleanup((CURL*)ar->easy);
+        free(ar->body);
+        free(ar->resp_buf);
+        free(ar);
+        ar = next;
+    }
+    if (client->multi) curl_multi_cleanup((CURLM*)client->multi);
     if (client->http) {
         cm_http_client_destroy(client->http);
     }

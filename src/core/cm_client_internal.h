@@ -9,6 +9,7 @@
 #include "cmod/cm_client.h"
 #include "cmod/cm_config.h"
 #include "cmod/cm_transport.h"
+#include "cmod/cm_async.h"
 
 /* Internal registry entry (deep-copied strings) */
 typedef struct {
@@ -31,6 +32,20 @@ typedef struct {
     int64_t max_output_tokens;
 } cm_model_entry_t;
 
+/* Async request tracking (Phase 5) */
+typedef struct cm_async_req {
+    void* easy;             /* CURL* */
+    void* multi;            /* CURLM* */
+    char* body;             /* request JSON */
+    char* resp_buf;         /* accumulated response */
+    size_t resp_len;
+    long status_code;
+    cm_async_chat_cb cb;
+    void* userdata;
+    cm_error_t error;
+    struct cm_async_req* next;
+} cm_async_req_t;
+
 struct cm_client {
     cm_client_config_t config;
     cm_http_client_t* http;
@@ -43,6 +58,10 @@ struct cm_client {
     cm_model_entry_t* models;
     size_t model_count;
     size_t model_cap;
+
+    void* multi;            /* CURLM* for async */
+    cm_async_req_t* pending; /* linked list of in-flight async requests */
+    size_t pending_count;
 };
 
 /* Lookup helpers (implemented in cm_client.c) */

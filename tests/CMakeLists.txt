@@ -46,3 +46,7 @@ add_test(NAME test_tool_assembly COMMAND test_tool_assembly)
 add_executable(test_embed test_embed.c)
 target_link_libraries(test_embed PRIVATE cmod)
 add_test(NAME test_embed COMMAND test_embed)
+
+add_executable(test_async test_async.c)
+target_link_libraries(test_async PRIVATE cmod)
+add_test(NAME test_async COMMAND test_async)
