@@ -447,22 +447,8 @@ int gemini_http_chat(cm_http_client_t* http,
             error->code = CM_ERR_HTTP;
             error->http_status = http_resp.status_code;
             error->retry_after_ms = cm_parse_retry_after_ms(&http_resp);
-            yyjson_doc* edoc = cm_json_parse(http_resp.body, strlen(http_resp.body));
-            if (edoc) {
-                const char* ms =
-                    cm_jstr(cm_jget(cm_jget(yyjson_doc_get_root(edoc), "error"), "message"));
-                if (ms) {
-                    static _Thread_local char err_buf[512];
-                    size_t n = strlen(ms);
-                    if (n >= sizeof(err_buf))
-                        n = sizeof(err_buf) - 1;
-                    memcpy(err_buf, ms, n);
-                    err_buf[n] = '\0';
-                    error->message.data = err_buf;
-                    error->message.len = n;
-                }
-                yyjson_doc_free(edoc);
-            }
+            cm_fill_error_details(
+                error, http_resp.body, http_resp.body ? strlen(http_resp.body) : 0, &http_resp);
         }
         cm_http_response_free(&http_resp);
         return CM_ERR_HTTP;

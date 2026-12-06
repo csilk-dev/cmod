@@ -298,9 +298,20 @@ static char* build_json_body_impl(const cm_chat_request_t* req)
         if (jw_key(&w, "top_p") < 0 || jw_val_double(&w, req->options.top_p) < 0)
             goto fail;
     }
-    if (req->options.has_max_output_tokens && req->options.max_output_tokens > 0) {
+    if (req->options.has_max_completion_tokens && req->options.max_completion_tokens > 0) {
+        /* o-series models require max_completion_tokens (max_tokens is rejected) */
+        if (jw_key(&w, "max_completion_tokens") < 0 ||
+            jw_val_int(&w, (long long)req->options.max_completion_tokens) < 0)
+            goto fail;
+    } else if (req->options.has_max_output_tokens && req->options.max_output_tokens > 0) {
         if (jw_key(&w, "max_tokens") < 0 ||
             jw_val_int(&w, (long long)req->options.max_output_tokens) < 0)
+            goto fail;
+    }
+    if (req->options.has_reasoning_effort && req->options.reasoning_effort.len > 0) {
+        if (jw_key(&w, "reasoning_effort") < 0 ||
+            jw_val_str(&w, req->options.reasoning_effort.data, req->options.reasoning_effort.len) <
+                0)
             goto fail;
     }
     if (req->options.has_frequency_penalty) {
@@ -653,22 +664,8 @@ int openai_http_chat(cm_http_client_t* http,
             error->code = CM_ERR_HTTP;
             error->http_status = http_resp.status_code;
             error->retry_after_ms = cm_parse_retry_after_ms(&http_resp);
-            yyjson_doc* edoc = cm_json_parse(http_resp.body, strlen(http_resp.body));
-            if (edoc) {
-                yyjson_val* emsg = cm_jget(cm_jget(yyjson_doc_get_root(edoc), "error"), "message");
-                const char* ms = cm_jstr(emsg);
-                if (ms) {
-                    static _Thread_local char err_buf[512];
-                    size_t n = cm_jlen(emsg);
-                    if (n >= sizeof(err_buf))
-                        n = sizeof(err_buf) - 1;
-                    memcpy(err_buf, ms, n);
-                    err_buf[n] = '\0';
-                    error->message.data = err_buf;
-                    error->message.len = n;
-                }
-                yyjson_doc_free(edoc);
-            }
+            cm_fill_error_details(
+                error, http_resp.body, http_resp.body ? strlen(http_resp.body) : 0, &http_resp);
         }
         cm_http_response_free(&http_resp);
         return CM_ERR_HTTP;

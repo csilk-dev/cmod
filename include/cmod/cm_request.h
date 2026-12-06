@@ -117,6 +117,12 @@ typedef struct {
     double top_p;
     bool has_max_output_tokens;
     int64_t max_output_tokens;
+    /* OpenAI o-series (o1/o3/o4...): send max_completion_tokens instead of
+     * max_tokens, and an optional reasoning_effort ("low"|"medium"|"high"). */
+    bool has_max_completion_tokens;
+    int64_t max_completion_tokens;
+    bool has_reasoning_effort;
+    cm_str_view_t reasoning_effort;
     bool has_frequency_penalty;
     double frequency_penalty; /* -2.0 .. 2.0 */
     bool has_presence_penalty;
