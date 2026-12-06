@@ -5,8 +5,9 @@
  * Encodes unified cm_chat_request_t to OpenAI-compatible JSON
  * and decodes responses back to cm_chat_response_t.
  *
- * JSON encoding/decoding is done manually to avoid a hard dependency
- * on yyjson's non-inline symbols (this build ships yyjson.h only).
+ * JSON encoding uses yyjson's mutable API (json_writer.h); decoding uses
+ * yyjson's read API (provider_util.h). yyjson is vendored and compiled
+ * into the library.
  */
 
 #define _GNU_SOURCE
