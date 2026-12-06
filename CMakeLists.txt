@@ -17,6 +17,8 @@ option(CMODEL_BUILD_TESTS "Build tests" ON)
 option(CMODEL_BUILD_EXAMPLES "Build examples" ON)
 option(USE_ASAN "Enable AddressSanitizer + UBSan" OFF)
 option(USE_TSAN "Enable ThreadSanitizer" OFF)
+option(CMODEL_BUILD_FUZZ "Build libFuzzer targets (requires clang)" OFF)
+option(CMODEL_BUILD_COVERAGE "Build with coverage instrumentation (gcov)" OFF)
 
 if(USE_ASAN)
     add_compile_options(-fsanitize=address,undefined -fno-omit-frame-pointer -g)
@@ -26,6 +28,23 @@ if(USE_TSAN)
     add_compile_options(-fsanitize=thread -fno-omit-frame-pointer -g)
     add_link_options(-fsanitize=thread)
 endif()
+
+if(CMODEL_BUILD_FUZZ)
+    if(NOT CMAKE_C_COMPILER_ID MATCHES "Clang")
+        message(FATAL_ERROR "CMODEL_BUILD_FUZZ requires clang")
+    endif()
+    add_compile_options(-fsanitize=fuzzer,address,undefined -fno-omit-frame-pointer -g -O1)
+    add_link_options(-fsanitize=fuzzer,address,undefined)
+endif()
+
+if(CMODEL_BUILD_COVERAGE)
+    if(NOT CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
+        message(FATAL_ERROR "CMODEL_BUILD_COVERAGE requires gcc or clang")
+    endif()
+    add_compile_options(--coverage -O0 -g)
+    add_link_options(--coverage)
+endif()
+
 
 # libcurl
 find_package(CURL REQUIRED)
@@ -207,3 +226,32 @@ if(CMODEL_BUILD_DOCS)
         ${CMAKE_CURRENT_SOURCE_DIR}/README.md
         COMMENT "Generating API docs")
 endif()
+
+# libFuzzer targets (clang only). Build with:
+#   cmake -B build-fuzz -DCMAKE_C_COMPILER=clang -DCMODEL_BUILD_FUZZ=ON \
+#         -DCMODEL_BUILD_TESTS=OFF -DCMODEL_BUILD_EXAMPLES=OFF
+# Run: ./build-fuzz/tests/fuzz_sse -max_total_time=60 corpus/
+if(CMODEL_BUILD_FUZZ)
+    add_executable(fuzz_sse tests/fuzz_sse.c src/stream/sse_parser.c)
+    target_include_directories(fuzz_sse PRIVATE include third_party/yyjson)
+
+    add_executable(fuzz_provider_sse
+        tests/fuzz_provider_sse.c
+        src/stream/sse_parser.c
+        src/stream/tool_assembly.c
+        src/providers/openai_chat.c
+        src/providers/anthropic_messages.c
+        src/providers/gemini_generate.c
+        src/providers/openai_embed.c
+        src/core/cm_error.c
+        src/core/cm_allocator.c
+        src/transport/curl_http.c
+        third_party/yyjson/yyjson.c)
+    target_include_directories(fuzz_provider_sse PRIVATE
+        include third_party/yyjson src/providers src/stream)
+    target_link_libraries(fuzz_provider_sse PRIVATE CURL::libcurl pthread)
+endif()
+
+# Coverage-instrumented build (gcc/gcov). Build with:
+#   cmake -B build-cov -DCMAKE_BUILD_TYPE=Debug -DCMODEL_BUILD_COVERAGE=ON
+# then: ctest --test-dir build-cov && gcovr -r . --html-details cov.html

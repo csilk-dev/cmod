@@ -48,6 +48,65 @@ jobs:
         if: matrix.sanitizer == 'none' && matrix.build-type == 'Release'
         run: ./build/tests/bench_sse
 
+  fuzz:
+    # Short libFuzzer runs over the SSE parser and all provider stream decoders.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libcurl4-openssl-dev cmake clang
+
+      - name: Build fuzz targets (clang + libFuzzer + ASan/UBSan)
+        run: |
+          cmake -B build-fuzz -DCMAKE_C_COMPILER=clang -DCMAKE_BUILD_TYPE=Debug \
+            -DCMODEL_BUILD_FUZZ=ON -DCMODEL_BUILD_TESTS=OFF -DCMODEL_BUILD_EXAMPLES=OFF
+          cmake --build build-fuzz -j$(nproc)
+
+      - name: Fuzz SSE parser (60s)
+        run: |
+          mkdir -p corpus out
+          printf 'data: {"a":1}\n\ndata: x\r\n\r\n: c\n\nevent: e\ndata: {"b":\n2}\n\n' > corpus/seed
+          ./build-fuzz/fuzz_sse -max_total_time=60 -max_len=8192 out corpus
+
+      - name: Fuzz provider SSE decoders (90s)
+        run: |
+          mkdir -p corpus2
+          printf 'data: {"choices":[{"delta":{"content":"x"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n' > corpus2/s1
+          printf 'event: content_block_delta\ndata: {"type":"content_block_delta","delta":{"type":"text_delta","text":"hi"}}\n\n' > corpus2/s2
+          ./build-fuzz/fuzz_provider_sse -max_total_time=90 -max_len=8192 out corpus2
+
+  coverage:
+    # gcov coverage report over the full test suite.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libcurl4-openssl-dev cmake build-essential python3-pip
+          sudo pip3 install --break-system-packages gcovr || pip3 install gcovr
+
+      - name: Build with coverage
+        run: |
+          cmake -B build-cov -DCMAKE_BUILD_TYPE=Debug -DCMODEL_BUILD_COVERAGE=ON \
+            -DCMODEL_BUILD_EXAMPLES=OFF
+          cmake --build build-cov -j$(nproc)
+
+      - name: Run tests
+        run: ctest --test-dir build-cov --output-on-failure
+
+      - name: Coverage report
+        run: |
+          cd build-cov
+          gcovr -r ../.. --html-details coverage.html \
+            --exclude '.*tests.*' --exclude '.*third_party.*' --exclude '.*examples.*' --exclude '.*bench.*'
+          gcovr -r ../.. --exclude '.*tests.*' --exclude '.*third_party.*' --exclude '.*examples.*' --exclude '.*bench.*' \
+            --fail-under-line 65
+
   package-install:
     # Verify CMake install/export + pkg-config with an external consumer.
     runs-on: ubuntu-latest

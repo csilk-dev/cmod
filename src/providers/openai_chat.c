@@ -857,3 +857,30 @@ int openai_http_chat_stream(cm_http_client_t* http,
         error->code = CM_OK;
     return CM_OK;
 }
+
+/* Test hook: parse an OpenAI SSE stream string without network (used by tests/fuzz). */
+int cm_test_openai_sse_stream(const char* sse_stream, cm_event_callback_fn cb, void* userdata)
+{
+    cm_sse_parser_t* parser = cm_sse_parser_create();
+    cm_tool_assembler_t* asm = cm_tool_assembler_create();
+    if (!parser || !asm) {
+        cm_sse_parser_destroy(parser);
+        cm_tool_assembler_destroy(asm);
+        return CM_ERR_NOMEM;
+    }
+    stream_parse_ctx_t parse_ctx = {cb, userdata, asm, 0, 0};
+    struct sse_feed_ctx feed_ctx = {parser, sse_data_handler, &parse_ctx};
+    size_t len = strlen(sse_stream);
+    size_t off = 0;
+    while (off < len && !parse_ctx.done) {
+        size_t chunk = len - off;
+        if (chunk > 64)
+            chunk = 64; /* simulate arbitrary TCP chunking */
+        cm_sse_parser_feed(parser, sse_stream + off, chunk, sse_data_handler, &parse_ctx);
+        off += chunk;
+    }
+    cm_sse_parser_destroy(parser);
+    cm_tool_assembler_destroy(asm);
+    (void)feed_ctx;
+    return CM_OK;
+}
