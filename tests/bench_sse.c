@@ -29,6 +29,8 @@ int main(void)
     size_t tlen = strlen(template);
     size_t total = nevents * tlen;
     char* stream = malloc(total + 1);
+    if (!stream)
+        return 1;
     for (size_t i = 0; i < nevents; ++i)
         memcpy(stream + i * tlen, template, tlen);
 

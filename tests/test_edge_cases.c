@@ -55,6 +55,7 @@ int main(void)
     /* --- SSE parser: very long line (> line_buf) returns -1 --- */
     {
         char* big = malloc(70000);
+        assert(big != NULL);
         memset(big, 'a', 69999);
         big[69999] = '\n';
         int rc = cm_sse_parser_feed(p, big, 70000, count_cb, NULL);
