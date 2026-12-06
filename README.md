@@ -10,12 +10,19 @@ A lightweight, embeddable C SDK for unified access to multiple AI model provider
 - **Streaming (SSE)** — incremental event callbacks: `TEXT_DELTA`, `TOOL_CALL_*`, `USAGE`, `FINISH`
 - **Tool calling** — unified tool definitions + streaming tool-call assembly (up to 16 parallel calls)
 - **Embedding & Rerank** — `cm_embed()` / `cm_rerank()` via OpenAI-compatible endpoints
-- **Async mode** — `cm_chat_async()` + `cm_client_poll()` with curl-multi for concurrent requests
+- **Async mode** — `cm_chat_async()` / `cm_embed_async()` / `cm_rerank_async()` + `cm_client_poll()` with curl-multi
+- **Observability** — log callback + per-request metrics (attempts, latency, status) on the client config
+- **Hardened transport** — response size cap, TLS/proxy/CA config, keep-alive reuse, `Retry-After` honored, keys scrubbed
+- **Production-tested** — 19 tests incl. e2e vs a local mock HTTP server, ASan/TSan, libFuzzer fuzzing, gcov coverage in CI
 - **Endpoint/Model registry** — configure multiple providers, route by model ID and protocol
 - **Retry with backoff** — automatic exponential backoff on transient errors
 - **Cancellation** — cooperative cancel tokens for long-running requests
 - **Clean error model** — structured `cm_error_t` with HTTP status, retry hints
 - **C11 compatible** — public headers work with C11 and C++ (extern "C")
+
+## Documentation
+
+Full usage guide: [docs/USAGE.md](docs/USAGE.md) — providers, streaming, tool loop, errors, async, observability, testing.
 
 ## Quick Start
 

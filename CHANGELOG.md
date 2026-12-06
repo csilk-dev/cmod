@@ -5,6 +5,33 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- Transport hardening: response size cap (`CM_ERR_TOO_LARGE`, default 64 MB),
+  `CURLOPT_NOSIGNAL`, `cm_http_client_create_ex()` with TLS verify/CA/proxy/
+  redirects/user-agent/timeouts, `cm_http_response_header()`, connection reuse
+- `Retry-After` (delta-seconds or HTTP-date) parsed by all adapters into
+  `error->retry_after_ms`; client retry loop honors it before backoff
+- API keys `explicit_bzero`'d on registry cleanup
+- Observability: `cm_log_fn` + `cm_metrics_fn` on `cm_client_config_t`
+  (`cm_request_metrics_t`: op, attempts, duration_ms, http_status, status)
+- Async embed/rerank: `cm_embed_async()` / `cm_rerank_async()`; async decoding
+  reuses the exact sync provider decoders (`cm_openai_decode_*_body`)
+- OpenAI o-series: `max_completion_tokens` + `reasoning_effort` generation options
+- Structured provider errors: `error->provider_code` and `error->request_id`
+  populated by all adapters via `cm_fill_error_details()`
+- `cm_test_openai_sse_stream()` hook; `examples/tool_loop.c` agentic
+  function-calling loop; `docs/USAGE.md`
+- Tests: `test_hardening`, `test_e2e_mock` (local Python mock server, real HTTP
+  for all 3 providers + embed/rerank + 429 + size cap + timeout), 19 total
+- CI: libFuzzer job (`fuzz_sse`, `fuzz_provider_sse`), gcov coverage job,
+  package-install smoke
+
+### Fixed
+- OpenAI `[DONE]` no longer emits a duplicate FINISH when the stream already
+  carried `finish_reason`
+
 ## [0.1.0] - 2026-12-05
 
 ### Added

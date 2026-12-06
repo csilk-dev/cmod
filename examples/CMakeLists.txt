@@ -9,3 +9,5 @@ target_link_libraries(embed_demo PRIVATE cmod)
 
 add_executable(async_demo async_demo.c)
 target_link_libraries(async_demo PRIVATE cmod)
+add_executable(tool_loop tool_loop.c)
+target_link_libraries(tool_loop PRIVATE cmod)
