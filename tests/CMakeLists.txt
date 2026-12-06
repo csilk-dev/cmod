@@ -54,3 +54,10 @@ add_test(NAME test_async COMMAND test_async)
 add_executable(test_edge_cases test_edge_cases.c)
 target_link_libraries(test_edge_cases PRIVATE cmod)
 add_test(NAME test_edge_cases COMMAND test_edge_cases)
+
+# OOM fault-injection test: wrap malloc/calloc/realloc to inject failures
+add_executable(test_oom test_oom.c)
+target_link_libraries(test_oom PRIVATE cmod)
+target_link_options(test_oom PRIVATE
+    -Wl,--wrap=malloc -Wl,--wrap=calloc -Wl,--wrap=realloc)
+add_test(NAME test_oom COMMAND test_oom)
