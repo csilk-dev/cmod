@@ -19,6 +19,9 @@ typedef void* (*cm_malloc_fn)(void* ctx, size_t size);
 typedef void* (*cm_realloc_fn)(void* ctx, void* ptr, size_t size);
 typedef void (*cm_free_fn)(void* ctx, void* ptr);
 
+/** @brief Custom allocator (malloc/realloc/free triple + context). */
+/** @brief Custom allocator (malloc/realloc/free + context).  */
+/** @brief Custom allocator. */
 typedef struct {
     void* ctx;
     cm_malloc_fn malloc_fn;

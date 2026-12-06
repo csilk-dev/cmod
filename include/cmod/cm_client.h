@@ -34,6 +34,8 @@ typedef struct {
     size_t max_idle_connections; /**< Default 16 */
     int timeout_ms;              /**< Default 30000 */
     int max_retries;             /**< Default 3 */
+    bool failover;               /**< Try other endpoints of the same protocol when
+                                      the model's endpoint fails (default true) */
     cm_log_fn log_fn;            /**< Optional log callback (NULL = silent) */
     void* log_userdata;
     cm_metrics_fn metrics_fn; /**< Optional per-request metrics callback */

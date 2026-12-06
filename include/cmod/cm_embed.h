@@ -19,7 +19,7 @@ struct cm_client; /* forward */
 /* ==================== Embedding ==================== */
 
 typedef struct {
-    uint32_t struct_size;
+    uint32_t struct_size; /**< Must equal sizeof of this struct */
     cm_str_view_t model_id;
     const cm_str_view_t* inputs; /**< Array of input strings (or single string) */
     size_t input_count;
@@ -27,6 +27,8 @@ typedef struct {
     cm_str_view_t encoding_format; /**< "" or "float" (default) or "base64" */
 } cm_embed_request_t;
 
+/** @brief Embedding response: float vectors + usage. */
+/** @brief Embedding response: float vectors + usage.  */
 typedef struct {
     char* model;
     float* embeddings; /**< [input_count * dimension] flattened */
@@ -49,8 +51,9 @@ void cm_embed_response_destroy(cm_embed_response_t* resp);
 
 /* ==================== Rerank ==================== */
 
+/** @brief Rerank request: model, query, documents, top_n. */
 typedef struct {
-    uint32_t struct_size;
+    uint32_t struct_size; /**< Must equal sizeof of this struct */
     cm_str_view_t model_id;
     cm_str_view_t query;
     const cm_str_view_t* documents; /**< Array of document strings */
@@ -58,11 +61,15 @@ typedef struct {
     int top_n; /**< 0 = all */
 } cm_rerank_request_t;
 
+/** @brief One rerank result: document index + relevance score.  */
 typedef struct {
     int index;   /**< Original document index */
     float score; /**< Relevance score */
 } cm_rerank_result_t;
 
+/** @brief Rerank response: scored result indices. */
+/** @brief Rerank response: scored result indices + usage.  */
+/** @brief Rerank response. */
 typedef struct {
     cm_rerank_result_t* results;
     size_t result_count;

@@ -105,6 +105,27 @@ cm_chat_stream(client, &req, NULL, on_event, NULL, &err);
 408/429/5xx/network/timeout, honoring `Retry-After`, with exponential
 backoff capped at 30 s.
 
+## Reliability: retry, Retry-After, failover
+
+- Every sync API (`cm_chat`, `cm_embed`, `cm_rerank`) retries transient
+  failures (408/429/5xx/network/timeout) with exponential backoff, honoring
+  the server's `Retry-After` header (capped at 5 min; backoff itself capped
+  at 30 s). Default `max_retries = 3`, configurable per client.
+- **Endpoint failover** (default on, `cfg.failover`): if the model's
+  endpoint fails, the call automatically fails over to other registered
+  endpoints with the same protocol, in registration order. Disable with
+  `cfg.failover = false`.
+- **Streaming** retries/fails over only when the failure happened *before
+  the first event* was delivered — once partial output reached your
+  callback, retrying would duplicate content, so the error is returned
+  immediately instead.
+
+## C++ compatibility
+
+All public headers are `extern "C"`-guarded and compile as C++ (verified by
+`test_cpp_headers`, built when tests are enabled). Link against `cmod::cmod`
+from a C++ CMake target as usual.
+
 ## Observability
 
 ```c

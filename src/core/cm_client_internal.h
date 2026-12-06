@@ -71,6 +71,12 @@ struct cm_client {
 const cm_endpoint_entry_t* cm_client_find_endpoint(const cm_client_t* c, cm_str_view_t id);
 const cm_model_entry_t* cm_client_find_model(const cm_client_t* c, cm_str_view_t id);
 
+/* Endpoint candidate list (failover): model's endpoint first, then other
+ * same-protocol endpoints when failover is enabled (cm_client.c). */
+size_t collect_endpoints(const cm_client_t* client,
+                         const cm_model_entry_t* model,
+                         const cm_endpoint_entry_t** out);
+
 /* Observability helpers (implemented in cm_client.c) */
 void cm_client_log(const cm_client_t* c, cm_log_level_t level, const char* fmt, ...);
 void cm_client_emit_metrics(const cm_client_t* c,

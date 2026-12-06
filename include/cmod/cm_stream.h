@@ -33,24 +33,25 @@ typedef enum {
     CM_EVENT_ERROR
 } cm_event_type_t;
 
-/* Tool call delta (streaming) */
+/** @brief Tool call delta (streaming)  */
 typedef struct {
-    uint32_t struct_size;
+    uint32_t struct_size;         /**< Must equal sizeof of this struct */
     int index;                    /**< Tool call index (for parallel calls) */
     cm_str_view_t id;             /**< Set on first chunk */
     cm_str_view_t function_name;  /**< Set on first chunk */
     cm_str_view_t arguments_json; /**< Fragment; accumulated across chunks */
 } cm_tool_call_delta_t;
 
-/* Complete tool call (emitted as CM_EVENT_TOOL_CALL_READY) */
+/** @brief Complete tool call (emitted as CM_EVENT_TOOL_CALL_READY)  */
 typedef struct {
-    uint32_t struct_size;
+    uint32_t struct_size; /**< Must equal sizeof of this struct */
     cm_str_view_t id;
     cm_str_view_t function_name;
     cm_str_view_t arguments_json; /**< Complete accumulated JSON */
 } cm_tool_call_t;
 
 /* Event union */
+/** @brief Streaming event delivered to the event callback.  */
 typedef struct {
     cm_event_type_t type;
     cm_str_view_t sse_event; /**< Raw SSE "event:" field (e.g. Anthropic "content_block_delta"),

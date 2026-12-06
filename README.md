@@ -22,7 +22,7 @@ A lightweight, embeddable C SDK for unified access to multiple AI model provider
 
 ## Documentation
 
-Full usage guide: [docs/USAGE.md](docs/USAGE.md) — providers, streaming, tool loop, errors, async, observability, testing.
+Full usage guide: `docs/USAGE.md` — providers, streaming, tool loop, errors, async, observability, testing.
 
 ## Quick Start
 

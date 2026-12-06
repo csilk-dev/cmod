@@ -17,10 +17,10 @@ extern "C" {
 
 typedef struct cm_http_client cm_http_client_t;
 
-/* HTTP client configuration (production hardening).
- * Zero-initialized via cm_http_client_config_init() gives secure defaults. */
+/** HTTP client configuration (production hardening).
+ * Zero-initialized via cm_http_client_config_init() gives secure defaults.  */
 typedef struct {
-    uint32_t struct_size;
+    uint32_t struct_size;      /**< Must equal sizeof of this struct */
     bool verify_peer;          /**< TLS certificate verification (default true) */
     bool verify_host;          /**< TLS hostname verification (default true) */
     cm_str_view_t ca_path;     /**< Custom CA bundle path (empty = system default) */
@@ -38,6 +38,7 @@ typedef struct {
  */
 void cm_http_client_config_init(cm_http_client_config_t* cfg);
 
+/** @brief Buffered HTTP response: status, headers blob, body.  */
 typedef struct {
     int status_code;
     char* body;
@@ -80,7 +81,7 @@ int cm_http_post(cm_http_client_t* client,
  * @param resp Response whose headers were captured.
  * @param name Header name, e.g. "Retry-After".
  * @return Pointer to the value inside resp->headers (not NUL-terminated;
- *         ends at '\n' or '\r'), or NULL if absent.
+ *         ends at the line terminator), or NULL if absent.
  */
 const char* cm_http_response_header(const cm_http_response_t* resp, const char* name);
 

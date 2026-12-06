@@ -91,6 +91,13 @@ target_include_directories(test_hardening PRIVATE
 target_link_libraries(test_hardening PRIVATE cmod)
 add_test(NAME test_hardening COMMAND test_hardening)
 
+# C++ header compatibility: every public header must compile as C++
+if(CMAKE_CXX_COMPILER)
+    add_executable(test_cpp_headers test_cpp_headers.cpp)
+    target_link_libraries(test_cpp_headers PRIVATE cmod)
+    add_test(NAME test_cpp_headers COMMAND test_cpp_headers)
+endif()
+
 # End-to-end against a local mock HTTP server.
 # The test binary forks/execs mock_server.py itself (path via CMOD_MOCK_SERVER env
 # or compile definition), so plain CTest works.

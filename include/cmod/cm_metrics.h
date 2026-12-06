@@ -7,7 +7,7 @@
  *   cm_client_config_t cfg;
  *   cm_client_config_init(&cfg);
  *   cfg.log_fn = my_log;            cfg.log_userdata = NULL;
- *   cfg.metrics_fn = my_metrics;    cfg.metrics_userdata = &my_stats;
+ *   cfg.metrics_fn = my_metrics;    cfg.metrics_userdata = my_stats;
  *
  * The log callback receives human-readable messages (retries, failures).
  * The metrics callback fires exactly once per public API call with the

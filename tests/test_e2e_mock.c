@@ -466,6 +466,109 @@ int main(void)
         cm_http_client_destroy(http);
     }
 
+    /* ========== endpoint failover: dead primary -> live secondary ========== */
+    {
+        cm_client_config_t cc;
+        cm_client_config_init(&cc);
+        cc.failover = true;
+        cc.max_retries = 0; /* no per-endpoint retries: fail over immediately */
+        cm_client_t* c = cm_client_create(&cc, &err);
+        assert(c);
+
+        /* primary: unreachable */
+        cm_endpoint_config_t ep1;
+        cm_endpoint_config_init(&ep1);
+        ep1.id = CM_STR_LIT("dead");
+        ep1.base_url = CM_STR_LIT("http://127.0.0.1:1");
+        ep1.api_key = CM_STR_LIT("sk-x");
+        ep1.protocol = CM_PROTOCOL_OPENAI_CHAT;
+        ep1.timeout_ms = 500;
+        assert(cm_client_add_endpoint(c, &ep1, &err) == CM_OK);
+
+        /* secondary: the mock server, same protocol */
+        cm_endpoint_config_t ep2;
+        cm_endpoint_config_init(&ep2);
+        ep2.id = CM_STR_LIT("alive");
+        ep2.base_url = cm_str_from_cstr(g_base);
+        ep2.api_key = CM_STR_LIT("sk-x");
+        ep2.protocol = CM_PROTOCOL_OPENAI_CHAT;
+        ep2.timeout_ms = 5000;
+        assert(cm_client_add_endpoint(c, &ep2, &err) == CM_OK);
+
+        cm_model_config_t m;
+        cm_model_config_init(&m);
+        m.id = CM_STR_LIT("mock");
+        m.endpoint_id = CM_STR_LIT("dead"); /* points at the dead one */
+        m.remote_model = CM_STR_LIT("mock-model");
+        assert(cm_client_add_model(c, &m, &err) == CM_OK);
+
+        cm_chat_request_t req = make_req();
+        cm_chat_response_t* resp = NULL;
+        cm_status_t rc = cm_chat(c, &req, NULL, &resp, &err);
+        assert(rc == CM_OK); /* served by the failover endpoint */
+        assert(resp && strcmp(resp->choices[0].parts[0].as.text.data, "Hello world") == 0);
+        cm_chat_response_destroy(resp);
+
+        /* failover disabled -> must fail */
+        cm_client_config_t cc2;
+        cm_client_config_init(&cc2);
+        cc2.failover = false;
+        cc2.max_retries = 0;
+        cm_client_t* c2 = cm_client_create(&cc2, &err);
+        assert(c2);
+        cm_endpoint_config_t e1 = ep1, e2 = ep2;
+        assert(cm_client_add_endpoint(c2, &e1, &err) == CM_OK);
+        assert(cm_client_add_endpoint(c2, &e2, &err) == CM_OK);
+        cm_model_config_t m2 = m;
+        assert(cm_client_add_model(c2, &m2, &err) == CM_OK);
+        rc = cm_chat(c2, &req, NULL, &resp, &err);
+        assert(rc != CM_OK); /* no failover: dead primary fails the call */
+        cm_client_destroy(c2);
+
+        cm_client_destroy(c);
+    }
+
+    /* ========== stream failover: dead primary -> live secondary ========== */
+    {
+        cm_client_config_t cc;
+        cm_client_config_init(&cc);
+        cc.failover = true;
+        cc.max_retries = 0;
+        cm_client_t* c = cm_client_create(&cc, &err);
+        assert(c);
+        cm_endpoint_config_t ep1;
+        cm_endpoint_config_init(&ep1);
+        ep1.id = CM_STR_LIT("dead");
+        ep1.base_url = CM_STR_LIT("http://127.0.0.1:1");
+        ep1.api_key = CM_STR_LIT("sk-x");
+        ep1.protocol = CM_PROTOCOL_OPENAI_CHAT;
+        ep1.timeout_ms = 500;
+        assert(cm_client_add_endpoint(c, &ep1, &err) == CM_OK);
+        cm_endpoint_config_t ep2;
+        cm_endpoint_config_init(&ep2);
+        ep2.id = CM_STR_LIT("alive");
+        ep2.base_url = cm_str_from_cstr(g_base);
+        ep2.api_key = CM_STR_LIT("sk-x");
+        ep2.protocol = CM_PROTOCOL_OPENAI_CHAT;
+        ep2.timeout_ms = 5000;
+        assert(cm_client_add_endpoint(c, &ep2, &err) == CM_OK);
+        cm_model_config_t m;
+        cm_model_config_init(&m);
+        m.id = CM_STR_LIT("mock");
+        m.endpoint_id = CM_STR_LIT("dead");
+        m.remote_model = CM_STR_LIT("mock-model");
+        assert(cm_client_add_model(c, &m, &err) == CM_OK);
+
+        cm_chat_request_t req = make_req();
+        req.stream = 1;
+        acc_t a = {0};
+        cm_status_t rc = cm_chat_stream(c, &req, NULL, acc_cb, &a, &err);
+        assert(rc == CM_OK);
+        assert(strcmp(a.text, "Hello world") == 0);                  /* streamed via failover */
+        assert(a.finishes == 1 && a.reason == CM_FINISH_TOOL_CALLS); /* mock's last chunk */
+        cm_client_destroy(c);
+    }
+
     cm_error_cleanup(&err);
     printf("test_e2e_mock passed.\n");
     return 0;

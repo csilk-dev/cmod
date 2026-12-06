@@ -50,7 +50,7 @@ typedef enum {
  * @brief Endpoint configuration.
  */
 typedef struct {
-    uint32_t struct_size;
+    uint32_t struct_size;      /**< Must equal sizeof of this struct */
     cm_str_view_t id;          /**< Unique endpoint ID */
     cm_str_view_t base_url;    /**< e.g. "https://api.openai.com/v1" */
     cm_protocol_t protocol;    /**< Provider protocol */
@@ -65,7 +65,7 @@ typedef struct {
  * @brief Model configuration.
  */
 typedef struct {
-    uint32_t struct_size;
+    uint32_t struct_size;       /**< Must equal sizeof of this struct */
     cm_str_view_t id;           /**< SDK-internal model ID */
     cm_str_view_t endpoint_id;  /**< References an endpoint */
     cm_str_view_t remote_model; /**< Actual model name at provider */

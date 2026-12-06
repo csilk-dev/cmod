@@ -26,6 +26,8 @@ typedef enum {
 } cm_finish_reason_t;
 
 /* Token usage */
+/** @brief Token usage statistics.  */
+/** @brief Token usage statistics. */
 typedef struct {
     uint64_t prompt_tokens;
     uint64_t completion_tokens;
@@ -35,7 +37,8 @@ typedef struct {
 } cm_usage_t;
 
 /* Chat response (non-opaque in Phase 1 for adapter convenience) */
-typedef struct cm_chat_response {
+typedef /** @brief Chat response: choices (messages with parts/tool_calls), finish reason, usage. */
+    struct cm_chat_response {
     char* id;
     char* object;
     int created;

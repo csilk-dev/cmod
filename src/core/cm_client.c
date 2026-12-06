@@ -55,6 +55,7 @@ void cm_client_config_init(cm_client_config_t* cfg)
     cfg->max_idle_connections = 16;
     cfg->timeout_ms = 30000;
     cfg->max_retries = 3;
+    cfg->failover = true;
 }
 
 /* ---- observability ---- */
@@ -326,6 +327,36 @@ static void sleep_ms(int ms)
     nanosleep(&ts, NULL);
 }
 
+/* Build the candidate endpoint list for a model: the model's own endpoint
+ * first, then (if failover is enabled) every other registered endpoint with
+ * the same protocol, in registration order. Returns count; fills `out`. */
+size_t collect_endpoints(const cm_client_t* client,
+                         const cm_model_entry_t* model,
+                         const cm_endpoint_entry_t** out)
+{
+    size_t n = 0;
+    const cm_endpoint_entry_t* primary =
+        cm_client_find_endpoint(client, cm_str_from_cstr(model->endpoint_id));
+    if (primary)
+        out[n++] = primary;
+    if (client->config.failover && primary) {
+        for (size_t i = 0; i < client->endpoint_count; ++i) {
+            const cm_endpoint_entry_t* e = &client->endpoints[i];
+            if (e == primary || e->protocol != primary->protocol)
+                continue;
+            bool dup = false;
+            for (size_t j = 0; j < n; ++j)
+                if (out[j] == e) {
+                    dup = true;
+                    break;
+                }
+            if (!dup)
+                out[n++] = e;
+        }
+    }
+    return n;
+}
+
 /* ---- chat ---- */
 cm_status_t cm_chat(cm_client_t* client,
                     const cm_chat_request_t* req,
@@ -355,133 +386,133 @@ cm_status_t cm_chat(cm_client_t* client,
         return CM_ERR_INVALID_ARG;
     }
 
-    /* Look up endpoint */
-    const cm_endpoint_entry_t* ep =
-        cm_client_find_endpoint(client, cm_str_from_cstr(model->endpoint_id));
-    if (!ep) {
+    /* Candidate endpoints: model's own first, then same-protocol failovers */
+    const cm_endpoint_entry_t* candidates[64];
+    size_t ncand = collect_endpoints(client, model, candidates);
+    if (ncand == 0) {
         error->code = CM_ERR_INVALID_ARG;
         return CM_ERR_INVALID_ARG;
     }
 
-    /* Retry with exponential backoff (per spec: 100ms * 2^attempt + jitter, max 30s) */
     int max_retries = client->config.max_retries > 0 ? client->config.max_retries : 3;
     int64_t start_ms = cm_now_ms();
-
     cm_status_t rc = CM_ERR_UNKNOWN;
-    for (int attempt = 0; attempt <= max_retries; ++attempt) {
-        if (cancel && cm_cancel_token_is_cancelled(cancel)) {
-            error->code = CM_ERR_CANCELLED;
-            return CM_ERR_CANCELLED;
-        }
 
-        /* Route by protocol */
-        switch (ep->protocol) {
-        case CM_PROTOCOL_OPENAI_CHAT:
-            rc = (cm_status_t)openai_http_chat(client->http,
-                                               ep->base_url,
-                                               ep->api_key ? ep->api_key : "",
-                                               req,
-                                               model->remote_model,
-                                               response,
-                                               error);
-            break;
-        case CM_PROTOCOL_ANTHROPIC_MESSAGES:
-            rc = (cm_status_t)anthropic_http_chat(client->http,
-                                                  ep->base_url,
-                                                  ep->api_key ? ep->api_key : "",
-                                                  ep->api_version ? ep->api_version : "2023-06-01",
-                                                  req,
-                                                  model->remote_model,
-                                                  response,
-                                                  error);
-            break;
-        case CM_PROTOCOL_GEMINI_GENERATE:
-            rc = (cm_status_t)gemini_http_chat(client->http,
-                                               ep->base_url,
-                                               ep->api_key ? ep->api_key : "",
-                                               req,
-                                               model->remote_model,
-                                               response,
-                                               error);
-            break;
-        default:
-            error->code = CM_ERR_INVALID_ARG;
-            return CM_ERR_INVALID_ARG;
-        }
-
-        if (rc == CM_OK) {
-            cm_client_emit_metrics(client,
-                                   CM_OP_CHAT,
-                                   req->model_id,
-                                   ep,
-                                   attempt + 1,
-                                   start_ms,
-                                   (int)error->http_status,
-                                   CM_OK);
-            return CM_OK;
-        }
-
-        /* Don't retry on non-retryable errors */
-        if (rc != CM_ERR_HTTP && rc != CM_ERR_NETWORK && rc != CM_ERR_TIMEOUT) {
-            cm_client_emit_metrics(client,
-                                   CM_OP_CHAT,
-                                   req->model_id,
-                                   ep,
-                                   attempt + 1,
-                                   start_ms,
-                                   (int)error->http_status,
-                                   rc);
-            return rc;
-        }
-        if (error->http_status > 0 && is_retryable_http((int)error->http_status) != CM_OK) {
-            cm_client_emit_metrics(client,
-                                   CM_OP_CHAT,
-                                   req->model_id,
-                                   ep,
-                                   attempt + 1,
-                                   start_ms,
-                                   (int)error->http_status,
-                                   rc);
-            return rc;
-        }
-        cm_client_log(client,
-                      CM_LOG_WARN,
-                      "cm_chat model=%.*s attempt=%d failed (code=%d http=%ld), retrying",
-                      (int)req->model_id.len,
-                      req->model_id.data,
-                      attempt + 1,
-                      rc,
-                      error->http_status);
-
-        /* Backoff before next attempt: honor server Retry-After (RFC 9110)
-         * when present, else exponential backoff 100ms * 2^attempt, max 30s */
-        if (attempt < max_retries) {
-            int64_t delay;
-            if (error->retry_after_ms > 0) {
-                delay = error->retry_after_ms;
-                if (delay > 300000)
-                    delay = 300000; /* cap 5 min */
-            } else {
-                delay = 100 * (1LL << attempt);
-                if (delay > 30000)
-                    delay = 30000;
+    for (size_t ei = 0; ei < ncand; ++ei) {
+        const cm_endpoint_entry_t* ep = candidates[ei];
+        int attempt;
+        for (attempt = 0; attempt <= max_retries; ++attempt) {
+            if (cancel && cm_cancel_token_is_cancelled(cancel)) {
+                error->code = CM_ERR_CANCELLED;
+                return CM_ERR_CANCELLED;
             }
-            sleep_ms((int)delay);
-        }
+
+            /* Route by protocol */
+            switch (ep->protocol) {
+            case CM_PROTOCOL_OPENAI_CHAT:
+                rc = (cm_status_t)openai_http_chat(client->http,
+                                                   ep->base_url,
+                                                   ep->api_key ? ep->api_key : "",
+                                                   req,
+                                                   model->remote_model,
+                                                   response,
+                                                   error);
+                break;
+            case CM_PROTOCOL_ANTHROPIC_MESSAGES:
+                rc = (cm_status_t)anthropic_http_chat(client->http,
+                                                      ep->base_url,
+                                                      ep->api_key ? ep->api_key : "",
+                                                      ep->api_version ? ep->api_version
+                                                                      : "2023-06-01",
+                                                      req,
+                                                      model->remote_model,
+                                                      response,
+                                                      error);
+                break;
+            case CM_PROTOCOL_GEMINI_GENERATE:
+                rc = (cm_status_t)gemini_http_chat(client->http,
+                                                   ep->base_url,
+                                                   ep->api_key ? ep->api_key : "",
+                                                   req,
+                                                   model->remote_model,
+                                                   response,
+                                                   error);
+                break;
+            default:
+                error->code = CM_ERR_INVALID_ARG;
+                return CM_ERR_INVALID_ARG;
+            }
+
+            if (rc == CM_OK) {
+                cm_client_emit_metrics(client,
+                                       CM_OP_CHAT,
+                                       req->model_id,
+                                       ep,
+                                       attempt + 1,
+                                       start_ms,
+                                       (int)error->http_status,
+                                       CM_OK);
+                return CM_OK;
+            }
+
+            /* Non-retryable errors or exhausted retries: break to fail over to
+             * the next candidate endpoint (metrics are emitted once, at the end) */
+            if (rc != CM_ERR_HTTP && rc != CM_ERR_NETWORK && rc != CM_ERR_TIMEOUT)
+                break;
+            if (error->http_status > 0 && is_retryable_http((int)error->http_status) != CM_OK)
+                break;
+            if (attempt == max_retries)
+                break;
+            cm_client_log(client,
+                          CM_LOG_WARN,
+                          "cm_chat model=%.*s ep=%s attempt=%d failed (code=%d http=%ld), retrying",
+                          (int)req->model_id.len,
+                          req->model_id.data,
+                          ep->id,
+                          attempt + 1,
+                          rc,
+                          error->http_status);
+
+            /* Backoff before next attempt: honor server Retry-After (RFC 9110)
+             * when present, else exponential backoff 100ms * 2^attempt, max 30s */
+            if (attempt < max_retries) {
+                int64_t delay;
+                if (error->retry_after_ms > 0) {
+                    delay = error->retry_after_ms;
+                    if (delay > 300000)
+                        delay = 300000; /* cap 5 min */
+                } else {
+                    delay = 100 * (1LL << attempt);
+                    if (delay > 30000)
+                        delay = 30000;
+                }
+                sleep_ms((int)delay);
+            }
+        } /* end for(attempt) */
+        if (ei + 1 < ncand)
+            cm_client_log(client,
+                          CM_LOG_WARN,
+                          "cm_chat model=%.*s ep=%s failed (code=%d http=%ld), failing over to %s",
+                          (int)req->model_id.len,
+                          req->model_id.data,
+                          ep->id,
+                          rc,
+                          error->http_status,
+                          candidates[ei + 1]->id);
     }
 
     cm_client_log(client,
                   CM_LOG_ERROR,
-                  "cm_chat model=%.*s exhausted %d attempts (code=%d http=%ld)",
+                  "cm_chat model=%.*s failed on all %zu endpoint(s) (code=%d http=%ld)",
                   (int)req->model_id.len,
                   req->model_id.data,
-                  max_retries + 1,
+                  ncand,
                   rc,
                   error->http_status);
     cm_client_emit_metrics(client,
                            CM_OP_CHAT,
                            req->model_id,
-                           ep,
+                           candidates[ncand - 1],
                            max_retries + 1,
                            start_ms,
                            (int)error->http_status,

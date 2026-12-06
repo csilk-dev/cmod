@@ -6,6 +6,12 @@ project(cmod
     DESCRIPTION "Universal C language model adapter SDK"
 )
 
+# C++ is only enabled for the header-compatibility test (tests/CMakeLists.txt);
+# the library itself stays pure C11.
+if(CMODEL_BUILD_TESTS)
+    enable_language(CXX)
+endif()
+
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_C_EXTENSIONS OFF)

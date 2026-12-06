@@ -28,6 +28,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - CI: libFuzzer job (`fuzz_sse`, `fuzz_provider_sse`), gcov coverage job,
   package-install smoke
 
+### Added (round 2)
+- Endpoint failover: `cm_client_config_t.failover` (default true) — when the
+  model's endpoint fails, calls automatically try other registered endpoints
+  of the same protocol (registration order); `collect_endpoints()` helper
+- `cm_chat_stream` now supports pre-first-event retry + failover via a
+  guard callback (never retries after partial output was delivered)
+- C++ header compatibility test (`test_cpp_headers.cpp`, 20 tests total)
+- Doxygen: all public structs documented; `CMODEL_BUILD_DOCS=ON` builds clean
+  HTML API docs
+
 ### Fixed
 - OpenAI `[DONE]` no longer emits a duplicate FINISH when the stream already
   carried `finish_reason`

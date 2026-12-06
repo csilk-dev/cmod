@@ -35,12 +35,14 @@ typedef enum {
     CM_PART_JSON,
 } cm_part_type_t;
 
-/* Forward declare for tool */
+/** @brief Forward declare for tool  */
 typedef struct cm_tool_t cm_tool_t;
 
 /* A tool call made by the assistant (for multi-turn tool conversations) */
+/** @brief A complete tool call made by the assistant.  */
+/** @brief A complete tool call made by the assistant. */
 typedef struct {
-    uint32_t struct_size;
+    uint32_t struct_size; /**< Must equal sizeof of this struct */
     cm_str_view_t id;
     cm_str_view_t type; /* always "function" for OpenAI */
     cm_str_view_t function_name;
@@ -48,8 +50,10 @@ typedef struct {
 } cm_tool_call_ref_t;
 
 /* Content part (tagged union) */
+/** @brief One content part of a message (text, image, file, thinking, ...).  */
+/** @brief One content part of a message (text, image, file, thinking, ...). */
 typedef struct {
-    uint32_t struct_size;
+    uint32_t struct_size; /**< Must equal sizeof of this struct */
     cm_part_type_t type;
     union {
         cm_str_view_t text; /* TEXT, REFUSAL, JSON */
@@ -77,8 +81,10 @@ typedef struct {
 } cm_content_part_t;
 
 /* Message */
+/** @brief One conversation message (role, parts, tool calls/results).  */
+/** @brief One conversation message. */
 typedef struct {
-    uint32_t struct_size;
+    uint32_t struct_size; /**< Must equal sizeof of this struct */
     cm_role_t role;
     cm_str_view_t name;
     const cm_content_part_t* parts;
@@ -91,8 +97,9 @@ typedef struct {
 } cm_message_t;
 
 /* Tool definition */
-typedef struct cm_tool_t {
-    uint32_t struct_size;
+typedef /** @brief Tool definition: name, description, JSON schema. */
+    struct cm_tool_t {
+    uint32_t struct_size; /**< Must equal sizeof of this struct */
     cm_str_view_t name;
     cm_str_view_t description;
     cm_str_view_t parameters_json_schema;
@@ -109,8 +116,10 @@ typedef enum {
 } cm_tool_choice_type_t;
 
 /* Generation options */
+/** @brief Sampling/generation options (temperature, penalties, stop, o-series).  */
+/** @brief Sampling/generation options. */
 typedef struct {
-    uint32_t struct_size;
+    uint32_t struct_size; /**< Must equal sizeof of this struct */
     bool has_temperature;
     double temperature;
     bool has_top_p;
@@ -133,9 +142,9 @@ typedef struct {
     size_t stop_sequence_count;
 } cm_generation_options_t;
 
-/* Chat request */
+/** @brief Chat request  */
 typedef struct {
-    uint32_t struct_size;
+    uint32_t struct_size; /**< Must equal sizeof of this struct */
     cm_str_view_t model_id;
     const cm_message_t* messages;
     size_t message_count;
