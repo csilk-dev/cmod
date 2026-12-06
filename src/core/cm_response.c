@@ -43,20 +43,20 @@ void cm_chat_response_destroy(cm_chat_response_t* resp)
             cm_message_t* m = &resp->choices[i];
             if (m->parts) {
                 for (size_t j = 0; j < m->part_count; ++j) {
-                    /* Parts decoded by providers own their text via strdup.
-                       We detect ownership by checking if data points to a
-                       heap allocation we made — in Phase 1 all provider-
-                       decoded parts are owned. */
                     cm_content_part_t* p = (cm_content_part_t*)&m->parts[j];
                     if (p->type == CM_PART_TEXT && p->as.text.data) {
-                        /* Owned if it was strdup'd by a provider adapter.
-                           Provider-decoded responses always own; to be safe
-                           we free unconditionally since the SDK is the only
-                           writer of choices in a response. */
                         free((void*)p->as.text.data);
                     }
                 }
                 free((void*)m->parts);
+            }
+            if (m->tool_calls) {
+                for (size_t j = 0; j < m->tool_call_count; ++j) {
+                    free((void*)m->tool_calls[j].id.data);
+                    free((void*)m->tool_calls[j].function_name.data);
+                    free((void*)m->tool_calls[j].arguments_json.data);
+                }
+                free((void*)m->tool_calls);
             }
         }
         free(resp->choices);

@@ -374,21 +374,25 @@ static void parse_sse_data_ex(const char* data,
                               size_t len,
                               cm_event_callback_fn cb,
                               void* userdata,
-                              cm_tool_assembler_t* asm);
+                              cm_tool_assembler_t* asm,
+                              int* finished_flag);
 
 /* Parse one OpenAI SSE data payload (chat.completion chunk) with yyjson.
  * Official chunk schema (platform.openai.com/docs/api-reference/chat/streaming):
  * {"id","choices":[{"index","delta":{"role","content","tool_calls":[{"index","id",
  *   "type","function":{"name","arguments"}}]},"finish_reason":null}],"usage":{...}}
  */
-static void parse_sse_data_ex(
-    const char* data, size_t len, cm_event_callback_fn cb, void* userdata, cm_tool_assembler_t* asm)
+static void parse_sse_data_ex(const char* data,
+                              size_t len,
+                              cm_event_callback_fn cb,
+                              void* userdata,
+                              cm_tool_assembler_t* asm,
+                              int* finished_flag)
 {
     if (!data || len == 0)
         return;
     if (len == 6 && memcmp(data, "[DONE]", 6) == 0)
         return;
-
     yyjson_doc* doc = cm_json_parse(data, len);
     if (!doc)
         return;
@@ -436,6 +440,8 @@ static void parse_sse_data_ex(
             /* finish_reason */
             const char* fr = cm_jstr(cm_jget(ch, "finish_reason"));
             if (fr && cb) {
+                if (finished_flag)
+                    *finished_flag = 1;
                 if (asm && strcmp(fr, "tool_calls") == 0)
                     cm_tool_assembler_flush(asm, cb, userdata);
                 cm_event_t ev = {0};
@@ -674,6 +680,8 @@ int openai_http_chat(cm_http_client_t* http,
         yyjson_doc_free(doc);
     }
 
+    cm_http_response_free(&http_resp);
+
     *resp = r;
     if (error)
         error->code = CM_OK;
@@ -687,7 +695,8 @@ typedef struct {
     cm_event_callback_fn cb;
     void* userdata;
     cm_tool_assembler_t* asm;
-    int done; /* set when [DONE] received */
+    int done;     /* set when [DONE] received */
+    int finished; /* set when a finish_reason chunk was seen */
 } stream_parse_ctx_t;
 
 /* SSE parser callback: receives raw "data:" payload as TEXT_DELTA */
@@ -702,15 +711,17 @@ static cm_stream_action_t sse_data_handler(const cm_event_t* event, void* userda
             /* Flush any pending tool calls */
             if (ctx->asm)
                 cm_tool_assembler_flush(ctx->asm, ctx->cb, ctx->userdata);
-            /* Emit FINISH event */
-            cm_event_t ev = {0};
-            ev.type = CM_EVENT_FINISH;
-            ev.as.finish.reason = CM_FINISH_STOP;
-            if (ctx->cb)
+            /* Emit FINISH only if no finish_reason chunk was seen
+             * (official streams always send finish_reason before [DONE]) */
+            if (!ctx->finished && ctx->cb) {
+                cm_event_t ev = {0};
+                ev.type = CM_EVENT_FINISH;
+                ev.as.finish.reason = CM_FINISH_STOP;
                 ctx->cb(&ev, ctx->userdata);
+            }
             return CM_STREAM_STOP;
         }
-        parse_sse_data_ex(data, len, ctx->cb, ctx->userdata, ctx->asm);
+        parse_sse_data_ex(data, len, ctx->cb, ctx->userdata, ctx->asm, &ctx->finished);
     }
     return CM_STREAM_CONTINUE;
 }
@@ -792,7 +803,7 @@ int openai_http_chat_stream(cm_http_client_t* http,
             error->code = CM_ERR_NOMEM;
         return CM_ERR_NOMEM;
     }
-    stream_parse_ctx_t parse_ctx = {cb, userdata, asm, 0};
+    stream_parse_ctx_t parse_ctx = {cb, userdata, asm, 0, 0};
 
     struct sse_feed_ctx feed_ctx = {parser, sse_data_handler, &parse_ctx};
 

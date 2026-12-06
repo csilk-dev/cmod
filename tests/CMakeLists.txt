@@ -88,3 +88,12 @@ target_include_directories(test_hardening PRIVATE
     ${CMAKE_SOURCE_DIR}/third_party/yyjson)
 target_link_libraries(test_hardening PRIVATE cmod)
 add_test(NAME test_hardening COMMAND test_hardening)
+
+# End-to-end against a local mock HTTP server.
+# The test binary forks/execs mock_server.py itself (path via CMOD_MOCK_SERVER env
+# or compile definition), so plain CTest works.
+add_executable(test_e2e_mock test_e2e_mock.c)
+target_link_libraries(test_e2e_mock PRIVATE cmod)
+target_compile_definitions(test_e2e_mock PRIVATE
+    CMOD_MOCK_SERVER_PATH="${CMAKE_CURRENT_SOURCE_DIR}/mock_server.py")
+add_test(NAME test_e2e_mock COMMAND test_e2e_mock)

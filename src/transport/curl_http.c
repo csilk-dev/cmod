@@ -49,12 +49,11 @@ static size_t header_callback(void* ptr, size_t size, size_t nmemb, void* userda
 {
     cm_http_response_t* resp = (cm_http_response_t*)userdata;
     size_t total = size * nmemb;
-    char* tmp =
-        realloc(resp->headers, resp->headers ? strlen(resp->headers) + total + 1 : total + 1);
+    size_t off = resp->headers ? strlen(resp->headers) : 0;
+    char* tmp = realloc(resp->headers, off + total + 1);
     if (!tmp)
         return 0;
     resp->headers = tmp;
-    size_t off = resp->headers[0] ? strlen(resp->headers) : 0;
     memcpy(resp->headers + off, ptr, total);
     resp->headers[off + total] = '\0';
     return total;
