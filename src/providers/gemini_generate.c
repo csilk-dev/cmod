@@ -446,20 +446,35 @@ int gemini_http_chat(cm_http_client_t* http,
         if (error) {
             error->code = CM_ERR_HTTP;
             error->http_status = http_resp.status_code;
-            const char* ep = cm_find_json_str(http_resp.body, "\"message\"");
-            if (ep) {
-                static _Thread_local char err_buf[512];
-                if (cm_copy_json_str(ep, err_buf, sizeof(err_buf)) >= 0) {
+            yyjson_doc* edoc = cm_json_parse(http_resp.body, strlen(http_resp.body));
+            if (edoc) {
+                const char* ms =
+                    cm_jstr(cm_jget(cm_jget(yyjson_doc_get_root(edoc), "error"), "message"));
+                if (ms) {
+                    static _Thread_local char err_buf[512];
+                    size_t n = strlen(ms);
+                    if (n >= sizeof(err_buf))
+                        n = sizeof(err_buf) - 1;
+                    memcpy(err_buf, ms, n);
+                    err_buf[n] = '\0';
                     error->message.data = err_buf;
-                    error->message.len = strlen(err_buf);
+                    error->message.len = n;
                 }
+                yyjson_doc_free(edoc);
             }
         }
         cm_http_response_free(&http_resp);
         return CM_ERR_HTTP;
     }
 
-    /* Decode Gemini response per official schema */
+    /* Decode Gemini response with yyjson.
+     * Official schema (ai.google.dev/api/generate-content#response-body):
+     * {"candidates":[{"content":{"role":"model","parts":[{"text":...}|
+     *    {"functionCall":{"name","args":{...}}}]},"finishReason":"STOP|...",
+     *    "index":0}],
+     *  "usageMetadata":{"promptTokenCount","candidatesTokenCount",
+     *                   "totalTokenCount","thoughtsTokenCount"},
+     *  "modelVersion":"..."} */
     const char* body = http_resp.body;
     cm_chat_response_t* r = (cm_chat_response_t*)calloc(1, sizeof(*r));
     if (!r) {
@@ -469,260 +484,116 @@ int gemini_http_chat(cm_http_client_t* http,
         return CM_ERR_NOMEM;
     }
 
-    /* candidates[0] */
-    const char* candidates = strstr(body, "\"candidates\"");
-    if (candidates) {
-        const char* cand = strchr(candidates, '[');
+    yyjson_doc* doc = cm_json_parse(body, strlen(body));
+    if (doc) {
+        yyjson_val* root = yyjson_doc_get_root(doc);
+
+        r->model = cm_jdup_str(cm_jget(root, "modelVersion"));
+
+        yyjson_val* candidates = cm_jget(root, "candidates");
+        yyjson_val* cand = cm_jat(candidates, 0);
         if (cand) {
-            cand = strchr(cand, '{'); /* first candidate */
-            if (cand) {
-                /* content.parts[] — collect text parts + functionCall parts */
-                const char* content = strstr(cand, "\"content\"");
-                if (content) {
-                    const char* parts = strstr(content, "\"parts\"");
-                    if (parts) {
-                        parts = strchr(parts, '[');
-                        if (parts) {
-                            /* count depth-1 blocks */
-                            size_t nblocks = 0;
-                            int depth = 0, in_str = 0, esc = 0;
-                            const char* scan;
-                            for (scan = parts; *scan; ++scan) {
-                                if (esc) {
-                                    esc = 0;
-                                    continue;
-                                }
-                                if (in_str) {
-                                    if (*scan == '\\')
-                                        esc = 1;
-                                    else if (*scan == '"')
-                                        in_str = 0;
-                                    continue;
-                                }
-                                if (*scan == '"') {
-                                    in_str = 1;
-                                    continue;
-                                }
-                                if (*scan == '{') {
-                                    if (depth == 1)
-                                        nblocks++;
-                                    depth++;
-                                    continue;
-                                }
-                                if (*scan == '}')
-                                    depth--;
-                                if (*scan == '[')
-                                    depth++;
-                                if (*scan == ']') {
-                                    depth--;
-                                    if (depth == 0)
-                                        break;
-                                }
+            /* content.parts[] */
+            yyjson_val* content = cm_jget(cand, "content");
+            yyjson_val* parts = cm_jget(content, "parts");
+            if (cm_jis_arr(parts) && yyjson_arr_size(parts) > 0) {
+                size_t ntext = 0, nfc = 0;
+                size_t idx, max;
+                yyjson_val* part;
+                yyjson_arr_foreach(parts, idx, max, part)
+                {
+                    if (cm_jis_str(cm_jget(part, "text")))
+                        ntext++;
+                    if (cm_jis_obj(cm_jget(part, "functionCall")))
+                        nfc++;
+                }
+                if (ntext || nfc) {
+                    r->choices = (cm_message_t*)calloc(1, sizeof(cm_message_t));
+                    r->choices_count = 1;
+                    cm_message_t* cm = &r->choices[0];
+                    cm->struct_size = sizeof(cm_message_t);
+                    cm->role = CM_ROLE_ASSISTANT;
+                    if (ntext) {
+                        cm_content_part_t* parr =
+                            (cm_content_part_t*)calloc(ntext, sizeof(cm_content_part_t));
+                        cm->parts = parr;
+                        size_t pi = 0;
+                        yyjson_arr_foreach(parts, idx, max, part)
+                        {
+                            yyjson_val* t = cm_jget(part, "text");
+                            if (cm_jis_str(t) && pi < ntext) {
+                                cm_content_part_t* pp = &parr[pi++];
+                                pp->struct_size = sizeof(cm_content_part_t);
+                                pp->type = CM_PART_TEXT;
+                                pp->as.text.data = cm_jdup_str(t);
+                                pp->as.text.len = yyjson_get_len(t);
                             }
-                            if (nblocks > 0) {
-                                cm_content_part_t* parr =
-                                    (cm_content_part_t*)calloc(nblocks, sizeof(cm_content_part_t));
-                                cm_tool_call_ref_t* tarr = NULL;
-                                size_t nfc = 0;
-                                /* count functionCall parts */
-                                for (scan = parts; *scan; ++scan) {
-                                    const char* fc = strstr(scan, "\"functionCall\"");
-                                    if (!fc)
-                                        break;
-                                    nfc++;
-                                    scan = fc + 13;
+                        }
+                        cm->part_count = pi;
+                    }
+                    if (nfc) {
+                        cm_tool_call_ref_t* tarr =
+                            (cm_tool_call_ref_t*)calloc(nfc, sizeof(cm_tool_call_ref_t));
+                        cm->tool_calls = tarr;
+                        cm->tool_call_count = nfc;
+                        size_t fi = 0;
+                        yyjson_arr_foreach(parts, idx, max, part)
+                        {
+                            yyjson_val* fc = cm_jget(part, "functionCall");
+                            if (cm_jis_obj(fc) && fi < nfc) {
+                                cm_tool_call_ref_t* tc = &tarr[fi++];
+                                tc->struct_size = sizeof(cm_tool_call_ref_t);
+                                {
+                                    static const char ft[] = "functionCall";
+                                    tc->type.data = ft;
+                                    tc->type.len = 12;
                                 }
-                                if (nfc > 0)
-                                    tarr = (cm_tool_call_ref_t*)calloc(nfc,
-                                                                       sizeof(cm_tool_call_ref_t));
-
-                                r->choices = (cm_message_t*)calloc(1, sizeof(cm_message_t));
-                                r->choices_count = 1;
-                                cm_message_t* cm = &r->choices[0];
-                                cm->struct_size = sizeof(cm_message_t);
-                                cm->role = CM_ROLE_ASSISTANT;
-                                cm->parts = parr;
-                                cm->part_count = 0;
-                                cm->tool_calls = tarr;
-                                cm->tool_call_count = 0;
-
-                                /* walk blocks */
-                                size_t pi = 0, fi = 0;
-                                const char* block_start = NULL;
-                                depth = 0;
-                                in_str = 0;
-                                esc = 0;
-                                for (scan = parts; *scan; ++scan) {
-                                    if (esc) {
-                                        esc = 0;
-                                        continue;
-                                    }
-                                    if (in_str) {
-                                        if (*scan == '\\')
-                                            esc = 1;
-                                        else if (*scan == '"')
-                                            in_str = 0;
-                                        continue;
-                                    }
-                                    if (*scan == '"') {
-                                        in_str = 1;
-                                        continue;
-                                    }
-                                    if (*scan == '{') {
-                                        depth++;
-                                        if (depth == 2)
-                                            block_start = scan;
-                                        continue;
-                                    }
-                                    if (*scan == '}') {
-                                        if (depth == 2 && block_start) {
-                                            size_t blen = (size_t)(scan - block_start + 1);
-                                            char* blk = (char*)malloc(blen + 1);
-                                            if (blk) {
-                                                memcpy(blk, block_start, blen);
-                                                blk[blen] = '\0';
-                                                if (strstr(blk, "\"text\"")) {
-                                                    char text[8192];
-                                                    if (cm_extract_json_str(
-                                                            blk, "\"text\"", text, sizeof(text)) >
-                                                            0 &&
-                                                        pi < nblocks) {
-                                                        cm_content_part_t* pp = &parr[pi++];
-                                                        pp->struct_size = sizeof(cm_content_part_t);
-                                                        pp->type = CM_PART_TEXT;
-                                                        pp->as.text.data = strdup(text);
-                                                        pp->as.text.len = strlen(text);
-                                                    }
-                                                } else if (strstr(blk, "\"functionCall\"") &&
-                                                           fi < nfc) {
-                                                    cm_tool_call_ref_t* tc = &tarr[fi++];
-                                                    tc->struct_size = sizeof(cm_tool_call_ref_t);
-                                                    {
-                                                        static const char ft[] = "functionCall";
-                                                        tc->type.data = ft;
-                                                        tc->type.len = 12;
-                                                    }
-                                                    char nb[256], args[8192];
-                                                    if (cm_extract_json_str(
-                                                            blk, "\"name\"", nb, sizeof(nb)) > 0) {
-                                                        tc->function_name.data = strdup(nb);
-                                                        tc->function_name.len = strlen(nb);
-                                                    }
-                                                    const char* ap =
-                                                        cm_find_json_str(blk, "\"args\"");
-                                                    if (ap) {
-                                                        ap += strlen("\"args\"");
-                                                        while (*ap == ' ' || *ap == ':' ||
-                                                               *ap == '\t')
-                                                            ap++;
-                                                        if (*ap == '{') {
-                                                            int d = 0, ins = 0, es = 0;
-                                                            const char* st = ap;
-                                                            while (*ap) {
-                                                                if (es) {
-                                                                    es = 0;
-                                                                    ap++;
-                                                                    continue;
-                                                                }
-                                                                if (ins) {
-                                                                    if (*ap == '\\')
-                                                                        es = 1;
-                                                                    else if (*ap == '"')
-                                                                        ins = 0;
-                                                                    ap++;
-                                                                    continue;
-                                                                }
-                                                                if (*ap == '"') {
-                                                                    ins = 1;
-                                                                    ap++;
-                                                                    continue;
-                                                                }
-                                                                if (*ap == '{')
-                                                                    d++;
-                                                                if (*ap == '}') {
-                                                                    d--;
-                                                                    if (d == 0) {
-                                                                        ap++;
-                                                                        break;
-                                                                    }
-                                                                }
-                                                                ap++;
-                                                            }
-                                                            size_t al = (size_t)(ap - st);
-                                                            if (al < sizeof(args)) {
-                                                                memcpy(args, st, al);
-                                                                args[al] = '\0';
-                                                                tc->arguments_json.data =
-                                                                    strdup(args);
-                                                                tc->arguments_json.len = al;
-                                                            }
-                                                        }
-                                                    }
-                                                }
-                                                free(blk);
-                                            }
-                                            block_start = NULL;
-                                        }
-                                        depth--;
-                                        continue;
-                                    }
-                                    if (*scan == '[')
-                                        depth++;
-                                    if (*scan == ']') {
-                                        depth--;
-                                        if (depth == 0)
-                                            break;
-                                    }
-                                }
-                                cm->part_count = pi;
-                                cm->tool_call_count = fi;
+                                tc->function_name.data = cm_jdup_str(cm_jget(fc, "name"));
+                                tc->function_name.len = cm_jlen(cm_jget(fc, "name"));
+                                char* args = cm_jwrite(cm_jget(fc, "args"));
+                                tc->arguments_json.data = args;
+                                tc->arguments_json.len = args ? strlen(args) : 0;
                             }
                         }
                     }
                 }
+            }
 
-                /* finishReason (official enum) */
-                char fr[64];
-                if (cm_extract_json_str(cand, "\"finishReason\"", fr, sizeof(fr)) > 0) {
-                    if (strcmp(fr, "STOP") == 0)
-                        r->finish_reason = CM_FINISH_STOP;
-                    else if (strcmp(fr, "MAX_TOKENS") == 0)
-                        r->finish_reason = CM_FINISH_LENGTH;
-                    else if (strcmp(fr, "SAFETY") == 0 || strcmp(fr, "BLOCKLIST") == 0 ||
-                             strcmp(fr, "PROHIBITED_CONTENT") == 0 || strcmp(fr, "SPII") == 0)
-                        r->finish_reason = CM_FINISH_CONTENT_FILTER;
-                    else if (strcmp(fr, "FUNCTION_CALL") == 0 ||
-                             strcmp(fr, "MALFORMED_FUNCTION_CALL") == 0)
-                        r->finish_reason = CM_FINISH_TOOL_CALLS;
-                    else
-                        r->finish_reason = CM_FINISH_UNKNOWN;
-                } else {
+            /* finishReason (official enum) */
+            const char* fr = cm_jstr(cm_jget(cand, "finishReason"));
+            if (fr) {
+                if (strcmp(fr, "STOP") == 0)
                     r->finish_reason = CM_FINISH_STOP;
-                }
+                else if (strcmp(fr, "MAX_TOKENS") == 0)
+                    r->finish_reason = CM_FINISH_LENGTH;
+                else if (strcmp(fr, "SAFETY") == 0 || strcmp(fr, "BLOCKLIST") == 0 ||
+                         strcmp(fr, "PROHIBITED_CONTENT") == 0 || strcmp(fr, "SPII") == 0)
+                    r->finish_reason = CM_FINISH_CONTENT_FILTER;
+                else if (strcmp(fr, "FUNCTION_CALL") == 0 ||
+                         strcmp(fr, "MALFORMED_FUNCTION_CALL") == 0)
+                    r->finish_reason = CM_FINISH_TOOL_CALLS;
+                else
+                    r->finish_reason = CM_FINISH_UNKNOWN;
+            } else {
+                r->finish_reason = CM_FINISH_STOP;
             }
         }
-    }
 
-    /* modelVersion */
-    {
-        char mv[128];
-        if (cm_extract_json_str(body, "\"modelVersion\"", mv, sizeof(mv)) > 0)
-            r->model = strdup(mv);
-    }
+        /* usageMetadata */
+        yyjson_val* um = cm_jget(root, "usageMetadata");
+        if (cm_jis_obj(um)) {
+            uint64_t pt = (uint64_t)cm_juint(cm_jget(um, "promptTokenCount"));
+            uint64_t ct = (uint64_t)cm_juint(cm_jget(um, "candidatesTokenCount"));
+            uint64_t tt = (uint64_t)cm_juint(cm_jget(um, "totalTokenCount"));
+            uint64_t rt = (uint64_t)cm_juint(cm_jget(um, "thoughtsTokenCount"));
+            r->usage.prompt_tokens = pt;
+            r->usage.completion_tokens = ct;
+            r->usage.total_tokens = tt;
+            r->usage.reasoning_tokens = rt;
+            r->usage.available = (pt || ct || tt);
+        }
 
-    /* usageMetadata (official field names) */
-    const char* usage = strstr(body, "\"usageMetadata\"");
-    if (usage) {
-        long long pt = 0, ct = 0, tt = 0, rt = 0;
-        cm_extract_json_num(usage, "\"promptTokenCount\"", &pt);
-        cm_extract_json_num(usage, "\"candidatesTokenCount\"", &ct);
-        cm_extract_json_num(usage, "\"totalTokenCount\"", &tt);
-        cm_extract_json_num(usage, "\"thoughtsTokenCount\"", &rt);
-        r->usage.prompt_tokens = (uint64_t)pt;
-        r->usage.completion_tokens = (uint64_t)ct;
-        r->usage.total_tokens = (uint64_t)tt;
-        r->usage.reasoning_tokens = (uint64_t)rt;
-        r->usage.available = (pt || ct || tt);
+        yyjson_doc_free(doc);
     }
 
     cm_http_response_free(&http_resp);
@@ -761,171 +632,81 @@ static cm_stream_action_t gemini_sse_handler(const cm_event_t* event, void* user
     if (!data)
         return CM_STREAM_CONTINUE;
 
+    yyjson_doc* doc = cm_json_parse(data, event->as.text.len);
+    if (!doc)
+        return CM_STREAM_CONTINUE;
+    yyjson_val* root = yyjson_doc_get_root(doc);
+
     /* error chunk: {"error":{"code":N,"message":"...","status":"..."}} */
-    if (strstr(data, "\"error\"")) {
+    yyjson_val* err = cm_jget(root, "error");
+    if (cm_jis_obj(err)) {
         if (ctx->cb) {
             cm_event_t ev = {0};
             ev.type = CM_EVENT_ERROR;
             ev.as.error.code = CM_ERR_PROVIDER;
-            long long code = 0;
-            cm_extract_json_num(data, "\"code\"", &code);
-            ev.as.error.http_status = code;
-            const char* mp = cm_find_json_str(data, "\"message\"");
-            if (mp) {
+            ev.as.error.http_status = cm_jint(cm_jget(err, "code"));
+            const char* ms = cm_jstr(cm_jget(err, "message"));
+            if (ms) {
                 static _Thread_local char eb[512];
-                if (cm_copy_json_str(mp, eb, sizeof(eb)) >= 0) {
-                    ev.as.error.message.data = eb;
-                    ev.as.error.message.len = strlen(eb);
-                }
+                size_t n = strlen(ms);
+                if (n >= sizeof(eb))
+                    n = sizeof(eb) - 1;
+                memcpy(eb, ms, n);
+                eb[n] = '\0';
+                ev.as.error.message.data = eb;
+                ev.as.error.message.len = n;
             }
             ctx->cb(&ev, ctx->userdata);
         }
+        yyjson_doc_free(doc);
         return CM_STREAM_STOP;
     }
 
-    const char* candidates = strstr(data, "\"candidates\"");
-    if (candidates) {
-        /* parts[] */
-        const char* content = strstr(candidates, "\"content\"");
-        if (content) {
-            const char* parts = strstr(content, "\"parts\"");
-            if (parts) {
-                parts = strchr(parts, '[');
-                if (parts) {
-                    /* walk depth-1 blocks */
-                    int depth = 0, in_str = 0, esc = 0;
-                    const char* bs = NULL;
-                    const char* p;
-                    for (p = parts; *p; ++p) {
-                        if (esc) {
-                            esc = 0;
-                            continue;
-                        }
-                        if (in_str) {
-                            if (*p == '\\')
-                                esc = 1;
-                            else if (*p == '"')
-                                in_str = 0;
-                            continue;
-                        }
-                        if (*p == '"') {
-                            in_str = 1;
-                            continue;
-                        }
-                        if (*p == '{') {
-                            depth++;
-                            if (depth == 2)
-                                bs = p;
-                            continue;
-                        }
-                        if (*p == '}') {
-                            if (depth == 2 && bs) {
-                                size_t bl = (size_t)(p - bs + 1);
-                                char* blk = (char*)malloc(bl + 1);
-                                if (blk) {
-                                    memcpy(blk, bs, bl);
-                                    blk[bl] = '\0';
-                                    if (strstr(blk, "\"text\"")) {
-                                        char text[8192];
-                                        if (cm_extract_json_str(
-                                                blk, "\"text\"", text, sizeof(text)) > 0 &&
-                                            ctx->cb) {
-                                            char* t = strdup(text);
-                                            cm_event_t ev = {0};
-                                            ev.type = CM_EVENT_TEXT_DELTA;
-                                            ev.as.text.data = t;
-                                            ev.as.text.len = strlen(t);
-                                            ctx->cb(&ev, ctx->userdata);
-                                            free(t);
-                                        }
-                                    } else if (strstr(blk, "\"functionCall\"")) {
-                                        char name[256], args[8192];
-                                        long long idx = 0;
-                                        cm_extract_json_num(blk, "\"index\"", &idx);
-                                        if (cm_extract_json_str(
-                                                blk, "\"name\"", name, sizeof(name)) > 0) {
-                                            const char* ap = cm_find_json_str(blk, "\"args\"");
-                                            size_t al = 0;
-                                            if (ap) {
-                                                ap += strlen("\"args\"");
-                                                while (*ap == ' ' || *ap == ':' || *ap == '\t')
-                                                    ap++;
-                                                if (*ap == '{') {
-                                                    int d = 0, ins = 0, es = 0;
-                                                    const char* st = ap;
-                                                    while (*ap) {
-                                                        if (es) {
-                                                            es = 0;
-                                                            ap++;
-                                                            continue;
-                                                        }
-                                                        if (ins) {
-                                                            if (*ap == '\\')
-                                                                es = 1;
-                                                            else if (*ap == '"')
-                                                                ins = 0;
-                                                            ap++;
-                                                            continue;
-                                                        }
-                                                        if (*ap == '"') {
-                                                            ins = 1;
-                                                            ap++;
-                                                            continue;
-                                                        }
-                                                        if (*ap == '{')
-                                                            d++;
-                                                        if (*ap == '}') {
-                                                            d--;
-                                                            if (d == 0) {
-                                                                ap++;
-                                                                break;
-                                                            }
-                                                        }
-                                                        ap++;
-                                                    }
-                                                    al = (size_t)(ap - st);
-                                                    if (al >= sizeof(args))
-                                                        al = sizeof(args) - 1;
-                                                    memcpy(args, st, al);
-                                                    args[al] = '\0';
-                                                }
-                                            }
-                                            if (ctx->asm) {
-                                                cm_str_view_t empty = {0};
-                                                cm_str_view_t frag;
-                                                frag.data = args;
-                                                frag.len = al;
-                                                cm_tool_assembler_feed(ctx->asm,
-                                                                       (int)idx,
-                                                                       empty,
-                                                                       cm_str_from_cstr(name),
-                                                                       frag,
-                                                                       ctx->cb,
-                                                                       ctx->userdata);
-                                            }
-                                        }
-                                    }
-                                    free(blk);
-                                }
-                                bs = NULL;
-                            }
-                            depth--;
-                            continue;
-                        }
-                        if (*p == '[')
-                            depth++;
-                        if (*p == ']') {
-                            depth--;
-                            if (depth == 0)
-                                break;
-                        }
+    /* candidates[0].content.parts[] */
+    yyjson_val* cand = cm_jat(cm_jget(root, "candidates"), 0);
+    if (cand) {
+        yyjson_val* parts = cm_jget(cm_jget(cand, "content"), "parts");
+        if (cm_jis_arr(parts)) {
+            size_t idx, max;
+            yyjson_val* part;
+            yyjson_arr_foreach(parts, idx, max, part)
+            {
+                yyjson_val* text = cm_jget(part, "text");
+                if (cm_jis_str(text) && ctx->cb) {
+                    cm_event_t ev = {0};
+                    ev.type = CM_EVENT_TEXT_DELTA;
+                    ev.as.text.data = yyjson_get_str(text);
+                    ev.as.text.len = yyjson_get_len(text);
+                    ctx->cb(&ev, ctx->userdata);
+                }
+                yyjson_val* fc = cm_jget(part, "functionCall");
+                if (cm_jis_obj(fc) && ctx->asm) {
+                    cm_str_view_t name = {0}, args = {0};
+                    name.data = cm_jstr(cm_jget(fc, "name"));
+                    name.len = cm_jlen(cm_jget(fc, "name"));
+                    yyjson_val* av = cm_jget(fc, "args");
+                    if (cm_jis_obj(av)) {
+                        char* raw = cm_jwrite(av);
+                        args.data = raw; /* freed below via assembler copy */
+                        args.len = raw ? strlen(raw) : 0;
+                        cm_tool_assembler_feed(
+                            ctx->asm, 0, (cm_str_view_t){0}, name, args, ctx->cb, ctx->userdata);
+                        free(raw);
+                    } else {
+                        cm_tool_assembler_feed(ctx->asm,
+                                               0,
+                                               (cm_str_view_t){0},
+                                               name,
+                                               (cm_str_view_t){0},
+                                               ctx->cb,
+                                               ctx->userdata);
                     }
                 }
             }
         }
         /* finishReason */
-        char fr[64];
-        if (cm_extract_json_str(candidates, "\"finishReason\"", fr, sizeof(fr)) > 0 && ctx->cb) {
+        const char* fr = cm_jstr(cm_jget(cand, "finishReason"));
+        if (fr && ctx->cb) {
             cm_event_t ev = {0};
             ev.type = CM_EVENT_FINISH;
             if (strcmp(fr, "STOP") == 0)
@@ -947,23 +728,23 @@ static cm_stream_action_t gemini_sse_handler(const cm_event_t* event, void* user
     }
 
     /* usageMetadata */
-    const char* um = strstr(data, "\"usageMetadata\"");
-    if (um && ctx->cb) {
-        long long pt = 0, ct = 0, tt = 0;
-        cm_extract_json_num(um, "\"promptTokenCount\"", &pt);
-        cm_extract_json_num(um, "\"candidatesTokenCount\"", &ct);
-        cm_extract_json_num(um, "\"totalTokenCount\"", &tt);
+    yyjson_val* um = cm_jget(root, "usageMetadata");
+    if (cm_jis_obj(um) && ctx->cb) {
+        uint64_t pt = (uint64_t)cm_juint(cm_jget(um, "promptTokenCount"));
+        uint64_t ct = (uint64_t)cm_juint(cm_jget(um, "candidatesTokenCount"));
+        uint64_t tt = (uint64_t)cm_juint(cm_jget(um, "totalTokenCount"));
         if (pt || ct || tt) {
             cm_event_t ev = {0};
             ev.type = CM_EVENT_USAGE;
-            ev.as.usage.prompt_tokens = (uint64_t)pt;
-            ev.as.usage.completion_tokens = (uint64_t)ct;
-            ev.as.usage.total_tokens = (uint64_t)tt;
+            ev.as.usage.prompt_tokens = pt;
+            ev.as.usage.completion_tokens = ct;
+            ev.as.usage.total_tokens = tt;
             ev.as.usage.available = true;
             ctx->cb(&ev, ctx->userdata);
         }
     }
 
+    yyjson_doc_free(doc);
     return CM_STREAM_CONTINUE;
 }
 

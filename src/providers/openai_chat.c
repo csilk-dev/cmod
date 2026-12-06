@@ -89,17 +89,18 @@ static int openai_encode_content(jw_t* w, const cm_message_t* m)
                 jw_sb_t url;
                 if (jw_sb_init(&url) < 0)
                     return -1;
-                int rc = jw_sb_raw(&url, "data:", 5) ||
-                         jw_sb_raw(&url, p->as.image_data.mime_type.data,
-                                   p->as.image_data.mime_type.len) ||
-                         jw_sb_raw(&url, ";base64,", 8) ||
-                         jw_sb_raw(&url, p->as.image_data.base64_data.data,
-                                   p->as.image_data.base64_data.len);
-                if (rc == 0 && jw_obj_open(w) == 0 &&
-                    jw_key(w, "type") == 0 && jw_val_cstr(w, "image_url") == 0 &&
-                    jw_key(w, "image_url") == 0 && jw_obj_open(w) == 0 &&
-                    jw_key(w, "url") == 0 && jw_val_str(w, url.buf, url.len) == 0 &&
-                    jw_obj_close(w) == 0 && jw_obj_close(w) == 0) {
+                int rc =
+                    jw_sb_raw(&url, "data:", 5) ||
+                    jw_sb_raw(
+                        &url, p->as.image_data.mime_type.data, p->as.image_data.mime_type.len) ||
+                    jw_sb_raw(&url, ";base64,", 8) ||
+                    jw_sb_raw(
+                        &url, p->as.image_data.base64_data.data, p->as.image_data.base64_data.len);
+                if (rc == 0 && jw_obj_open(w) == 0 && jw_key(w, "type") == 0 &&
+                    jw_val_cstr(w, "image_url") == 0 && jw_key(w, "image_url") == 0 &&
+                    jw_obj_open(w) == 0 && jw_key(w, "url") == 0 &&
+                    jw_val_str(w, url.buf, url.len) == 0 && jw_obj_close(w) == 0 &&
+                    jw_obj_close(w) == 0) {
                     jw_sb_free(&url);
                     break;
                 }
@@ -379,11 +380,8 @@ static void parse_sse_data_ex(const char* data,
  * {"id","choices":[{"index","delta":{"role","content","tool_calls":[{"index","id",
  *   "type","function":{"name","arguments"}}]},"finish_reason":null}],"usage":{...}}
  */
-static void parse_sse_data_ex(const char* data,
-                              size_t len,
-                              cm_event_callback_fn cb,
-                              void* userdata,
-                              cm_tool_assembler_t* asm)
+static void parse_sse_data_ex(
+    const char* data, size_t len, cm_event_callback_fn cb, void* userdata, cm_tool_assembler_t* asm)
 {
     if (!data || len == 0)
         return;
@@ -399,7 +397,8 @@ static void parse_sse_data_ex(const char* data,
     if (cm_jis_arr(choices)) {
         size_t idx, max;
         yyjson_val* ch;
-        yyjson_arr_foreach(choices, idx, max, ch) {
+        yyjson_arr_foreach(choices, idx, max, ch)
+        {
             yyjson_val* delta = cm_jget(ch, "delta");
             if (cm_jis_obj(delta)) {
                 /* content -> TEXT_DELTA */
@@ -416,7 +415,8 @@ static void parse_sse_data_ex(const char* data,
                 if (cm_jis_arr(tcs) && asm) {
                     size_t ti, tmax;
                     yyjson_val* tc;
-                    yyjson_arr_foreach(tcs, ti, tmax, tc) {
+                    yyjson_arr_foreach(tcs, ti, tmax, tc)
+                    {
                         cm_str_view_t id = {0}, name = {0}, args = {0};
                         id.data = cm_jstr(cm_jget(tc, "id"));
                         id.len = cm_jlen(cm_jget(tc, "id"));
@@ -473,7 +473,6 @@ static void parse_sse_data_ex(const char* data,
 
     yyjson_doc_free(doc);
 }
-
 
 int openai_http_chat(cm_http_client_t* http,
                      const char* base_url,
@@ -536,8 +535,7 @@ int openai_http_chat(cm_http_client_t* http,
             error->http_status = http_resp.status_code;
             yyjson_doc* edoc = cm_json_parse(http_resp.body, strlen(http_resp.body));
             if (edoc) {
-                yyjson_val* emsg = cm_jget(cm_jget(yyjson_doc_get_root(edoc), "error"),
-                                           "message");
+                yyjson_val* emsg = cm_jget(cm_jget(yyjson_doc_get_root(edoc), "error"), "message");
                 const char* ms = cm_jstr(emsg);
                 if (ms) {
                     static _Thread_local char err_buf[512];
@@ -592,7 +590,8 @@ int openai_http_chat(cm_http_client_t* http,
             r->choices_count = n;
             size_t idx, max;
             yyjson_val* ch;
-            yyjson_arr_foreach(choices, idx, max, ch) {
+            yyjson_arr_foreach(choices, idx, max, ch)
+            {
                 cm_message_t* cm = &r->choices[idx];
                 cm->struct_size = sizeof(cm_message_t);
                 cm->role = CM_ROLE_ASSISTANT;
@@ -616,13 +615,14 @@ int openai_http_chat(cm_http_client_t* http,
                     yyjson_val* tcs = cm_jget(msg, "tool_calls");
                     if (cm_jis_arr(tcs) && yyjson_arr_size(tcs) > 0) {
                         size_t nt = yyjson_arr_size(tcs);
-                        cm_tool_call_ref_t* arr = (cm_tool_call_ref_t*)calloc(
-                            nt, sizeof(cm_tool_call_ref_t));
+                        cm_tool_call_ref_t* arr =
+                            (cm_tool_call_ref_t*)calloc(nt, sizeof(cm_tool_call_ref_t));
                         cm->tool_calls = arr;
                         cm->tool_call_count = nt;
                         size_t ti, tmax;
                         yyjson_val* tc;
-                        yyjson_arr_foreach(tcs, ti, tmax, tc) {
+                        yyjson_arr_foreach(tcs, ti, tmax, tc)
+                        {
                             cm_tool_call_ref_t* t = &arr[ti];
                             t->struct_size = sizeof(cm_tool_call_ref_t);
                             t->id.data = cm_jdup_str(cm_jget(tc, "id"));
@@ -663,16 +663,14 @@ int openai_http_chat(cm_http_client_t* http,
         yyjson_val* usage = cm_jget(root, "usage");
         if (cm_jis_obj(usage)) {
             r->usage.prompt_tokens = (uint64_t)cm_juint(cm_jget(usage, "prompt_tokens"));
-            r->usage.completion_tokens =
-                (uint64_t)cm_juint(cm_jget(usage, "completion_tokens"));
+            r->usage.completion_tokens = (uint64_t)cm_juint(cm_jget(usage, "completion_tokens"));
             r->usage.total_tokens = (uint64_t)cm_juint(cm_jget(usage, "total_tokens"));
-            r->usage.available = (r->usage.prompt_tokens || r->usage.completion_tokens ||
-                                  r->usage.total_tokens);
+            r->usage.available =
+                (r->usage.prompt_tokens || r->usage.completion_tokens || r->usage.total_tokens);
         }
 
         yyjson_doc_free(doc);
     }
-
 
     *resp = r;
     if (error)

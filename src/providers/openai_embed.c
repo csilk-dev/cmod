@@ -81,34 +81,8 @@ fail:
 }
 
 /* Count floats in an embedding array: parse "[0.1,0.2,...]" */
-static size_t count_floats(const char* arr_start)
-{
-    size_t count = 0;
-    const char* p = arr_start;
-    while (*p && *p != ']') {
-        if (*p == ',')
-            count++;
-        p++;
-    }
-    return count + 1; /* commas + 1 */
-}
 
 /* Parse a float array "[a,b,c]" into out. Returns number parsed. */
-static size_t parse_float_array(const char* arr_start, float* out, size_t max)
-{
-    size_t n = 0;
-    const char* p = arr_start;
-    if (*p == '[')
-        p++;
-    while (*p && *p != ']' && n < max) {
-        while (*p == ' ' || *p == ',')
-            p++;
-        if (*p == ']' || !*p)
-            break;
-        out[n++] = strtof(p, (char**)&p);
-    }
-    return n;
-}
 
 /* Test hooks */
 char* cm_test_build_embed_body(const cm_embed_request_t* req, const char* remote_model)
@@ -159,13 +133,23 @@ int openai_http_embed(cm_http_client_t* http,
         if (error) {
             error->code = CM_ERR_HTTP;
             error->http_status = http_resp.status_code;
-            const char* ep = cm_find_json_str(http_resp.body, "\"message\"");
-            if (ep) {
-                static _Thread_local char err_buf[512];
-                if (cm_copy_json_str(ep, err_buf, sizeof(err_buf)) >= 0) {
+            yyjson_doc* edoc = cm_json_parse(http_resp.body, strlen(http_resp.body));
+            if (edoc) {
+                yyjson_val* eroot = yyjson_doc_get_root(edoc);
+                const char* ms = cm_jstr(cm_jget(eroot, "message"));
+                if (!ms)
+                    ms = cm_jstr(cm_jget(cm_jget(eroot, "error"), "message"));
+                if (ms) {
+                    static _Thread_local char err_buf[512];
+                    size_t n = strlen(ms);
+                    if (n >= sizeof(err_buf))
+                        n = sizeof(err_buf) - 1;
+                    memcpy(err_buf, ms, n);
+                    err_buf[n] = '\0';
                     error->message.data = err_buf;
-                    error->message.len = strlen(err_buf);
+                    error->message.len = n;
                 }
+                yyjson_doc_free(edoc);
             }
         }
         cm_http_response_free(&http_resp);
@@ -181,141 +165,53 @@ int openai_http_embed(cm_http_client_t* http,
         return CM_ERR_NOMEM;
     }
 
-    char tmp[256];
-    if (cm_extract_json_str(body, "\"model\"", tmp, sizeof(tmp)) > 0)
-        r->model = strdup(tmp);
+    yyjson_doc* doc = cm_json_parse(body, strlen(body));
+    if (doc) {
+        yyjson_val* root = yyjson_doc_get_root(doc);
+        r->model = cm_jdup_str(cm_jget(root, "model"));
 
-    /* Parse data[] array of {"object":"embedding","index":N,"embedding":[...]}
-     * Official spec: each entry has an "index" field giving input position. */
-    const char* data = strstr(body, "\"data\"");
-    if (data) {
-        data = strchr(data, '[');
-        if (data) {
-            /* count entries */
-            size_t count = 0;
-            int depth = 0, in_str = 0, esc = 0;
-            const char* p;
-            for (p = data; *p; ++p) {
-                if (esc) {
-                    esc = 0;
-                    continue;
-                }
-                if (in_str) {
-                    if (*p == '\\')
-                        esc = 1;
-                    else if (*p == '"')
-                        in_str = 0;
-                    continue;
-                }
-                if (*p == '"') {
-                    in_str = 1;
-                    continue;
-                }
-                if (*p == '{') {
-                    if (depth == 1)
-                        count++;
-                    depth++;
-                    continue;
-                }
-                if (*p == '}')
-                    depth--;
-                if (*p == '[')
-                    depth++;
-                if (*p == ']') {
-                    depth--;
-                    if (depth == 0)
-                        break;
-                }
-            }
+        /* data[]: [{"object":"embedding","index":N,"embedding":[f,...]}...]
+         * Official spec: "index" gives the input position. */
+        yyjson_val* data = cm_jget(root, "data");
+        if (cm_jis_arr(data) && yyjson_arr_size(data) > 0) {
+            size_t count = yyjson_arr_size(data);
             r->count = count;
-
-            if (count > 0) {
-                /* find dimension from first embedding array */
-                const char* emb = strstr(data, "\"embedding\"");
-                if (emb) {
-                    emb = strchr(emb, '[');
-                    if (emb) {
-                        r->dimension = count_floats(emb);
-                        r->embeddings = (float*)calloc(count * r->dimension, sizeof(float));
-                    }
-                }
-                if (r->embeddings) {
-                    /* walk entries, read index, place at that slot */
-                    depth = 0;
-                    in_str = 0;
-                    esc = 0;
-                    const char* entry_start = NULL;
-                    size_t slot = 0;
-                    for (p = data; *p && slot < count; ++p) {
-                        if (esc) {
-                            esc = 0;
-                            continue;
-                        }
-                        if (in_str) {
-                            if (*p == '\\')
-                                esc = 1;
-                            else if (*p == '"')
-                                in_str = 0;
-                            continue;
-                        }
-                        if (*p == '"') {
-                            in_str = 1;
-                            continue;
-                        }
-                        if (*p == '{') {
-                            depth++;
-                            if (depth == 2)
-                                entry_start = p;
-                            continue;
-                        }
-                        if (*p == '}') {
-                            if (depth == 2 && entry_start) {
-                                size_t elen = (size_t)(p - entry_start + 1);
-                                char* entry = (char*)malloc(elen + 1);
-                                if (entry) {
-                                    memcpy(entry, entry_start, elen);
-                                    entry[elen] = '\0';
-                                    long long idx = (long long)slot;
-                                    cm_extract_json_num(entry, "\"index\"", &idx);
-                                    const char* ea = strstr(entry, "\"embedding\"");
-                                    if (ea && idx >= 0 && (size_t)idx < count) {
-                                        ea = strchr(ea, '[');
-                                        if (ea)
-                                            parse_float_array(ea,
-                                                              r->embeddings +
-                                                                  (size_t)idx * r->dimension,
-                                                              r->dimension);
-                                    }
-                                    free(entry);
-                                }
-                                entry_start = NULL;
-                                slot++;
-                            }
-                            depth--;
-                            continue;
-                        }
-                        if (*p == '[')
-                            depth++;
-                        if (*p == ']') {
-                            depth--;
-                            if (depth == 0)
-                                break;
-                        }
+            yyjson_val* emb0 = cm_jget(cm_jat(data, 0), "embedding");
+            if (cm_jis_arr(emb0)) {
+                r->dimension = yyjson_arr_size(emb0);
+                r->embeddings = (float*)calloc(count * r->dimension, sizeof(float));
+            }
+            if (r->embeddings) {
+                size_t idx, max;
+                yyjson_val* entry;
+                yyjson_arr_foreach(data, idx, max, entry)
+                {
+                    long long pos = cm_jint(cm_jget(entry, "index"));
+                    if (pos < 0 || (size_t)pos >= count)
+                        pos = (long long)idx;
+                    yyjson_val* emb = cm_jget(entry, "embedding");
+                    if (!cm_jis_arr(emb))
+                        continue;
+                    size_t ei, emax, n = 0;
+                    yyjson_val* f;
+                    yyjson_arr_foreach(emb, ei, emax, f)
+                    {
+                        if (n < r->dimension)
+                            r->embeddings[(size_t)pos * r->dimension + n] = (float)cm_jreal(f);
+                        n++;
                     }
                 }
             }
         }
-    }
 
-    /* usage */
-    const char* usage = strstr(body, "\"usage\"");
-    if (usage) {
-        long long pt = 0, tt = 0;
-        cm_extract_json_num(usage, "\"prompt_tokens\"", &pt);
-        cm_extract_json_num(usage, "\"total_tokens\"", &tt);
-        r->usage.prompt_tokens = (uint64_t)pt;
-        r->usage.total_tokens = (uint64_t)tt;
-        r->usage.available = (pt || tt);
+        /* usage */
+        yyjson_val* usage = cm_jget(root, "usage");
+        if (cm_jis_obj(usage)) {
+            r->usage.prompt_tokens = (uint64_t)cm_juint(cm_jget(usage, "prompt_tokens"));
+            r->usage.total_tokens = (uint64_t)cm_juint(cm_jget(usage, "total_tokens"));
+            r->usage.available = (r->usage.prompt_tokens || r->usage.total_tokens);
+        }
+        yyjson_doc_free(doc);
     }
 
     cm_http_response_free(&http_resp);
@@ -413,13 +309,23 @@ int openai_http_rerank(cm_http_client_t* http,
             error->code = CM_ERR_HTTP;
             error->http_status = http_resp.status_code;
             /* Cohere error body: {"message":"..."} */
-            const char* ep = cm_find_json_str(http_resp.body, "\"message\"");
-            if (ep) {
-                static _Thread_local char err_buf[512];
-                if (cm_copy_json_str(ep, err_buf, sizeof(err_buf)) >= 0) {
+            yyjson_doc* edoc = cm_json_parse(http_resp.body, strlen(http_resp.body));
+            if (edoc) {
+                yyjson_val* eroot = yyjson_doc_get_root(edoc);
+                const char* ms = cm_jstr(cm_jget(eroot, "message"));
+                if (!ms)
+                    ms = cm_jstr(cm_jget(cm_jget(eroot, "error"), "message"));
+                if (ms) {
+                    static _Thread_local char err_buf[512];
+                    size_t n = strlen(ms);
+                    if (n >= sizeof(err_buf))
+                        n = sizeof(err_buf) - 1;
+                    memcpy(err_buf, ms, n);
+                    err_buf[n] = '\0';
                     error->message.data = err_buf;
-                    error->message.len = strlen(err_buf);
+                    error->message.len = n;
                 }
+                yyjson_doc_free(edoc);
             }
         }
         cm_http_response_free(&http_resp);
@@ -436,126 +342,47 @@ int openai_http_rerank(cm_http_client_t* http,
     }
 
     /* Parse Cohere results[]: [{"index":0,"relevance_score":0.99},...]
-     * Official schema (docs.cohere.com/reference/rerank-1). Depth-aware scan
-     * so nested "document" objects don't break entry counting. */
-    const char* results = strstr(body, "\"results\"");
-    if (results) {
-        results = strchr(results, '[');
-        if (results) {
-            size_t count = 0;
-            int depth = 0, in_str = 0, esc = 0;
-            const char* p;
-            for (p = results; *p; ++p) {
-                if (esc) {
-                    esc = 0;
-                    continue;
-                }
-                if (in_str) {
-                    if (*p == '\\')
-                        esc = 1;
-                    else if (*p == '"')
-                        in_str = 0;
-                    continue;
-                }
-                if (*p == '"') {
-                    in_str = 1;
-                    continue;
-                }
-                if (*p == '{') {
-                    if (depth == 1)
-                        count++;
-                    depth++;
-                    continue;
-                }
-                if (*p == '}')
-                    depth--;
-                if (*p == '[')
-                    depth++;
-                if (*p == ']') {
-                    depth--;
-                    if (depth == 0)
-                        break;
-                }
-            }
+     * Official schema (docs.cohere.com/reference/rerank-1). */
+    yyjson_doc* doc = cm_json_parse(body, strlen(body));
+    if (doc) {
+        yyjson_val* root = yyjson_doc_get_root(doc);
+        yyjson_val* results = cm_jget(root, "results");
+        if (cm_jis_arr(results) && yyjson_arr_size(results) > 0) {
+            size_t count = yyjson_arr_size(results);
             r->result_count = count;
-            r->results = (cm_rerank_result_t*)calloc(count ? count : 1, sizeof(cm_rerank_result_t));
-            if (r->results && count > 0) {
-                depth = 0;
-                in_str = 0;
-                esc = 0;
-                const char* entry_start = NULL;
-                size_t i = 0;
-                for (p = results; *p && i < count; ++p) {
-                    if (esc) {
-                        esc = 0;
-                        continue;
-                    }
-                    if (in_str) {
-                        if (*p == '\\')
-                            esc = 1;
-                        else if (*p == '"')
-                            in_str = 0;
-                        continue;
-                    }
-                    if (*p == '"') {
-                        in_str = 1;
-                        continue;
-                    }
-                    if (*p == '{') {
-                        depth++;
-                        if (depth == 2)
-                            entry_start = p;
-                        continue;
-                    }
-                    if (*p == '}') {
-                        if (depth == 2 && entry_start) {
-                            size_t elen = (size_t)(p - entry_start + 1);
-                            char* entry = (char*)malloc(elen + 1);
-                            if (entry) {
-                                memcpy(entry, entry_start, elen);
-                                entry[elen] = '\0';
-                                long long idx = 0;
-                                cm_extract_json_num(entry, "\"index\"", &idx);
-                                r->results[i].index = (int)idx;
-                                const char* sp = strstr(entry, "\"relevance_score\"");
-                                if (sp) {
-                                    sp = strchr(sp, ':');
-                                    if (sp)
-                                        r->results[i].score = strtof(sp + 1, NULL);
-                                }
-                                free(entry);
-                            }
-                            entry_start = NULL;
-                            i++;
-                        }
-                        depth--;
-                        continue;
-                    }
-                    if (*p == '[')
-                        depth++;
-                    if (*p == ']') {
-                        depth--;
-                        if (depth == 0)
-                            break;
-                    }
+            r->results = (cm_rerank_result_t*)calloc(count, sizeof(cm_rerank_result_t));
+            if (r->results) {
+                size_t idx, max;
+                yyjson_val* entry;
+                yyjson_arr_foreach(results, idx, max, entry)
+                {
+                    r->results[idx].index = (int)cm_jint(cm_jget(entry, "index"));
+                    r->results[idx].score = (float)cm_jreal(cm_jget(entry, "relevance_score"));
                 }
             }
         }
+        yyjson_doc_free(doc);
     }
 
     /* usage: Cohere puts billed units in meta.billed_units; also accept
      * top-level usage for OpenAI-compatible rerank endpoints */
     {
-        const char* usage = strstr(body, "\"usage\"");
-        if (!usage)
-            usage = strstr(body, "\"billed_units\"");
-        if (usage) {
-            long long tt = 0;
-            cm_extract_json_num(usage, "\"total_tokens\"", &tt);
-            if (!tt)
-                cm_extract_json_num(usage, "\"search_units\"", &tt);
-            r->usage.total_tokens = (uint64_t)tt;
-            r->usage.available = (tt > 0);
+        yyjson_doc* udoc = cm_json_parse(body, strlen(body));
+        if (udoc) {
+            yyjson_val* uroot = yyjson_doc_get_root(udoc);
+            yyjson_val* usage = cm_jget(uroot, "usage");
+            if (!cm_jis_obj(usage)) {
+                yyjson_val* meta = cm_jget(uroot, "meta");
+                usage = cm_jget(meta, "billed_units");
+            }
+            if (cm_jis_obj(usage)) {
+                uint64_t tt = (uint64_t)cm_juint(cm_jget(usage, "total_tokens"));
+                if (!tt)
+                    tt = (uint64_t)cm_juint(cm_jget(usage, "search_units"));
+                r->usage.total_tokens = tt;
+                r->usage.available = (tt > 0);
+            }
+            yyjson_doc_free(udoc);
         }
     }
 

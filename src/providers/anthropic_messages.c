@@ -426,7 +426,8 @@ int anthropic_http_chat(cm_http_client_t* http,
                 if (ms) {
                     static _Thread_local char err_buf[512];
                     size_t n = strlen(ms);
-                    if (n >= sizeof(err_buf)) n = sizeof(err_buf) - 1;
+                    if (n >= sizeof(err_buf))
+                        n = sizeof(err_buf) - 1;
                     memcpy(err_buf, ms, n);
                     err_buf[n] = '\0';
                     error->message.data = err_buf;
@@ -449,7 +450,8 @@ int anthropic_http_chat(cm_http_client_t* http,
     cm_chat_response_t* r = (cm_chat_response_t*)calloc(1, sizeof(*r));
     if (!r) {
         cm_http_response_free(&http_resp);
-        if (error) error->code = CM_ERR_NOMEM;
+        if (error)
+            error->code = CM_ERR_NOMEM;
         return CM_ERR_NOMEM;
     }
 
@@ -466,10 +468,13 @@ int anthropic_http_chat(cm_http_client_t* http,
             size_t ntext = 0, ntu = 0;
             size_t idx, max;
             yyjson_val* blk;
-            yyjson_arr_foreach(content, idx, max, blk) {
+            yyjson_arr_foreach(content, idx, max, blk)
+            {
                 const char* t = cm_jstr(cm_jget(blk, "type"));
-                if (t && strcmp(t, "text") == 0) ntext++;
-                else if (t && strcmp(t, "tool_use") == 0) ntu++;
+                if (t && strcmp(t, "text") == 0)
+                    ntext++;
+                else if (t && strcmp(t, "tool_use") == 0)
+                    ntu++;
             }
             r->choices = (cm_message_t*)calloc(1, sizeof(cm_message_t));
             r->choices_count = 1;
@@ -481,7 +486,8 @@ int anthropic_http_chat(cm_http_client_t* http,
                     (cm_content_part_t*)calloc(ntext, sizeof(cm_content_part_t));
                 cm->parts = parr;
                 size_t pi = 0;
-                yyjson_arr_foreach(content, idx, max, blk) {
+                yyjson_arr_foreach(content, idx, max, blk)
+                {
                     const char* t = cm_jstr(cm_jget(blk, "type"));
                     if (t && strcmp(t, "text") == 0 && pi < ntext) {
                         cm_content_part_t* pp = &parr[pi++];
@@ -499,7 +505,8 @@ int anthropic_http_chat(cm_http_client_t* http,
                 cm->tool_calls = tarr;
                 cm->tool_call_count = ntu;
                 size_t ti = 0;
-                yyjson_arr_foreach(content, idx, max, blk) {
+                yyjson_arr_foreach(content, idx, max, blk)
+                {
                     const char* t = cm_jstr(cm_jget(blk, "type"));
                     if (t && strcmp(t, "tool_use") == 0 && ti < ntu) {
                         cm_tool_call_ref_t* tc = &tarr[ti++];
@@ -515,9 +522,8 @@ int anthropic_http_chat(cm_http_client_t* http,
                         tc->function_name.len = cm_jlen(cm_jget(blk, "name"));
                         /* input is a raw JSON object -> serialize subtree */
                         tc->arguments_json.data = cm_jwrite(cm_jget(blk, "input"));
-                        tc->arguments_json.len = tc->arguments_json.data
-                                                     ? strlen(tc->arguments_json.data)
-                                                     : 0;
+                        tc->arguments_json.len =
+                            tc->arguments_json.data ? strlen(tc->arguments_json.data) : 0;
                     }
                 }
             }
@@ -687,16 +693,20 @@ static cm_stream_action_t anthropic_sse_handler(const cm_event_t* event, void* u
             const char* nm = cm_jstr(cm_jget(cb, "name"));
             if (id) {
                 size_t n = strlen(id);
-                if (n >= sizeof(tb->id)) n = sizeof(tb->id) - 1;
+                if (n >= sizeof(tb->id))
+                    n = sizeof(tb->id) - 1;
                 memcpy(tb->id, id, n);
                 tb->id[n] = '\0';
-            } else tb->id[0] = '\0';
+            } else
+                tb->id[0] = '\0';
             if (nm) {
                 size_t n = strlen(nm);
-                if (n >= sizeof(tb->name)) n = sizeof(tb->name) - 1;
+                if (n >= sizeof(tb->name))
+                    n = sizeof(tb->name) - 1;
                 memcpy(tb->name, nm, n);
                 tb->name[n] = '\0';
-            } else tb->name[0] = '\0';
+            } else
+                tb->name[0] = '\0';
             if (ctx->asm) {
                 cm_tool_assembler_feed(ctx->asm,
                                        index,
@@ -741,7 +751,8 @@ static cm_stream_action_t anthropic_sse_handler(const cm_event_t* event, void* u
         ctx->done = 1;
         if (ctx->asm)
             cm_tool_assembler_flush(ctx->asm, ctx->cb, ctx->userdata);
-        if (doc) yyjson_doc_free(doc);
+        if (doc)
+            yyjson_doc_free(doc);
         return CM_STREAM_STOP;
     } else if (EV_IS("error")) {
         /* {"type":"error","error":{"type":"...","message":"..."}} */
@@ -753,7 +764,8 @@ static cm_stream_action_t anthropic_sse_handler(const cm_event_t* event, void* u
             if (ms) {
                 static _Thread_local char eb[512];
                 size_t n = strlen(ms);
-                if (n >= sizeof(eb)) n = sizeof(eb) - 1;
+                if (n >= sizeof(eb))
+                    n = sizeof(eb) - 1;
                 memcpy(eb, ms, n);
                 eb[n] = '\0';
                 ev.as.error.message.data = eb;
@@ -761,10 +773,12 @@ static cm_stream_action_t anthropic_sse_handler(const cm_event_t* event, void* u
             }
             ctx->cb(&ev, ctx->userdata);
         }
-        if (doc) yyjson_doc_free(doc);
+        if (doc)
+            yyjson_doc_free(doc);
         return CM_STREAM_STOP;
     }
-    if (doc) yyjson_doc_free(doc);
+    if (doc)
+        yyjson_doc_free(doc);
 #undef EV_IS
     return CM_STREAM_CONTINUE;
 }
