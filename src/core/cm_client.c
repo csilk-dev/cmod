@@ -8,6 +8,8 @@
 #include <string.h>
 #include <stdlib.h>
 #include <stdio.h>
+#include <stdarg.h>
+#include <time.h>
 #include <time.h>
 
 /* ---- helpers ---- */
@@ -53,6 +55,52 @@ void cm_client_config_init(cm_client_config_t* cfg)
     cfg->max_idle_connections = 16;
     cfg->timeout_ms = 30000;
     cfg->max_retries = 3;
+}
+
+/* ---- observability ---- */
+
+int64_t cm_now_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+void cm_client_log(const cm_client_t* c, cm_log_level_t level, const char* fmt, ...)
+{
+    if (!c || !c->config.log_fn)
+        return;
+    char buf[512];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    c->config.log_fn(level, cm_str_from_cstr(buf), c->config.log_userdata);
+}
+
+void cm_client_emit_metrics(const cm_client_t* c,
+                            cm_op_t op,
+                            cm_str_view_t model_id,
+                            const cm_endpoint_entry_t* ep,
+                            int attempts,
+                            int64_t start_ms,
+                            int http_status,
+                            cm_status_t status)
+{
+    if (!c || !c->config.metrics_fn)
+        return;
+    cm_request_metrics_t m;
+    memset(&m, 0, sizeof(m));
+    m.struct_size = sizeof(m);
+    m.op = op;
+    m.model_id = model_id;
+    m.endpoint_id = ep ? cm_str_from_cstr(ep->id) : cm_str_from_cstr("");
+    m.protocol = ep ? ep->protocol : CM_PROTOCOL_OPENAI_CHAT;
+    m.attempts = attempts;
+    m.duration_ms = cm_now_ms() - start_ms;
+    m.http_status = http_status;
+    m.status = status;
+    c->config.metrics_fn(&m, c->config.metrics_userdata);
 }
 
 cm_client_t* cm_client_create(const cm_client_config_t* cfg, cm_error_t* error)
@@ -317,6 +365,7 @@ cm_status_t cm_chat(cm_client_t* client,
 
     /* Retry with exponential backoff (per spec: 100ms * 2^attempt + jitter, max 30s) */
     int max_retries = client->config.max_retries > 0 ? client->config.max_retries : 3;
+    int64_t start_ms = cm_now_ms();
 
     cm_status_t rc = CM_ERR_UNKNOWN;
     for (int attempt = 0; attempt <= max_retries; ++attempt) {
@@ -360,16 +409,49 @@ cm_status_t cm_chat(cm_client_t* client,
             return CM_ERR_INVALID_ARG;
         }
 
-        if (rc == CM_OK)
+        if (rc == CM_OK) {
+            cm_client_emit_metrics(client,
+                                   CM_OP_CHAT,
+                                   req->model_id,
+                                   ep,
+                                   attempt + 1,
+                                   start_ms,
+                                   (int)error->http_status,
+                                   CM_OK);
             return CM_OK;
+        }
 
         /* Don't retry on non-retryable errors */
         if (rc != CM_ERR_HTTP && rc != CM_ERR_NETWORK && rc != CM_ERR_TIMEOUT) {
+            cm_client_emit_metrics(client,
+                                   CM_OP_CHAT,
+                                   req->model_id,
+                                   ep,
+                                   attempt + 1,
+                                   start_ms,
+                                   (int)error->http_status,
+                                   rc);
             return rc;
         }
         if (error->http_status > 0 && is_retryable_http((int)error->http_status) != CM_OK) {
+            cm_client_emit_metrics(client,
+                                   CM_OP_CHAT,
+                                   req->model_id,
+                                   ep,
+                                   attempt + 1,
+                                   start_ms,
+                                   (int)error->http_status,
+                                   rc);
             return rc;
         }
+        cm_client_log(client,
+                      CM_LOG_WARN,
+                      "cm_chat model=%.*s attempt=%d failed (code=%d http=%ld), retrying",
+                      (int)req->model_id.len,
+                      req->model_id.data,
+                      attempt + 1,
+                      rc,
+                      error->http_status);
 
         /* Backoff before next attempt: honor server Retry-After (RFC 9110)
          * when present, else exponential backoff 100ms * 2^attempt, max 30s */
@@ -388,5 +470,21 @@ cm_status_t cm_chat(cm_client_t* client,
         }
     }
 
+    cm_client_log(client,
+                  CM_LOG_ERROR,
+                  "cm_chat model=%.*s exhausted %d attempts (code=%d http=%ld)",
+                  (int)req->model_id.len,
+                  req->model_id.data,
+                  max_retries + 1,
+                  rc,
+                  error->http_status);
+    cm_client_emit_metrics(client,
+                           CM_OP_CHAT,
+                           req->model_id,
+                           ep,
+                           max_retries + 1,
+                           start_ms,
+                           (int)error->http_status,
+                           rc);
     return rc;
 }

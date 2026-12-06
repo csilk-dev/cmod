@@ -68,4 +68,16 @@ struct cm_client {
 const cm_endpoint_entry_t* cm_client_find_endpoint(const cm_client_t* c, cm_str_view_t id);
 const cm_model_entry_t* cm_client_find_model(const cm_client_t* c, cm_str_view_t id);
 
+/* Observability helpers (implemented in cm_client.c) */
+void cm_client_log(const cm_client_t* c, cm_log_level_t level, const char* fmt, ...);
+void cm_client_emit_metrics(const cm_client_t* c,
+                            cm_op_t op,
+                            cm_str_view_t model_id,
+                            const cm_endpoint_entry_t* ep,
+                            int attempts,
+                            int64_t start_ms,
+                            int http_status,
+                            cm_status_t status);
+int64_t cm_now_ms(void);
+
 #endif /* CMOD_CM_CLIENT_INTERNAL_H */

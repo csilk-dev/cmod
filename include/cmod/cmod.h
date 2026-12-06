@@ -12,6 +12,7 @@
 #include "cmod/cm_error.h"
 #include "cmod/cm_client.h"
 #include "cmod/cm_config.h"
+#include "cmod/cm_metrics.h"
 #include "cmod/cm_request.h"
 #include "cmod/cm_response.h"
 #include "cmod/cm_stream.h"

@@ -70,13 +70,17 @@ cm_status_t cm_embed(struct cm_client* client,
         return CM_ERR_PROVIDER;
     }
 
-    return (cm_status_t)openai_http_embed(client->http,
-                                          ep->base_url,
-                                          ep->api_key ? ep->api_key : "",
-                                          req,
-                                          model->remote_model,
-                                          response,
-                                          error);
+    int64_t start_ms = cm_now_ms();
+    cm_status_t rc = (cm_status_t)openai_http_embed(client->http,
+                                                    ep->base_url,
+                                                    ep->api_key ? ep->api_key : "",
+                                                    req,
+                                                    model->remote_model,
+                                                    response,
+                                                    error);
+    cm_client_emit_metrics(
+        client, CM_OP_EMBED, req->model_id, ep, 1, start_ms, (int)error->http_status, rc);
+    return rc;
 }
 
 cm_status_t cm_rerank(struct cm_client* client,
@@ -109,11 +113,15 @@ cm_status_t cm_rerank(struct cm_client* client,
         return CM_ERR_PROVIDER;
     }
 
-    return (cm_status_t)openai_http_rerank(client->http,
-                                           ep->base_url,
-                                           ep->api_key ? ep->api_key : "",
-                                           req,
-                                           model->remote_model,
-                                           response,
-                                           error);
+    int64_t start_ms = cm_now_ms();
+    cm_status_t rc = (cm_status_t)openai_http_rerank(client->http,
+                                                     ep->base_url,
+                                                     ep->api_key ? ep->api_key : "",
+                                                     req,
+                                                     model->remote_model,
+                                                     response,
+                                                     error);
+    cm_client_emit_metrics(
+        client, CM_OP_RERANK, req->model_id, ep, 1, start_ms, (int)error->http_status, rc);
+    return rc;
 }

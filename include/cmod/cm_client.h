@@ -10,6 +10,7 @@
 #define CMOD_CM_CLIENT_H
 
 #include "cm_error.h"
+#include "cm_metrics.h"
 #include "cm_request.h"
 #include "cm_response.h"
 #include "cm_stream.h"
@@ -33,6 +34,10 @@ typedef struct {
     size_t max_idle_connections; /**< Default 16 */
     int timeout_ms;              /**< Default 30000 */
     int max_retries;             /**< Default 3 */
+    cm_log_fn log_fn;            /**< Optional log callback (NULL = silent) */
+    void* log_userdata;
+    cm_metrics_fn metrics_fn; /**< Optional per-request metrics callback */
+    void* metrics_userdata;
 } cm_client_config_t;
 
 /**

@@ -40,6 +40,8 @@ cm_status_t cm_chat_stream(struct cm_client* client,
         return CM_ERR_INVALID_ARG;
     }
 
+    int64_t start_ms = cm_now_ms();
+
     /* Route by protocol */
     int rc;
     switch (ep->protocol) {
@@ -79,5 +81,13 @@ cm_status_t cm_chat_stream(struct cm_client* client,
         return CM_ERR_INVALID_ARG;
     }
 
+    cm_client_emit_metrics(client,
+                           CM_OP_CHAT_STREAM,
+                           req->model_id,
+                           ep,
+                           1,
+                           start_ms,
+                           (int)error->http_status,
+                           (cm_status_t)rc);
     return (cm_status_t)rc;
 }
