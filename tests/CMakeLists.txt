@@ -1,3 +1,7 @@
+# Tests must always run with assert() enabled, even in Release builds
+# (NDEBUG would disable assert and skip side-effecting calls inside it).
+add_compile_options(-UNDEBUG)
+
 add_executable(test_error test_error.c)
 target_link_libraries(test_error PRIVATE cmod)
 add_test(NAME test_error COMMAND test_error)
@@ -67,3 +71,7 @@ find_package(Threads REQUIRED)
 add_executable(test_thread_safety test_thread_safety.c)
 target_link_libraries(test_thread_safety PRIVATE cmod Threads::Threads)
 add_test(NAME test_thread_safety COMMAND test_thread_safety)
+
+# Benchmark (not a CTest test; run manually)
+add_executable(bench_sse bench_sse.c)
+target_link_libraries(bench_sse PRIVATE cmod)

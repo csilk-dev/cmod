@@ -196,3 +196,13 @@ if(CLANG_FORMAT)
         COMMAND ${CLANG_FORMAT} -i ${CMOD_SOURCES}
         COMMENT "Formatting code")
 endif()
+
+# API docs (requires doxygen)
+option(CMODEL_BUILD_DOCS "Build API docs with Doxygen" OFF)
+if(CMODEL_BUILD_DOCS)
+    find_package(Doxygen REQUIRED)
+    doxygen_add_docs(docs
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/README.md
+        COMMENT "Generating API docs")
+endif()

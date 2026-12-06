@@ -1,0 +1,16 @@
+PROJECT_NAME           = "cmod"
+PROJECT_BRIEF          = "Universal C Language Model Adapter SDK"
+PROJECT_VERSION        = 0.1.0
+OUTPUT_DIRECTORY       = build/docs
+INPUT                  = include README.md
+FILE_PATTERNS          = *.h
+RECURSIVE              = YES
+EXTRACT_ALL            = YES
+EXTRACT_STATIC         = YES
+GENERATE_HTML          = YES
+GENERATE_LATEX         = NO
+QUIET                  = YES
+WARN_IF_UNDOCUMENTED   = YES
+SOURCE_BROWSER         = NO
+INLINE_SOURCES         = NO
+STRIP_FROM_PATH        = include

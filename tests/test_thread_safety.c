@@ -28,7 +28,9 @@ int main(void)
     assert(!cm_cancel_token_is_cancelled(g_token));
 
     pthread_t tid;
-    assert(pthread_create(&tid, NULL, canceller_thread, NULL) == 0);
+    int prc = pthread_create(&tid, NULL, canceller_thread, NULL);
+    assert(prc == 0);
+    (void)prc;
 
     /* Poll until cancelled (or timeout) */
     int cancelled = 0;
