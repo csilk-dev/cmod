@@ -61,3 +61,9 @@ target_link_libraries(test_oom PRIVATE cmod)
 target_link_options(test_oom PRIVATE
     -Wl,--wrap=malloc -Wl,--wrap=calloc -Wl,--wrap=realloc)
 add_test(NAME test_oom COMMAND test_oom)
+
+# Thread-safety test (run under TSan in CI)
+find_package(Threads REQUIRED)
+add_executable(test_thread_safety test_thread_safety.c)
+target_link_libraries(test_thread_safety PRIVATE cmod Threads::Threads)
+add_test(NAME test_thread_safety COMMAND test_thread_safety)
