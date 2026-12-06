@@ -39,6 +39,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `cm_chat_async()` + `cm_client_poll()` using curl-multi
 - Non-blocking concurrent requests with completion callbacks
 
-**Infrastructure**
-- 13 unit tests (CTest), examples: `basic_chat`, `stream_chat`
-- README, CHANGELOG, LICENSE (MIT), design spec + implementation plan
+**Infrastructure & hardening**
+- 16 unit tests (CTest) + 1 benchmark, all passing under Debug/Release, ASan+UBSan, TSan
+- Examples: `basic_chat`, `stream_chat`, `embed_demo`, `async_demo`
+- Sanitizer CMake options (`USE_ASAN`, `USE_TSAN`), clang-format + `check-format` target
+- CI workflow (GitHub Actions): matrix build, format check, cppcheck, ctest
+- CMake package export (`find_package(cmod)`) + pkg-config (`cmod.pc`)
+- OOM fault-injection tests via linker `--wrap=malloc`
+- Thread-safe cancel token (C11 atomics, TSan-verified)
+- Spec-compliant SSE parser (multi-line data join, event/id fields, CRLF)
+- Security: `explicit_bzero()` on auth headers, NUL-safe URL/body handling
+- SSE parser benchmark: ~136 MB/s (Release)
+- README, CHANGELOG, LICENSE (MIT), Doxyfile, design spec + implementation plan
