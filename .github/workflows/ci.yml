@@ -36,7 +36,7 @@ jobs:
           cppcheck --enable=warning,portability --std=c11 --language=c \
             -I include -I third_party/yyjson -I src/core -I src/providers -I src/stream \
             --suppress=missingIncludeSystem --error-exitcode=1 \
-            src/ tests/ examples/
+            $(find src tests examples -name '*.c')
 
       - name: Test
         env:
@@ -106,6 +106,18 @@ jobs:
             --exclude '.*tests.*' --exclude '.*third_party.*' --exclude '.*examples.*' --exclude '.*bench.*'
           gcovr -r ../.. --exclude '.*tests.*' --exclude '.*third_party.*' --exclude '.*examples.*' --exclude '.*bench.*' \
             --fail-under-line 65
+
+  docs:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install dependencies
+        run: sudo apt-get update && sudo apt-get install -y doxygen graphviz cmake libcurl4-openssl-dev
+      - name: Build API docs
+        run: |
+          cmake -B build-docs -DCMODEL_BUILD_DOCS=ON -DCMODEL_BUILD_TESTS=OFF -DCMODEL_BUILD_EXAMPLES=OFF
+          cmake --build build-docs --target docs
+          test -f build-docs/html/index.html
 
   package-install:
     # Verify CMake install/export + pkg-config with an external consumer.
