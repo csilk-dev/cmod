@@ -13,6 +13,7 @@
 #include "cmod/cm_error.h"
 #include "cmod/cm_request.h"
 #include "cmod/cm_response.h"
+#include "cmod/cm_embed.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -51,6 +52,36 @@ cm_status_t cm_chat_async(struct cm_client* client,
                           cm_async_chat_cb cb,
                           void* userdata,
                           cm_error_t* error);
+
+typedef void (*cm_async_embed_cb)(cm_status_t status,
+                                  cm_embed_response_t* resp,
+                                  cm_error_t* error,
+                                  void* userdata);
+
+typedef void (*cm_async_rerank_cb)(cm_status_t status,
+                                   cm_rerank_response_t* resp,
+                                   cm_error_t* error,
+                                   void* userdata);
+
+/**
+ * @brief Submit an async embedding request (non-blocking, OpenAI-compatible
+ *        endpoints only). Drive with cm_client_poll().
+ */
+cm_status_t cm_embed_async(struct cm_client* client,
+                           const cm_embed_request_t* req,
+                           cm_async_embed_cb cb,
+                           void* userdata,
+                           cm_error_t* error);
+
+/**
+ * @brief Submit an async rerank request (non-blocking, OpenAI-compatible
+ *        endpoints only). Drive with cm_client_poll().
+ */
+cm_status_t cm_rerank_async(struct cm_client* client,
+                            const cm_rerank_request_t* req,
+                            cm_async_rerank_cb cb,
+                            void* userdata,
+                            cm_error_t* error);
 
 /**
  * @brief Drive the event loop: process completed async transfers.

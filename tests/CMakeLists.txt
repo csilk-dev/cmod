@@ -53,6 +53,8 @@ add_test(NAME test_embed COMMAND test_embed)
 
 add_executable(test_async test_async.c)
 target_link_libraries(test_async PRIVATE cmod)
+target_compile_definitions(test_async PRIVATE
+    CMOD_MOCK_SERVER_PATH="${CMAKE_CURRENT_SOURCE_DIR}/mock_server.py")
 add_test(NAME test_async COMMAND test_async)
 
 add_executable(test_edge_cases test_edge_cases.c)

@@ -151,6 +151,10 @@ char* cm_test_build_gemini_body(const cm_chat_request_t* req);
 char* cm_test_build_embed_body(const cm_embed_request_t* req, const char* remote_model);
 char* cm_test_build_rerank_body(const cm_rerank_request_t* req, const char* remote_model);
 int cm_test_openai_sse_stream(const char* sse_stream, cm_event_callback_fn cb, void* userdata);
+/* Response-body decoders (yyjson); also used by the async path. */
+cm_chat_response_t* cm_openai_decode_chat_body(const char* body, size_t len);
+cm_embed_response_t* cm_openai_decode_embed_body(const char* body, size_t len);
+cm_rerank_response_t* cm_openai_decode_rerank_body(const char* body, size_t len);
 int cm_test_anthropic_sse_stream(const char* sse_stream, cm_event_callback_fn cb, void* userdata);
 int cm_test_gemini_sse_stream(const char* sse_stream, cm_event_callback_fn cb, void* userdata);
 

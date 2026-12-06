@@ -481,104 +481,15 @@ static void parse_sse_data_ex(const char* data,
     yyjson_doc_free(doc);
 }
 
-int openai_http_chat(cm_http_client_t* http,
-                     const char* base_url,
-                     const char* api_key,
-                     const cm_chat_request_t* req,
-                     const char* remote_model,
-                     cm_chat_response_t** resp,
-                     cm_error_t* error)
+/* Decode an OpenAI chat completion JSON body into cm_chat_response_t (yyjson).
+ * Exposed (non-static) so the async path reuses the exact same decoder. */
+cm_chat_response_t* cm_openai_decode_chat_body(const char* body, size_t len)
 {
-    /* Build a local copy with the remote model name and stream=0 */
-    cm_chat_request_t local = *req;
-    local.model_id = cm_str_from_cstr(remote_model);
-    local.stream = 0;
-
-    char* json = build_json_body_impl(&local);
-    if (!json) {
-        if (error)
-            error->code = CM_ERR_NOMEM;
-        return CM_ERR_NOMEM;
-    }
-
-    char auth[512];
-    snprintf(auth, sizeof(auth), "Authorization: Bearer %s", api_key);
-
-    const char* hdrs[] = {auth, "Content-Type: application/json", NULL};
-
-    char url[512];
-    int n = snprintf(url, sizeof(url), "%s%s", base_url, OPENAI_CHAT_PATH);
-    if (n < 0 || (size_t)n >= sizeof(url)) {
-        explicit_bzero(auth, sizeof(auth));
-        free(json);
-        if (error)
-            error->code = CM_ERR_INVALID_ARG;
-        return CM_ERR_INVALID_ARG;
-    }
-
-    cm_http_response_t http_resp = {0};
-    int rc = cm_http_post(http,
-                          cm_str_from_cstr(url),
-                          CM_STR_LIT("application/json"),
-                          cm_str_from_cstr(json),
-                          hdrs,
-                          2,
-                          &http_resp,
-                          30000);
-
-    explicit_bzero(auth, sizeof(auth));
-    free(json);
-
-    if (rc != CM_OK) {
-        if (error)
-            error->code = rc;
-        return rc;
-    }
-
-    if (http_resp.status_code != 200) {
-        /* Official error body: {"error":{"message":"...","type":"...","code":"..."}} */
-        if (error) {
-            error->code = CM_ERR_HTTP;
-            error->http_status = http_resp.status_code;
-            error->retry_after_ms = cm_parse_retry_after_ms(&http_resp);
-            yyjson_doc* edoc = cm_json_parse(http_resp.body, strlen(http_resp.body));
-            if (edoc) {
-                yyjson_val* emsg = cm_jget(cm_jget(yyjson_doc_get_root(edoc), "error"), "message");
-                const char* ms = cm_jstr(emsg);
-                if (ms) {
-                    static _Thread_local char err_buf[512];
-                    size_t n = cm_jlen(emsg);
-                    if (n >= sizeof(err_buf))
-                        n = sizeof(err_buf) - 1;
-                    memcpy(err_buf, ms, n);
-                    err_buf[n] = '\0';
-                    error->message.data = err_buf;
-                    error->message.len = n;
-                }
-                yyjson_doc_free(edoc);
-            }
-        }
-        cm_http_response_free(&http_resp);
-        return CM_ERR_HTTP;
-    }
-
-    /* Decode the response body with yyjson.
-     * Official schema (platform.openai.com/docs/api-reference/chat/object):
-     * {"id","object","created","model",
-     *  "choices":[{"index","message":{"role","content","tool_calls"},
-     *              "finish_reason"}],
-     *  "usage":{"prompt_tokens","completion_tokens","total_tokens"}} */
-    const char* body = http_resp.body;
-
     cm_chat_response_t* r = (cm_chat_response_t*)calloc(1, sizeof(*r));
-    if (!r) {
-        cm_http_response_free(&http_resp);
-        if (error)
-            error->code = CM_ERR_NOMEM;
-        return CM_ERR_NOMEM;
-    }
+    if (!r)
+        return NULL;
 
-    yyjson_doc* doc = cm_json_parse(body, strlen(body));
+    yyjson_doc* doc = cm_json_parse(body, len);
     if (doc) {
         yyjson_val* root = yyjson_doc_get_root(doc);
 
@@ -679,8 +590,103 @@ int openai_http_chat(cm_http_client_t* http,
 
         yyjson_doc_free(doc);
     }
+    return r;
+}
 
+int openai_http_chat(cm_http_client_t* http,
+                     const char* base_url,
+                     const char* api_key,
+                     const cm_chat_request_t* req,
+                     const char* remote_model,
+                     cm_chat_response_t** resp,
+                     cm_error_t* error)
+{
+    /* Build a local copy with the remote model name and stream=0 */
+    cm_chat_request_t local = *req;
+    local.model_id = cm_str_from_cstr(remote_model);
+    local.stream = 0;
+
+    char* json = build_json_body_impl(&local);
+    if (!json) {
+        if (error)
+            error->code = CM_ERR_NOMEM;
+        return CM_ERR_NOMEM;
+    }
+
+    char auth[512];
+    snprintf(auth, sizeof(auth), "Authorization: Bearer %s", api_key);
+
+    const char* hdrs[] = {auth, "Content-Type: application/json", NULL};
+
+    char url[512];
+    int n = snprintf(url, sizeof(url), "%s%s", base_url, OPENAI_CHAT_PATH);
+    if (n < 0 || (size_t)n >= sizeof(url)) {
+        explicit_bzero(auth, sizeof(auth));
+        free(json);
+        if (error)
+            error->code = CM_ERR_INVALID_ARG;
+        return CM_ERR_INVALID_ARG;
+    }
+
+    cm_http_response_t http_resp = {0};
+    int rc = cm_http_post(http,
+                          cm_str_from_cstr(url),
+                          CM_STR_LIT("application/json"),
+                          cm_str_from_cstr(json),
+                          hdrs,
+                          2,
+                          &http_resp,
+                          30000);
+
+    explicit_bzero(auth, sizeof(auth));
+    free(json);
+
+    if (rc != CM_OK) {
+        if (error)
+            error->code = rc;
+        return rc;
+    }
+
+    if (http_resp.status_code != 200) {
+        /* Official error body: {"error":{"message":"...","type":"...","code":"..."}} */
+        if (error) {
+            error->code = CM_ERR_HTTP;
+            error->http_status = http_resp.status_code;
+            error->retry_after_ms = cm_parse_retry_after_ms(&http_resp);
+            yyjson_doc* edoc = cm_json_parse(http_resp.body, strlen(http_resp.body));
+            if (edoc) {
+                yyjson_val* emsg = cm_jget(cm_jget(yyjson_doc_get_root(edoc), "error"), "message");
+                const char* ms = cm_jstr(emsg);
+                if (ms) {
+                    static _Thread_local char err_buf[512];
+                    size_t n = cm_jlen(emsg);
+                    if (n >= sizeof(err_buf))
+                        n = sizeof(err_buf) - 1;
+                    memcpy(err_buf, ms, n);
+                    err_buf[n] = '\0';
+                    error->message.data = err_buf;
+                    error->message.len = n;
+                }
+                yyjson_doc_free(edoc);
+            }
+        }
+        cm_http_response_free(&http_resp);
+        return CM_ERR_HTTP;
+    }
+
+    /* Decode the response body with yyjson.
+     * Official schema (platform.openai.com/docs/api-reference/chat/object):
+     * {"id","object","created","model",
+     *  "choices":[{"index","message":{"role","content","tool_calls"},
+     *              "finish_reason"}],
+     *  "usage":{"prompt_tokens","completion_tokens","total_tokens"}} */
+    cm_chat_response_t* r = cm_openai_decode_chat_body(http_resp.body, strlen(http_resp.body));
     cm_http_response_free(&http_resp);
+    if (!r) {
+        if (error)
+            error->code = CM_ERR_NOMEM;
+        return CM_ERR_NOMEM;
+    }
 
     *resp = r;
     if (error)

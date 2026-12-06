@@ -90,6 +90,116 @@ char* cm_test_build_embed_body(const cm_embed_request_t* req, const char* remote
     return build_embed_body(req, remote_model);
 }
 
+/* Decode body into cm_embed_response_t; exposed (non-static) for the async path. */
+cm_embed_response_t* cm_openai_decode_embed_body(const char* body, size_t len)
+{
+    cm_embed_response_t* r = (cm_embed_response_t*)calloc(1, sizeof(*r));
+    if (!r)
+        return NULL;
+
+    yyjson_doc* doc = cm_json_parse(body, len);
+    if (doc) {
+        yyjson_val* root = yyjson_doc_get_root(doc);
+        r->model = cm_jdup_str(cm_jget(root, "model"));
+
+        /* data[]: [{"object":"embedding","index":N,"embedding":[f,...]}...]
+         * Official spec: "index" gives the input position. */
+        yyjson_val* data = cm_jget(root, "data");
+        if (cm_jis_arr(data) && yyjson_arr_size(data) > 0) {
+            size_t count = yyjson_arr_size(data);
+            r->count = count;
+            yyjson_val* emb0 = cm_jget(cm_jat(data, 0), "embedding");
+            if (cm_jis_arr(emb0)) {
+                r->dimension = yyjson_arr_size(emb0);
+                r->embeddings = (float*)calloc(count * r->dimension, sizeof(float));
+            }
+            if (r->embeddings) {
+                size_t idx, max;
+                yyjson_val* entry;
+                yyjson_arr_foreach(data, idx, max, entry)
+                {
+                    long long pos = cm_jint(cm_jget(entry, "index"));
+                    if (pos < 0 || (size_t)pos >= count)
+                        pos = (long long)idx;
+                    yyjson_val* emb = cm_jget(entry, "embedding");
+                    if (!cm_jis_arr(emb))
+                        continue;
+                    size_t ei, emax, n = 0;
+                    yyjson_val* f;
+                    yyjson_arr_foreach(emb, ei, emax, f)
+                    {
+                        if (n < r->dimension)
+                            r->embeddings[(size_t)pos * r->dimension + n] = (float)cm_jreal(f);
+                        n++;
+                    }
+                }
+            }
+        }
+
+        /* usage */
+        yyjson_val* usage = cm_jget(root, "usage");
+        if (cm_jis_obj(usage)) {
+            r->usage.prompt_tokens = (uint64_t)cm_juint(cm_jget(usage, "prompt_tokens"));
+            r->usage.total_tokens = (uint64_t)cm_juint(cm_jget(usage, "total_tokens"));
+            r->usage.available = (r->usage.prompt_tokens || r->usage.total_tokens);
+        }
+        yyjson_doc_free(doc);
+    }
+    return r;
+}
+
+/* Decode body into cm_rerank_response_t; exposed (non-static) for the async path. */
+cm_rerank_response_t* cm_openai_decode_rerank_body(const char* body, size_t len)
+{
+    cm_rerank_response_t* r = (cm_rerank_response_t*)calloc(1, sizeof(*r));
+    if (!r)
+        return NULL;
+
+    yyjson_doc* doc = cm_json_parse(body, len);
+    if (doc) {
+        yyjson_val* root = yyjson_doc_get_root(doc);
+        yyjson_val* results = cm_jget(root, "results");
+        if (cm_jis_arr(results) && yyjson_arr_size(results) > 0) {
+            size_t count = yyjson_arr_size(results);
+            r->result_count = count;
+            r->results = (cm_rerank_result_t*)calloc(count, sizeof(cm_rerank_result_t));
+            if (r->results) {
+                size_t idx, max;
+                yyjson_val* entry;
+                yyjson_arr_foreach(results, idx, max, entry)
+                {
+                    r->results[idx].index = (int)cm_jint(cm_jget(entry, "index"));
+                    r->results[idx].score = (float)cm_jreal(cm_jget(entry, "relevance_score"));
+                }
+            }
+        }
+        yyjson_doc_free(doc);
+    }
+
+    /* usage: Cohere puts billed units in meta.billed_units; also accept
+     * top-level usage for OpenAI-compatible rerank endpoints */
+    {
+        yyjson_doc* udoc = cm_json_parse(body, len);
+        if (udoc) {
+            yyjson_val* uroot = yyjson_doc_get_root(udoc);
+            yyjson_val* usage = cm_jget(uroot, "usage");
+            if (!cm_jis_obj(usage)) {
+                yyjson_val* meta = cm_jget(uroot, "meta");
+                usage = cm_jget(meta, "billed_units");
+            }
+            if (cm_jis_obj(usage)) {
+                uint64_t tt = (uint64_t)cm_juint(cm_jget(usage, "total_tokens"));
+                if (!tt)
+                    tt = (uint64_t)cm_juint(cm_jget(usage, "search_units"));
+                r->usage.total_tokens = tt;
+                r->usage.available = (tt > 0);
+            }
+            yyjson_doc_free(udoc);
+        }
+    }
+    return r;
+}
+
 int openai_http_embed(cm_http_client_t* http,
                       const char* base_url,
                       const char* api_key,
@@ -157,65 +267,14 @@ int openai_http_embed(cm_http_client_t* http,
         return CM_ERR_HTTP;
     }
 
-    const char* body = http_resp.body;
-    cm_embed_response_t* r = (cm_embed_response_t*)calloc(1, sizeof(*r));
+    cm_embed_response_t* r = cm_openai_decode_embed_body(http_resp.body, strlen(http_resp.body));
+    cm_http_response_free(&http_resp);
     if (!r) {
-        cm_http_response_free(&http_resp);
         if (error)
             error->code = CM_ERR_NOMEM;
         return CM_ERR_NOMEM;
     }
 
-    yyjson_doc* doc = cm_json_parse(body, strlen(body));
-    if (doc) {
-        yyjson_val* root = yyjson_doc_get_root(doc);
-        r->model = cm_jdup_str(cm_jget(root, "model"));
-
-        /* data[]: [{"object":"embedding","index":N,"embedding":[f,...]}...]
-         * Official spec: "index" gives the input position. */
-        yyjson_val* data = cm_jget(root, "data");
-        if (cm_jis_arr(data) && yyjson_arr_size(data) > 0) {
-            size_t count = yyjson_arr_size(data);
-            r->count = count;
-            yyjson_val* emb0 = cm_jget(cm_jat(data, 0), "embedding");
-            if (cm_jis_arr(emb0)) {
-                r->dimension = yyjson_arr_size(emb0);
-                r->embeddings = (float*)calloc(count * r->dimension, sizeof(float));
-            }
-            if (r->embeddings) {
-                size_t idx, max;
-                yyjson_val* entry;
-                yyjson_arr_foreach(data, idx, max, entry)
-                {
-                    long long pos = cm_jint(cm_jget(entry, "index"));
-                    if (pos < 0 || (size_t)pos >= count)
-                        pos = (long long)idx;
-                    yyjson_val* emb = cm_jget(entry, "embedding");
-                    if (!cm_jis_arr(emb))
-                        continue;
-                    size_t ei, emax, n = 0;
-                    yyjson_val* f;
-                    yyjson_arr_foreach(emb, ei, emax, f)
-                    {
-                        if (n < r->dimension)
-                            r->embeddings[(size_t)pos * r->dimension + n] = (float)cm_jreal(f);
-                        n++;
-                    }
-                }
-            }
-        }
-
-        /* usage */
-        yyjson_val* usage = cm_jget(root, "usage");
-        if (cm_jis_obj(usage)) {
-            r->usage.prompt_tokens = (uint64_t)cm_juint(cm_jget(usage, "prompt_tokens"));
-            r->usage.total_tokens = (uint64_t)cm_juint(cm_jget(usage, "total_tokens"));
-            r->usage.available = (r->usage.prompt_tokens || r->usage.total_tokens);
-        }
-        yyjson_doc_free(doc);
-    }
-
-    cm_http_response_free(&http_resp);
     *resp = r;
     if (error)
         error->code = CM_OK;
@@ -334,61 +393,14 @@ int openai_http_rerank(cm_http_client_t* http,
         return CM_ERR_HTTP;
     }
 
-    const char* body = http_resp.body;
-    cm_rerank_response_t* r = (cm_rerank_response_t*)calloc(1, sizeof(*r));
+    cm_rerank_response_t* r = cm_openai_decode_rerank_body(http_resp.body, strlen(http_resp.body));
+    cm_http_response_free(&http_resp);
     if (!r) {
-        cm_http_response_free(&http_resp);
         if (error)
             error->code = CM_ERR_NOMEM;
         return CM_ERR_NOMEM;
     }
 
-    /* Parse Cohere results[]: [{"index":0,"relevance_score":0.99},...]
-     * Official schema (docs.cohere.com/reference/rerank-1). */
-    yyjson_doc* doc = cm_json_parse(body, strlen(body));
-    if (doc) {
-        yyjson_val* root = yyjson_doc_get_root(doc);
-        yyjson_val* results = cm_jget(root, "results");
-        if (cm_jis_arr(results) && yyjson_arr_size(results) > 0) {
-            size_t count = yyjson_arr_size(results);
-            r->result_count = count;
-            r->results = (cm_rerank_result_t*)calloc(count, sizeof(cm_rerank_result_t));
-            if (r->results) {
-                size_t idx, max;
-                yyjson_val* entry;
-                yyjson_arr_foreach(results, idx, max, entry)
-                {
-                    r->results[idx].index = (int)cm_jint(cm_jget(entry, "index"));
-                    r->results[idx].score = (float)cm_jreal(cm_jget(entry, "relevance_score"));
-                }
-            }
-        }
-        yyjson_doc_free(doc);
-    }
-
-    /* usage: Cohere puts billed units in meta.billed_units; also accept
-     * top-level usage for OpenAI-compatible rerank endpoints */
-    {
-        yyjson_doc* udoc = cm_json_parse(body, strlen(body));
-        if (udoc) {
-            yyjson_val* uroot = yyjson_doc_get_root(udoc);
-            yyjson_val* usage = cm_jget(uroot, "usage");
-            if (!cm_jis_obj(usage)) {
-                yyjson_val* meta = cm_jget(uroot, "meta");
-                usage = cm_jget(meta, "billed_units");
-            }
-            if (cm_jis_obj(usage)) {
-                uint64_t tt = (uint64_t)cm_juint(cm_jget(usage, "total_tokens"));
-                if (!tt)
-                    tt = (uint64_t)cm_juint(cm_jget(usage, "search_units"));
-                r->usage.total_tokens = tt;
-                r->usage.available = (tt > 0);
-            }
-            yyjson_doc_free(udoc);
-        }
-    }
-
-    cm_http_response_free(&http_resp);
     *resp = r;
     if (error)
         error->code = CM_OK;

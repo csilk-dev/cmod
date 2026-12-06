@@ -32,7 +32,9 @@ typedef struct {
     int64_t max_output_tokens;
 } cm_model_entry_t;
 
-/* Async request tracking (Phase 5) */
+/* Async request tracking (Phase 5 + async embed/rerank) */
+enum { CM_ASYNC_KIND_CHAT = 0, CM_ASYNC_KIND_EMBED = 1, CM_ASYNC_KIND_RERANK = 2 };
+
 typedef struct cm_async_req {
     void* easy;     /* CURL* */
     void* multi;    /* CURLM* */
@@ -40,7 +42,8 @@ typedef struct cm_async_req {
     char* resp_buf; /* accumulated response */
     size_t resp_len;
     long status_code;
-    cm_async_chat_cb cb;
+    int kind;         /* CM_ASYNC_KIND_* */
+    void (*cb)(void); /* cm_async_chat_cb / cm_async_embed_cb / cm_async_rerank_cb */
     void* userdata;
     cm_error_t error;
     struct cm_async_req* next;
