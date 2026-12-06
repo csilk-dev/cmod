@@ -6,11 +6,6 @@ project(cmod
     DESCRIPTION "Universal C language model adapter SDK"
 )
 
-# C++ is only enabled for the header-compatibility test (tests/CMakeLists.txt);
-# the library itself stays pure C11.
-if(CMODEL_BUILD_TESTS)
-    enable_language(CXX)
-endif()
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -25,6 +20,12 @@ option(USE_ASAN "Enable AddressSanitizer + UBSan" OFF)
 option(USE_TSAN "Enable ThreadSanitizer" OFF)
 option(CMODEL_BUILD_FUZZ "Build libFuzzer targets (requires clang)" OFF)
 option(CMODEL_BUILD_COVERAGE "Build with coverage instrumentation (gcov)" OFF)
+
+# C++ is only enabled for the header-compatibility test (tests/); the library
+# itself stays pure C11. Must come before add_subdirectory(tests).
+if(CMODEL_BUILD_TESTS)
+    enable_language(CXX)
+endif()
 
 if(USE_ASAN)
     add_compile_options(-fsanitize=address,undefined -fno-omit-frame-pointer -g)
@@ -100,6 +101,7 @@ set(CMODEL_PUBLIC_HEADERS
     include/cmod/cm_async.h
     include/cmod/cm_allocator.h
     include/cmod/cm_sse_parser.h
+    include/cmod/cm_metrics.h
 )
 
 # Common compile settings for both library variants

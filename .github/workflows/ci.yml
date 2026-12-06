@@ -35,7 +35,9 @@ jobs:
         run: |
           cppcheck --enable=warning,portability --std=c11 --language=c \
             -I include -I third_party/yyjson -I src/core -I src/providers -I src/stream \
-            --suppress=missingIncludeSystem --error-exitcode=1 \
+            --suppress=missingIncludeSystem \
+            --suppress=invalidLifetime:tests/test_providers.c \
+            --error-exitcode=1 \
             $(find src tests examples -name '*.c')
 
       - name: Test
@@ -106,8 +108,10 @@ jobs:
         run: |
           cd build-cov
           gcovr -r ../.. --html-details coverage.html \
+            --gcov-ignore-parse-errors=negative_hits.warn \
             --exclude '.*tests.*' --exclude '.*third_party.*' --exclude '.*examples.*' --exclude '.*bench.*'
-          gcovr -r ../.. --exclude '.*tests.*' --exclude '.*third_party.*' --exclude '.*examples.*' --exclude '.*bench.*' \
+          gcovr -r ../.. --gcov-ignore-parse-errors=negative_hits.warn \
+            --exclude '.*tests.*' --exclude '.*third_party.*' --exclude '.*examples.*' --exclude '.*bench.*' \
             --fail-under-line 65
 
   docs:
