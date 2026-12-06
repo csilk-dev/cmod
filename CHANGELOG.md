@@ -39,6 +39,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `cm_chat_async()` + `cm_client_poll()` using curl-multi
 - Non-blocking concurrent requests with completion callbacks
 
+**Provider conformance (official API docs)**
+- OpenAI Chat: content parts (text/image_url/data-URL), tool_calls round-trip,
+  tool_choice named, frequency/presence penalty, stream_options.include_usage,
+  error body {error:{message}}, finish_reason + tool_calls decode
+- Anthropic Messages: system→top-level, content blocks (text/image/tool_use/
+  tool_result), tools input_schema, tool_choice auto/any/tool, stop_sequences,
+  stop_reason + input/output_tokens; streaming via named SSE events
+- Gemini generateContent: x-goog-api-key header, parts (text/inlineData/
+  fileData/functionCall/functionResponse), functionDeclarations + toolConfig mode,
+  generationConfig camelCase, usageMetadata/thoughtsTokenCount;
+  streaming via :streamGenerateContent?alt=sse
+- Cohere Rerank: return_documents, results[]{index,relevance_score},
+  meta.billed_units
+- cm_chat_stream routes all 3 protocols (was OpenAI-only)
+- SSE parser exposes event: field as cm_event_t.sse_event
+- 17/17 tests incl. test_provider_stream with official doc payloads
+
 **Infrastructure & hardening**
 - 16 unit tests (CTest) + 1 benchmark, all passing under Debug/Release, ASan+UBSan, TSan
 - Examples: `basic_chat`, `stream_chat`, `embed_demo`, `async_demo`

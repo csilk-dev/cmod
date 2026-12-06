@@ -107,10 +107,26 @@ Core: endpoint/model registry, retry backoff, cancel, async (curl-multi)
     │
     ▼
 Provider adapters: OpenAI Chat | Anthropic Messages | Gemini generateContent
-    │                     (+ embeddings, rerank, SSE tool-call assembly)
+    │                     (+ embeddings, Cohere rerank, streaming for all 3)
     ▼
 Transport: libcurl HTTP (buffered + streaming + multi)
 ```
+
+## Provider conformance
+
+Every adapter follows the provider's official API documentation:
+
+| Provider | API reference | Sync | Stream |
+|----------|--------------|------|--------|
+| OpenAI Chat Completions | platform.openai.com/docs/api-reference/chat/create | ✅ | ✅ `data: [DONE]` SSE |
+| OpenAI Embeddings | platform.openai.com/docs/api-reference/embeddings | ✅ | — |
+| Anthropic Messages | docs.anthropic.com/en/api/messages (+ /messages-streaming) | ✅ | ✅ named SSE events |
+| Gemini generateContent | ai.google.dev/api/generate-content (`alt=sse` for stream) | ✅ | ✅ |
+| Cohere Rerank | docs.cohere.com/reference/rerank-1 | ✅ | — |
+
+Request/response details (field names, error bodies, headers, finish/stop
+reasons, usage fields, tool schemas) match each vendor's schema; see the
+file-header comments in `src/providers/*.c` for the exact references.
 
 ## Project Layout
 
@@ -123,8 +139,8 @@ cmod/
 │  ├─ providers/       # OpenAI (chat/embed), Anthropic, Gemini adapters
 │  ├─ transport/       # libcurl HTTP (buffered + streaming)
 │  └─ stream/          # SSE parser, cancel token, tool assembly
-├─ tests/              # 13 unit tests (CTest)
-├─ examples/           # basic_chat, stream_chat
+├─ tests/              # 17 unit tests + bench (CTest)
+├─ examples/           # basic_chat, stream_chat, embed_demo, async_demo
 └─ third_party/yyjson/ # JSON library (header + impl)
 ```
 
