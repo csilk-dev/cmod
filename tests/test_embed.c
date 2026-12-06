@@ -1,4 +1,5 @@
 #include "cmod/cmod.h"
+#include "cmod/cm_provider.h"
 #include <stdio.h>
 #include <assert.h>
 #include <string.h>
@@ -117,6 +118,57 @@ int main(void)
 
     cm_client_destroy(client);
     cm_error_cleanup(&err);
+
+    /* --- Embeddings body: official OpenAI schema --- */
+    {
+        cm_str_view_t inputs[2] = {CM_STR_LIT("hello"), CM_STR_LIT("world")};
+        cm_embed_request_t er = {0};
+        cm_embed_request_init(&er);
+        er.inputs = inputs;
+        er.input_count = 2;
+        er.dimensions = 256;
+        er.encoding_format = CM_STR_LIT("base64");
+        char* b = cm_test_build_embed_body(&er, "text-embedding-3-small");
+        assert(b != NULL);
+        /* input as array for multiple, dimensions + encoding_format */
+        assert(strstr(b, "\"model\":\"text-embedding-3-small\"") != NULL);
+        assert(strstr(b, "\"input\":[\"hello\",\"world\"]") != NULL);
+        assert(strstr(b, "\"dimensions\":256") != NULL);
+        assert(strstr(b, "\"encoding_format\":\"base64\"") != NULL);
+        free(b);
+
+        /* single input -> bare string (official spec allows both) */
+        er.input_count = 1;
+        er.dimensions = 0;
+        er.encoding_format = (cm_str_view_t){0};
+        b = cm_test_build_embed_body(&er, "text-embedding-3-small");
+        assert(b != NULL);
+        assert(strstr(b, "\"input\":\"hello\"") != NULL);
+        assert(strstr(b, "dimensions") == NULL);
+        assert(strstr(b, "encoding_format") == NULL);
+        free(b);
+    }
+
+    /* --- Rerank body: official Cohere schema --- */
+    {
+        cm_str_view_t docs[2] = {CM_STR_LIT("Paris is in France"),
+                                 CM_STR_LIT("Berlin is in Germany")};
+        cm_rerank_request_t rr = {0};
+        cm_rerank_request_init(&rr);
+        rr.query = CM_STR_LIT("capital of France");
+        rr.documents = docs;
+        rr.document_count = 2;
+        rr.top_n = 1;
+        char* b = cm_test_build_rerank_body(&rr, "rerank-v3.5");
+        assert(b != NULL);
+        assert(strstr(b, "\"model\":\"rerank-v3.5\"") != NULL);
+        assert(strstr(b, "\"query\":\"capital of France\"") != NULL);
+        assert(strstr(b, "\"documents\":[\"Paris is in France\",\"Berlin is in Germany\"]") !=
+               NULL);
+        assert(strstr(b, "\"top_n\":1") != NULL);
+        assert(strstr(b, "\"return_documents\":true") != NULL);
+        free(b);
+    }
 
     printf("test_embed passed.\n");
     return 0;

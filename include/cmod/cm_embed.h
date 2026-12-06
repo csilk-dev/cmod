@@ -21,8 +21,10 @@ struct cm_client; /* forward */
 typedef struct {
     uint32_t struct_size;
     cm_str_view_t model_id;
-    const cm_str_view_t* inputs; /**< Array of input strings */
+    const cm_str_view_t* inputs; /**< Array of input strings (or single string) */
     size_t input_count;
+    int dimensions;                /**< 0 = model default; >0 = reduced dims (text-embedding-3) */
+    cm_str_view_t encoding_format; /**< "" or "float" (default) or "base64" */
 } cm_embed_request_t;
 
 typedef struct {

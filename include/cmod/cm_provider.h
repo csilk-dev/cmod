@@ -117,6 +117,8 @@ int gemini_http_chat(cm_http_client_t* http,
 char* cm_test_build_openai_body(const cm_chat_request_t* req);
 char* cm_test_build_anthropic_body(const cm_chat_request_t* req, const char* remote_model);
 char* cm_test_build_gemini_body(const cm_chat_request_t* req);
+char* cm_test_build_embed_body(const cm_embed_request_t* req, const char* remote_model);
+char* cm_test_build_rerank_body(const cm_rerank_request_t* req, const char* remote_model);
 
 /**
  * @brief OpenAI Embeddings adapter.
