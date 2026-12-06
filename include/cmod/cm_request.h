@@ -103,7 +103,8 @@ typedef struct {
     size_t tool_count;
     cm_tool_choice_type_t tool_choice;
     cm_generation_options_t options;
-    int stream; /* 0 = sync, 1 = stream */
+    cm_str_view_t response_format_json; /**< e.g. {"type":"json_object"} (OpenAI) */
+    int stream;                         /* 0 = sync, 1 = stream */
 } cm_chat_request_t;
 
 /* Initializers */

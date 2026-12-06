@@ -74,6 +74,46 @@ int main(void)
     free(body);
     req.stream = 0;
 
+    /* --- OpenAI body with all generation options --- */
+    {
+        cm_str_view_t stops[2] = {CM_STR_LIT("STOP"), CM_STR_LIT("END")};
+        req.options.has_top_p = true;
+        req.options.top_p = 0.9;
+        req.options.has_max_output_tokens = true;
+        req.options.max_output_tokens = 1024;
+        req.options.has_seed = true;
+        req.options.seed = 42;
+        req.options.stop_sequences = stops;
+        req.options.stop_sequence_count = 2;
+        req.response_format_json = CM_STR_LIT("{\"type\":\"json_object\"}");
+
+        body = cm_test_build_openai_body(&req);
+        assert(body != NULL);
+        assert(strstr(body, "\"top_p\":0.9") != NULL);
+        assert(strstr(body, "\"max_tokens\":1024") != NULL);
+        assert(strstr(body, "\"seed\":42") != NULL);
+        assert(strstr(body, "\"stop\":[\"STOP\",\"END\"]") != NULL);
+        assert(strstr(body, "\"response_format\":{\"type\":\"json_object\"}") != NULL);
+        /* brace balance */
+        int depth = 0;
+        for (char* q = body; *q; ++q) {
+            if (*q == '{')
+                depth++;
+            else if (*q == '}')
+                depth--;
+        }
+        assert(depth == 0);
+        free(body);
+
+        /* reset */
+        req.options.has_top_p = false;
+        req.options.has_max_output_tokens = false;
+        req.options.has_seed = false;
+        req.options.stop_sequences = NULL;
+        req.options.stop_sequence_count = 0;
+        req.response_format_json = (cm_str_view_t){0};
+    }
+
     /* --- Anthropic body --- */
     body = cm_test_build_anthropic_body(&req, "claude-3-5-sonnet-latest");
     assert(body != NULL);

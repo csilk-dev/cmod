@@ -244,6 +244,62 @@ static char* build_json_body_impl(const cm_chat_request_t* req)
         pos += (size_t)n;
     }
 
+    if (req->options.has_top_p) {
+        n = snprintf(buf + pos, cap - pos, ",\"top_p\":%g", req->options.top_p);
+        if (n < 0 || (size_t)n >= cap - pos)
+            goto fail;
+        pos += (size_t)n;
+    }
+
+    if (req->options.has_max_output_tokens && req->options.max_output_tokens > 0) {
+        n = snprintf(buf + pos,
+                     cap - pos,
+                     ",\"max_tokens\":%lld",
+                     (long long)req->options.max_output_tokens);
+        if (n < 0 || (size_t)n >= cap - pos)
+            goto fail;
+        pos += (size_t)n;
+    }
+
+    if (req->options.has_seed) {
+        n = snprintf(buf + pos, cap - pos, ",\"seed\":%llu", (unsigned long long)req->options.seed);
+        if (n < 0 || (size_t)n >= cap - pos)
+            goto fail;
+        pos += (size_t)n;
+    }
+
+    if (req->options.stop_sequence_count > 0 && req->options.stop_sequences) {
+        n = snprintf(buf + pos, cap - pos, ",\"stop\":[");
+        if (n < 0 || (size_t)n >= cap - pos)
+            goto fail;
+        pos += (size_t)n;
+        for (size_t i = 0; i < req->options.stop_sequence_count; ++i) {
+            if (i > 0) {
+                if (pos + 1 >= cap)
+                    goto fail;
+                buf[pos++] = ',';
+            }
+            if (pos + 1 >= cap)
+                goto fail;
+            buf[pos++] = '"';
+            char esc[1024];
+            size_t elen = json_escape(req->options.stop_sequences[i].data,
+                                      req->options.stop_sequences[i].len,
+                                      esc,
+                                      sizeof(esc));
+            if (elen + pos >= cap)
+                goto fail;
+            memcpy(buf + pos, esc, elen);
+            pos += elen;
+            if (pos + 1 >= cap)
+                goto fail;
+            buf[pos++] = '"';
+        }
+        if (pos + 1 >= cap)
+            goto fail;
+        buf[pos++] = ']';
+    }
+
     /* tools */
     if (req->tool_count > 0 && req->tools) {
         n = snprintf(buf + pos, cap - pos, ",\"tools\":[");
@@ -317,6 +373,18 @@ static char* build_json_body_impl(const cm_chat_request_t* req)
         if (n < 0 || (size_t)n >= cap - pos)
             goto fail;
         pos += (size_t)n;
+    }
+
+    /* response_format (raw JSON, inserted as-is) */
+    if (req->response_format_json.data && req->response_format_json.len) {
+        n = snprintf(buf + pos, cap - pos, ",\"response_format\":");
+        if (n < 0 || (size_t)n >= cap - pos)
+            goto fail;
+        pos += (size_t)n;
+        if (pos + req->response_format_json.len >= cap)
+            goto fail;
+        memcpy(buf + pos, req->response_format_json.data, req->response_format_json.len);
+        pos += req->response_format_json.len;
     }
 
     if (req->stream) {
