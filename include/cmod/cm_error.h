@@ -32,6 +32,7 @@ typedef enum {
     CM_ERR_QUOTA = 9,       /**< Quota exceeded */
     CM_ERR_CANCELLED = 10,  /**< Operation cancelled */
     CM_ERR_PROVIDER = 11,   /**< Provider-specific error */
+    CM_ERR_TOO_LARGE = 12,  /**< Response exceeds configured size limit */
     CM_ERR_UNKNOWN = 100    /**< Unknown/unclassified error */
 } cm_status_t;
 

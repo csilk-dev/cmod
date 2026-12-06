@@ -534,6 +534,7 @@ int openai_http_chat(cm_http_client_t* http,
         if (error) {
             error->code = CM_ERR_HTTP;
             error->http_status = http_resp.status_code;
+            error->retry_after_ms = cm_parse_retry_after_ms(&http_resp);
             yyjson_doc* edoc = cm_json_parse(http_resp.body, strlen(http_resp.body));
             if (edoc) {
                 yyjson_val* emsg = cm_jget(cm_jget(yyjson_doc_get_root(edoc), "error"), "message");
@@ -817,6 +818,8 @@ int openai_http_chat_stream(cm_http_client_t* http,
         if (error) {
             error->code = rc;
             error->http_status = status;
+            /* streaming: no buffered response headers; server hint unavailable */
+            error->retry_after_ms = 0;
         }
         /* Emit ERROR event */
         if (cb) {
@@ -833,6 +836,8 @@ int openai_http_chat_stream(cm_http_client_t* http,
         if (error) {
             error->code = CM_ERR_HTTP;
             error->http_status = status;
+            /* streaming: no buffered response headers; server hint unavailable */
+            error->retry_after_ms = 0;
         }
         return CM_ERR_HTTP;
     }

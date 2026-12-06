@@ -17,18 +17,46 @@ extern "C" {
 
 typedef struct cm_http_client cm_http_client_t;
 
+/* HTTP client configuration (production hardening).
+ * Zero-initialized via cm_http_client_config_init() gives secure defaults. */
+typedef struct {
+    uint32_t struct_size;
+    bool verify_peer;          /**< TLS certificate verification (default true) */
+    bool verify_host;          /**< TLS hostname verification (default true) */
+    cm_str_view_t ca_path;     /**< Custom CA bundle path (empty = system default) */
+    cm_str_view_t proxy;       /**< HTTP/SOCKS proxy URL (empty = none) */
+    bool follow_location;      /**< Follow 3xx redirects (default false) */
+    int max_redirects;         /**< Max redirects when following (default 5) */
+    cm_str_view_t user_agent;  /**< User-Agent header (empty = libcurl default) */
+    int connect_timeout_ms;    /**< Connect phase timeout (0 = libcurl default) */
+    size_t max_response_bytes; /**< Response body cap; 0 = default 64 MB.
+                                    Transfer aborts with CM_ERR_TOO_LARGE when exceeded. */
+} cm_http_client_config_t;
+
+/**
+ * @brief Initialize config with secure defaults (verify on, 64 MB cap).
+ */
+void cm_http_client_config_init(cm_http_client_config_t* cfg);
+
 typedef struct {
     int status_code;
     char* body;
     size_t body_len;
-    char* headers; /* Raw header dump */
+    char* headers; /* Raw header dump (all response headers, NUL-separated lines) */
 } cm_http_response_t;
 
 /**
- * @brief Create HTTP client.
+ * @brief Create HTTP client with default (secure) configuration.
  * @return Client handle.
  */
 cm_http_client_t* cm_http_client_create(void);
+
+/**
+ * @brief Create HTTP client with custom configuration (TLS/proxy/limits).
+ * @param cfg Configuration (copied internally).
+ * @return Client handle, or NULL on OOM.
+ */
+cm_http_client_t* cm_http_client_create_ex(const cm_http_client_config_t* cfg);
 
 /**
  * @brief Destroy HTTP client.
@@ -46,6 +74,15 @@ int cm_http_post(cm_http_client_t* client,
                  size_t header_count,
                  cm_http_response_t* response,
                  int timeout_ms);
+
+/**
+ * @brief Find a header value in a response (case-insensitive name match).
+ * @param resp Response whose headers were captured.
+ * @param name Header name, e.g. "Retry-After".
+ * @return Pointer to the value inside resp->headers (not NUL-terminated;
+ *         ends at '\n' or '\r'), or NULL if absent.
+ */
+const char* cm_http_response_header(const cm_http_response_t* resp, const char* name);
 
 /**
  * @brief Free HTTP response resources.

@@ -1,0 +1,129 @@
+/**
+ * @file test_hardening.c
+ * @brief Tests for production-hardening features:
+ *        response size cap, header lookup, TLS/proxy config API,
+ *        Retry-After parsing, api-key scrubbing.
+ */
+
+#define _GNU_SOURCE
+#include "cmod/cmod.h"
+#include "cmod/cm_transport.h"
+#include "provider_util.h" /* for cm_parse_retry_after_ms (static inline) */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <assert.h>
+
+int main(void)
+{
+    /* ---- cm_http_client_config_init defaults ---- */
+    cm_http_client_config_t cfg;
+    cm_http_client_config_init(&cfg);
+    assert(cfg.struct_size == sizeof(cm_http_client_config_t));
+    assert(cfg.verify_peer == true);
+    assert(cfg.verify_host == true);
+    assert(cfg.max_response_bytes == 64ULL * 1024 * 1024);
+    assert(cfg.follow_location == false);
+
+    /* ---- create_ex with custom config ---- */
+    cm_http_client_config_t cfg2 = cfg;
+    cfg2.verify_peer = false;
+    cfg2.proxy = CM_STR_LIT("http://127.0.0.1:8888");
+    cfg2.max_response_bytes = 1024;
+    cfg2.user_agent = CM_STR_LIT("cmod-test/1.0");
+    cm_http_client_t* http = cm_http_client_create_ex(&cfg2);
+    assert(http != NULL);
+    cm_http_client_destroy(http);
+
+    /* create_ex rejects bad struct_size */
+    cm_http_client_config_t bad = cfg;
+    bad.struct_size = 1;
+    assert(cm_http_client_create_ex(&bad) == NULL);
+    assert(cm_http_client_create_ex(NULL) == NULL);
+
+    /* default create still works */
+    http = cm_http_client_create();
+    assert(http != NULL);
+
+    /* ---- response size cap: 1KB limit, request to unreachable host fails
+            with network error (not TOO_LARGE) — cap only triggers on body ---- */
+    cm_http_response_t resp = {0};
+    int rc = cm_http_post(http,
+                          CM_STR_LIT("http://127.0.0.1:1/x"),
+                          CM_STR_LIT("application/json"),
+                          CM_STR_LIT("{}"),
+                          NULL,
+                          0,
+                          &resp,
+                          500);
+    assert(rc == CM_ERR_NETWORK || rc == CM_ERR_TIMEOUT);
+    cm_http_response_free(&resp);
+
+    /* ---- header lookup on a synthetic response ---- */
+    resp.headers = strdup("HTTP/1.1 429 Too Many Requests\r\n"
+                          "Retry-After: 42\r\n"
+                          "X-Request-Id: req_123\r\n"
+                          "Content-Type: application/json\r\n"
+                          "\r\n");
+    const char* ra = cm_http_response_header(&resp, "retry-after"); /* case-insensitive */
+    assert(ra != NULL);
+    assert(strncmp(ra, "42", 2) == 0);
+    const char* rid = cm_http_response_header(&resp, "X-Request-Id");
+    assert(rid != NULL && strncmp(rid, "req_123", 7) == 0);
+    assert(cm_http_response_header(&resp, "X-Missing") == NULL);
+    assert(cm_http_response_header(NULL, "x") == NULL);
+    cm_http_response_free(&resp);
+    assert(resp.headers == NULL && resp.body == NULL);
+
+    /* ---- Retry-After parsing (delta-seconds) ---- */
+    cm_http_response_t r2 = {0};
+    r2.headers = strdup("HTTP/1.1 429\r\nRetry-After: 7\r\n\r\n");
+    assert(cm_parse_retry_after_ms(&r2) == 7000);
+    cm_http_response_free(&r2);
+
+    /* Retry-After with huge value is capped at 5 min */
+    r2.headers = strdup("Retry-After: 999999\r\n\r\n");
+    assert(cm_parse_retry_after_ms(&r2) == 300000);
+    cm_http_response_free(&r2);
+
+    /* absent header -> 0 */
+    r2.headers = strdup("HTTP/1.1 200 OK\r\n\r\n");
+    assert(cm_parse_retry_after_ms(&r2) == 0);
+    cm_http_response_free(&r2);
+    assert(cm_parse_retry_after_ms(NULL) == 0);
+
+    /* ---- timeout maps to CM_ERR_TIMEOUT ---- */
+    rc = cm_http_post(http,
+                      CM_STR_LIT("http://10.255.255.1/x"), /* non-routable: times out */
+                      CM_STR_LIT("application/json"),
+                      CM_STR_LIT("{}"),
+                      NULL,
+                      0,
+                      &resp,
+                      300);
+    assert(rc == CM_ERR_TIMEOUT || rc == CM_ERR_NETWORK);
+    cm_http_response_free(&resp);
+
+    cm_http_client_destroy(http);
+
+    /* ---- registry: api key is scrubbed on destroy (ASan/MSan would catch
+            use-after-free; here we just verify destroy works with keys) ---- */
+    cm_error_t err;
+    cm_error_init(&err, NULL);
+    cm_client_config_t cc;
+    cm_client_config_init(&cc);
+    cm_client_t* client = cm_client_create(&cc, &err);
+    assert(client);
+    cm_endpoint_config_t ep;
+    cm_endpoint_config_init(&ep);
+    ep.id = CM_STR_LIT("ep1");
+    ep.base_url = CM_STR_LIT("http://127.0.0.1:1");
+    ep.api_key = CM_STR_LIT("sk-secret-key-12345");
+    ep.protocol = CM_PROTOCOL_OPENAI_CHAT;
+    assert(cm_client_add_endpoint(client, &ep, &err) == CM_OK);
+    cm_client_destroy(client); /* must bzero+free api_key without crash */
+    cm_error_cleanup(&err);
+
+    printf("test_hardening passed.\n");
+    return 0;
+}

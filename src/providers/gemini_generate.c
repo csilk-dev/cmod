@@ -446,6 +446,7 @@ int gemini_http_chat(cm_http_client_t* http,
         if (error) {
             error->code = CM_ERR_HTTP;
             error->http_status = http_resp.status_code;
+            error->retry_after_ms = cm_parse_retry_after_ms(&http_resp);
             yyjson_doc* edoc = cm_json_parse(http_resp.body, strlen(http_resp.body));
             if (edoc) {
                 const char* ms =
@@ -851,6 +852,7 @@ int gemini_http_chat_stream(cm_http_client_t* http,
         if (error) {
             error->code = rc;
             error->http_status = status;
+            error->retry_after_ms = 0; /* streaming: headers not buffered */
         }
         if (cb) {
             cm_event_t ev = {0};
@@ -865,6 +867,7 @@ int gemini_http_chat_stream(cm_http_client_t* http,
         if (error) {
             error->code = CM_ERR_HTTP;
             error->http_status = status;
+            error->retry_after_ms = 0; /* streaming: headers not buffered */
         }
         return CM_ERR_HTTP;
     }

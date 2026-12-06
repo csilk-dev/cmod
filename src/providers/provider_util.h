@@ -12,6 +12,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <yyjson.h>
+#include <time.h>
 
 /* ==================== yyjson-based parsing helpers ====================
  * Provider adapters parse responses with yyjson (robust, spec-compliant)
@@ -140,3 +141,51 @@ static inline char* cm_jdup_str(yyjson_val* v)
  * goes through the yyjson helpers above.) */
 
 #endif /* CMOD_PROVIDER_UTIL_H */
+
+/* ==================== Retry-After parsing ==================== */
+#include "cmod/cm_transport.h"
+#include <curl/curl.h>
+
+/* Parse the Retry-After response header (RFC 9110 §10.2.3):
+ * either delta-seconds or an HTTP-date. Returns milliseconds, or 0 if absent.
+ * Caps at 5 minutes to avoid a hostile server pinning the client. */
+static inline int64_t cm_parse_retry_after_ms(const cm_http_response_t* resp)
+{
+    if (!resp)
+        return 0;
+    const char* v = cm_http_response_header(resp, "Retry-After");
+    if (!v)
+        return 0;
+    /* copy the line value (ends at \r or \n) */
+    char buf[128];
+    size_t n = 0;
+    while (v[n] && v[n] != '\r' && v[n] != '\n' && n < sizeof(buf) - 1) {
+        buf[n] = v[n];
+        n++;
+    }
+    buf[n] = '\0';
+    /* skip spaces */
+    char* p = buf;
+    while (*p == ' ' || *p == '\t')
+        p++;
+    if (*p >= '0' && *p <= '9') {
+        long long secs = strtoll(p, NULL, 10);
+        if (secs < 0)
+            secs = 0;
+        if (secs > 300)
+            secs = 300; /* cap 5 min */
+        return (int64_t)secs * 1000;
+    }
+    /* HTTP-date */
+    time_t t = (time_t)curl_getdate(p, NULL);
+    if (t >= 0) {
+        time_t nowt = time(NULL);
+        long long diff = (long long)t - (long long)nowt;
+        if (diff < 0)
+            diff = 0;
+        if (diff > 300)
+            diff = 300;
+        return (int64_t)diff * 1000;
+    }
+    return 0;
+}

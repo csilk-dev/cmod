@@ -80,3 +80,11 @@ target_link_libraries(bench_sse PRIVATE cmod)
 add_executable(test_provider_stream test_provider_stream.c)
 target_link_libraries(test_provider_stream PRIVATE cmod)
 add_test(NAME test_provider_stream COMMAND test_provider_stream)
+
+# Production hardening: size cap, TLS/proxy config, Retry-After, key scrub
+add_executable(test_hardening test_hardening.c)
+target_include_directories(test_hardening PRIVATE
+    ${CMAKE_SOURCE_DIR}/src/providers
+    ${CMAKE_SOURCE_DIR}/third_party/yyjson)
+target_link_libraries(test_hardening PRIVATE cmod)
+add_test(NAME test_hardening COMMAND test_hardening)

@@ -139,7 +139,10 @@ cm_client_add_endpoint(cm_client_t* client, const cm_endpoint_config_t* cfg, cm_
     if (!e->id || !e->base_url) {
         free(e->id);
         free(e->base_url);
-        free(e->api_key);
+        if (e->api_key) {
+            explicit_bzero(e->api_key, strlen(e->api_key));
+            free(e->api_key);
+        }
         free(e->api_version);
         if (error)
             error->code = CM_ERR_NOMEM;
@@ -242,7 +245,10 @@ void cm_client_destroy(cm_client_t* client)
     for (size_t i = 0; i < client->endpoint_count; ++i) {
         free(client->endpoints[i].id);
         free(client->endpoints[i].base_url);
-        free(client->endpoints[i].api_key);
+        if (client->endpoints[i].api_key) {
+            explicit_bzero(client->endpoints[i].api_key, strlen(client->endpoints[i].api_key));
+            free(client->endpoints[i].api_key);
+        }
         free(client->endpoints[i].api_version);
     }
     free(client->endpoints);
@@ -365,12 +371,20 @@ cm_status_t cm_chat(cm_client_t* client,
             return rc;
         }
 
-        /* Backoff before next attempt */
+        /* Backoff before next attempt: honor server Retry-After (RFC 9110)
+         * when present, else exponential backoff 100ms * 2^attempt, max 30s */
         if (attempt < max_retries) {
-            int delay = 100 * (1 << attempt); /* 100, 200, 400, ... */
-            if (delay > 30000)
-                delay = 30000;
-            sleep_ms(delay);
+            int64_t delay;
+            if (error->retry_after_ms > 0) {
+                delay = error->retry_after_ms;
+                if (delay > 300000)
+                    delay = 300000; /* cap 5 min */
+            } else {
+                delay = 100 * (1LL << attempt);
+                if (delay > 30000)
+                    delay = 30000;
+            }
+            sleep_ms((int)delay);
         }
     }
 

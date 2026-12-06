@@ -133,6 +133,7 @@ int openai_http_embed(cm_http_client_t* http,
         if (error) {
             error->code = CM_ERR_HTTP;
             error->http_status = http_resp.status_code;
+            error->retry_after_ms = cm_parse_retry_after_ms(&http_resp);
             yyjson_doc* edoc = cm_json_parse(http_resp.body, strlen(http_resp.body));
             if (edoc) {
                 yyjson_val* eroot = yyjson_doc_get_root(edoc);
@@ -308,6 +309,7 @@ int openai_http_rerank(cm_http_client_t* http,
         if (error) {
             error->code = CM_ERR_HTTP;
             error->http_status = http_resp.status_code;
+            error->retry_after_ms = cm_parse_retry_after_ms(&http_resp);
             /* Cohere error body: {"message":"..."} */
             yyjson_doc* edoc = cm_json_parse(http_resp.body, strlen(http_resp.body));
             if (edoc) {
