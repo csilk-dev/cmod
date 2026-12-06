@@ -1,263 +1,226 @@
 /**
  * @file json_writer.h
- * @brief Minimal dynamic JSON writer for provider adapters.
+ * @brief JSON request-body writer for provider adapters, backed by yyjson.
  *
- * Grows a heap buffer as needed; all writes are bounds-checked.
- * Usage pattern: open obj/arr, write keys/values, close.
+ * The jw_* API is a small streaming wrapper over yyjson's mutable document
+ * API (yyjson_mut_doc / yyjson_mut_obj / yyjson_mut_arr), so all string
+ * escaping, nesting, and raw-JSON insertion are handled by yyjson itself.
+ *
+ * Usage pattern: open obj/arr, write keys/values, close, detach.
  */
 
 #ifndef CMOD_JSON_WRITER_H
 #define CMOD_JSON_WRITER_H
 
+#include <yyjson.h>
 #include <stddef.h>
 #include <stdbool.h>
 #include <string.h>
-#include <stdio.h>
 #include <stdlib.h>
 
+typedef struct {
+    yyjson_mut_doc* doc;
+    yyjson_mut_val* stack[32]; /* container stack: [0]=root, ... */
+    int depth;                 /* number of open containers */
+    char pending_key[256];     /* key set by jw_key, consumed by next value */
+    bool has_key;
+} jw_t;
+
+static inline int jw_init(jw_t* w) {
+    w->doc = yyjson_mut_doc_new(NULL);
+    if (!w->doc) return -1;
+    w->stack[0] = NULL;
+    w->depth = 0;
+    w->pending_key[0] = '\0';
+    w->has_key = false;
+    return 0;
+}
+
+/* Current open container (top of stack) */
+static inline yyjson_mut_val* jw_cur(jw_t* w) {
+    if (w->depth == 0) return w->stack[0]; /* root (may be NULL before first open) */
+    return w->stack[w->depth - 1];
+}
+
+/* Attach a value to the current container, honoring a pending key */
+static inline bool jw_attach(jw_t* w, yyjson_mut_val* v) {
+    yyjson_mut_val* cur = jw_cur(w);
+    if (!cur) {
+        /* first value becomes the document root */
+        yyjson_mut_doc_set_root(w->doc, v);
+        return true;
+    }
+    if (yyjson_mut_is_obj(cur)) {
+        if (!w->has_key) return false;
+        yyjson_mut_val* key = yyjson_mut_strncpy(w->doc, w->pending_key, strlen(w->pending_key));
+        w->has_key = false;
+        if (!key) return false;
+        return yyjson_mut_obj_add(cur, key, v);
+    }
+    if (yyjson_mut_is_arr(cur)) {
+        return yyjson_mut_arr_append(cur, v);
+    }
+    return false;
+}
+
+static inline int jw_obj_open(jw_t* w) {
+    yyjson_mut_val* v = yyjson_mut_obj(w->doc);
+    if (!v || !jw_attach(w, v)) return -1;
+    if (w->depth < 32) w->stack[w->depth] = v;
+    w->depth++;
+    return 0;
+}
+
+static inline int jw_obj_close(jw_t* w) {
+    if (w->depth > 0) w->depth--;
+    w->has_key = false;
+    return 0;
+}
+
+static inline int jw_arr_open(jw_t* w) {
+    yyjson_mut_val* v = yyjson_mut_arr(w->doc);
+    if (!v || !jw_attach(w, v)) return -1;
+    if (w->depth < 32) w->stack[w->depth] = v;
+    w->depth++;
+    return 0;
+}
+
+static inline int jw_arr_close(jw_t* w) {
+    if (w->depth > 0) w->depth--;
+    w->has_key = false;
+    return 0;
+}
+
+/* Key in object context: stored until the next value writer consumes it. */
+static inline int jw_key(jw_t* w, const char* key) {
+    size_t n = strlen(key);
+    if (n >= sizeof(w->pending_key)) n = sizeof(w->pending_key) - 1;
+    memcpy(w->pending_key, key, n);
+    w->pending_key[n] = '\0';
+    w->has_key = true;
+    return 0;
+}
+
+/* Value writers (call after jw_key in objects, or directly in arrays).
+ * NOTE: yyjson_mut_strn does NOT copy — use the copying variant so callers
+ * may pass temporary buffers. */
+static inline int jw_val_str(jw_t* w, const char* s, size_t n) {
+    if (!s) { s = ""; n = 0; }
+    yyjson_mut_val* v = yyjson_mut_strncpy(w->doc, s, n);
+    if (!v || !jw_attach(w, v)) return -1;
+    return 0;
+}
+
+static inline int jw_val_cstr(jw_t* w, const char* s) {
+    return jw_val_str(w, s, s ? strlen(s) : 0);
+}
+
+static inline int jw_val_int(jw_t* w, long long v) {
+    yyjson_mut_val* val = yyjson_mut_int(w->doc, (int64_t)v);
+    if (!val || !jw_attach(w, val)) return -1;
+    return 0;
+}
+
+static inline int jw_val_uint(jw_t* w, unsigned long long v) {
+    yyjson_mut_val* val = yyjson_mut_uint(w->doc, (uint64_t)v);
+    if (!val || !jw_attach(w, val)) return -1;
+    return 0;
+}
+
+static inline int jw_val_double(jw_t* w, double v) {
+    yyjson_mut_val* val = yyjson_mut_real(w->doc, v);
+    if (!val || !jw_attach(w, val)) return -1;
+    return 0;
+}
+
+static inline int jw_val_bool(jw_t* w, bool v) {
+    yyjson_mut_val* val = yyjson_mut_bool(w->doc, v);
+    if (!val || !jw_attach(w, val)) return -1;
+    return 0;
+}
+
+static inline int jw_val_null(jw_t* w) {
+    yyjson_mut_val* val = yyjson_mut_null(w->doc);
+    if (!val || !jw_attach(w, val)) return -1;
+    return 0;
+}
+
+/* Raw JSON value (already-serialized JSON, inserted as-is via yyjson raw) */
+static inline int jw_val_raw(jw_t* w, const char* json, size_t n) {
+    yyjson_mut_val* v = yyjson_mut_rawn(w->doc, json, n);
+    if (!v || !jw_attach(w, v)) return -1;
+    return 0;
+}
+
+/* Serialize the document to a malloc'd NUL-terminated string.
+ * Caller owns the returned string. */
+static inline char* jw_detach(jw_t* w) {
+    size_t len = 0;
+    char* out = yyjson_mut_write(w->doc, 0, &len);
+    yyjson_mut_doc_free(w->doc);
+    w->doc = NULL;
+    w->depth = 0;
+    if (out) {
+        /* ensure NUL termination for snprintf-style consumers */
+        char* out2 = (char*)realloc(out, len + 1);
+        if (out2) {
+            out = out2;
+            out[len] = '\0';
+        }
+    }
+    return out;
+}
+
+static inline void jw_free(jw_t* w) {
+    if (w->doc) {
+        yyjson_mut_doc_free(w->doc);
+        w->doc = NULL;
+    }
+    w->depth = 0;
+    w->has_key = false;
+}
+
+/* ---- jw_sb: plain dynamic string builder (for concatenating text that
+ *      is later written as one JSON string value) ---- */
 typedef struct {
     char* buf;
     size_t len;
     size_t cap;
-    int depth;
-    bool need_comma[32]; /* per-depth comma tracking */
-} jw_t;
+} jw_sb_t;
 
-static inline int jw_init(jw_t* w)
-{
-    w->cap = 4096;
-    w->buf = (char*)malloc(w->cap);
-    if (!w->buf)
-        return -1;
-    w->len = 0;
-    w->depth = 0;
-    memset(w->need_comma, 0, sizeof(w->need_comma));
-    w->buf[0] = '\0';
+static inline int jw_sb_init(jw_sb_t* b) {
+    b->cap = 256;
+    b->buf = (char*)malloc(b->cap);
+    if (!b->buf) return -1;
+    b->len = 0;
+    b->buf[0] = '\0';
     return 0;
 }
 
-static inline int jw_reserve(jw_t* w, size_t extra)
-{
-    if (w->len + extra + 1 > w->cap) {
-        size_t nc = w->cap * 2;
-        while (nc < w->len + extra + 1)
-            nc *= 2;
-        char* nb = (char*)realloc(w->buf, nc);
-        if (!nb)
-            return -1;
-        w->buf = nb;
-        w->cap = nc;
+static inline int jw_sb_raw(jw_sb_t* b, const char* s, size_t n) {
+    if (b->len + n + 1 > b->cap) {
+        size_t nc = b->cap * 2;
+        while (nc < b->len + n + 1) nc *= 2;
+        char* nb = (char*)realloc(b->buf, nc);
+        if (!nb) return -1;
+        b->buf = nb;
+        b->cap = nc;
     }
+    memcpy(b->buf + b->len, s, n);
+    b->len += n;
+    b->buf[b->len] = '\0';
     return 0;
 }
 
-/* Write raw bytes */
-static inline int jw_raw(jw_t* w, const char* s, size_t n)
-{
-    if (jw_reserve(w, n) < 0)
-        return -1;
-    memcpy(w->buf + w->len, s, n);
-    w->len += n;
-    w->buf[w->len] = '\0';
-    return 0;
+static inline int jw_sb_str(jw_sb_t* b, const char* s) {
+    return jw_sb_raw(b, s, strlen(s));
 }
 
-static inline int jw_str(jw_t* w, const char* s)
-{
-    return jw_raw(w, s, strlen(s));
-}
-
-/* Write a JSON-escaped string (with quotes) */
-static inline int jw_str_esc(jw_t* w, const char* s, size_t n)
-{
-    if (jw_raw(w, "\"", 1) < 0)
-        return -1;
-    for (size_t i = 0; i < n; ++i) {
-        unsigned char c = (unsigned char)s[i];
-        char esc[8];
-        const char* rep = NULL;
-        size_t rl = 0;
-        switch (c) {
-        case '"':
-            rep = "\\\"", rl = 2;
-            break;
-        case '\\':
-            rep = "\\\\", rl = 2;
-            break;
-        case '\n':
-            rep = "\\n", rl = 2;
-            break;
-        case '\r':
-            rep = "\\r", rl = 2;
-            break;
-        case '\t':
-            rep = "\\t", rl = 2;
-            break;
-        case '\b':
-            rep = "\\b", rl = 2;
-            break;
-        case '\f':
-            rep = "\\f", rl = 2;
-            break;
-        default:
-            if (c < 0x20) {
-                snprintf(esc, sizeof(esc), "\\u%04x", c);
-                rep = esc;
-                rl = 6;
-            }
-            break;
-        }
-        if (rep) {
-            if (jw_raw(w, rep, rl) < 0)
-                return -1;
-        } else {
-            if (jw_raw(w, (const char*)&s[i], 1) < 0)
-                return -1;
-        }
-    }
-    return jw_raw(w, "\"", 1);
-}
-
-/* Comma separator if needed at current depth */
-static inline int jw_comma(jw_t* w)
-{
-    if (w->depth > 0 && w->need_comma[w->depth - 1]) {
-        if (jw_raw(w, ",", 1) < 0)
-            return -1;
-    }
-    if (w->depth > 0)
-        w->need_comma[w->depth - 1] = true;
-    return 0;
-}
-
-static inline int jw_obj_open(jw_t* w)
-{
-    if (jw_comma(w) < 0)
-        return -1;
-    if (jw_raw(w, "{", 1) < 0)
-        return -1;
-    if (w->depth < 32)
-        w->need_comma[w->depth] = false;
-    w->depth++;
-    return 0;
-}
-
-static inline int jw_obj_close(jw_t* w)
-{
-    if (w->depth > 0)
-        w->depth--;
-    return jw_raw(w, "}", 1);
-}
-
-static inline int jw_arr_open(jw_t* w)
-{
-    if (jw_comma(w) < 0)
-        return -1;
-    if (jw_raw(w, "[", 1) < 0)
-        return -1;
-    if (w->depth < 32)
-        w->need_comma[w->depth] = false;
-    w->depth++;
-    return 0;
-}
-
-static inline int jw_arr_close(jw_t* w)
-{
-    if (w->depth > 0)
-        w->depth--;
-    return jw_raw(w, "]", 1);
-}
-
-/* Key in object context: "key": — consumes the pending comma so the
- * following value writer does not insert another one. */
-static inline int jw_key(jw_t* w, const char* key)
-{
-    if (jw_comma(w) < 0)
-        return -1;
-    if (w->depth > 0)
-        w->need_comma[w->depth - 1] = false;
-    if (jw_str_esc(w, key, strlen(key)) < 0)
-        return -1;
-    return jw_raw(w, ":", 1);
-}
-
-/* Value writers (call after jw_key or in array) */
-static inline int jw_val_str(jw_t* w, const char* s, size_t n)
-{
-    if (jw_comma(w) < 0)
-        return -1;
-    return jw_str_esc(w, s, n);
-}
-
-static inline int jw_val_cstr(jw_t* w, const char* s)
-{
-    return jw_val_str(w, s, s ? strlen(s) : 0);
-}
-
-static inline int jw_val_int(jw_t* w, long long v)
-{
-    char tmp[32];
-    int n = snprintf(tmp, sizeof(tmp), "%lld", v);
-    if (jw_comma(w) < 0)
-        return -1;
-    return jw_raw(w, tmp, (size_t)n);
-}
-
-static inline int jw_val_uint(jw_t* w, unsigned long long v)
-{
-    char tmp[32];
-    int n = snprintf(tmp, sizeof(tmp), "%llu", v);
-    if (jw_comma(w) < 0)
-        return -1;
-    return jw_raw(w, tmp, (size_t)n);
-}
-
-static inline int jw_val_double(jw_t* w, double v)
-{
-    char tmp[64];
-    int n = snprintf(tmp, sizeof(tmp), "%g", v);
-    if (jw_comma(w) < 0)
-        return -1;
-    return jw_raw(w, tmp, (size_t)n);
-}
-
-static inline int jw_val_bool(jw_t* w, bool v)
-{
-    if (jw_comma(w) < 0)
-        return -1;
-    return jw_raw(w, v ? "true" : "false", v ? 4 : 5);
-}
-
-static inline int jw_val_null(jw_t* w)
-{
-    if (jw_comma(w) < 0)
-        return -1;
-    return jw_raw(w, "null", 4);
-}
-
-/* Raw JSON value (already-serialized JSON, inserted as-is) */
-static inline int jw_val_raw(jw_t* w, const char* json, size_t n)
-{
-    if (jw_comma(w) < 0)
-        return -1;
-    return jw_raw(w, json, n);
-}
-
-static inline char* jw_detach(jw_t* w)
-{
-    char* r = w->buf;
-    w->buf = NULL;
-    w->len = 0;
-    w->cap = 0;
-    return r;
-}
-
-static inline void jw_free(jw_t* w)
-{
-    free(w->buf);
-    w->buf = NULL;
-    w->len = 0;
-    w->cap = 0;
+static inline void jw_sb_free(jw_sb_t* b) {
+    free(b->buf);
+    b->buf = NULL;
+    b->len = 0;
+    b->cap = 0;
 }
 
 #endif /* CMOD_JSON_WRITER_H */

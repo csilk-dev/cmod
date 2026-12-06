@@ -30,12 +30,13 @@ endif()
 # libcurl
 find_package(CURL REQUIRED)
 
-# yyjson (header-only): add its include dir directly to library targets
-# to avoid exporting an INTERFACE target in the install set.
+# yyjson: vendored, compiled into the library; include dir added directly
+# to library targets to avoid exporting an INTERFACE target in the install set.
 set(CMODEL_THIRD_PARTY_INCLUDES ${CMAKE_CURRENT_SOURCE_DIR}/third_party/yyjson)
 
 # Sources
 set(CMODEL_SOURCES
+    third_party/yyjson/yyjson.c
     src/core/cm_error.c
     src/core/cm_client.c
     src/core/cm_config.c

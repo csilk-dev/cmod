@@ -146,33 +146,29 @@ static int openai_encode_content(jw_t* w, const cm_message_t* m)
             break;
         case CM_PART_IMAGE_DATA:
             /* OpenAI accepts base64 images as data: URLs in image_url */
-            if (jw_obj_open(w) < 0)
+            {
+                jw_sb_t url;
+                if (jw_sb_init(&url) < 0)
+                    return -1;
+                int rc = jw_sb_raw(&url, "data:", 5) ||
+                         jw_sb_raw(&url, p->as.image_data.mime_type.data,
+                                   p->as.image_data.mime_type.len) ||
+                         jw_sb_raw(&url, ";base64,", 8) ||
+                         jw_sb_raw(&url, p->as.image_data.base64_data.data,
+                                   p->as.image_data.base64_data.len);
+                if (rc == 0 && jw_obj_open(w) == 0 &&
+                    jw_key(w, "type") == 0 && jw_val_cstr(w, "image_url") == 0 &&
+                    jw_key(w, "image_url") == 0 && jw_obj_open(w) == 0 &&
+                    jw_key(w, "url") == 0 && jw_val_str(w, url.buf, url.len) == 0 &&
+                    jw_obj_close(w) == 0 && jw_obj_close(w) == 0) {
+                    jw_sb_free(&url);
+                    break;
+                }
+                jw_sb_free(&url);
                 return -1;
-            if (jw_key(w, "type") < 0 || jw_val_cstr(w, "image_url") < 0)
-                return -1;
-            if (jw_key(w, "image_url") < 0 || jw_obj_open(w) < 0)
-                return -1;
-            if (jw_key(w, "url") < 0)
-                return -1;
-            if (jw_raw(w, "\"data:", 6) < 0)
-                return -1;
-            if (jw_raw(w, p->as.image_data.mime_type.data, p->as.image_data.mime_type.len) < 0)
-                return -1;
-            if (jw_raw(w, ";base64,", 8) < 0)
-                return -1;
-            if (jw_raw(w, p->as.image_data.base64_data.data, p->as.image_data.base64_data.len) < 0)
-                return -1;
-            if (jw_raw(w, "\"", 1) < 0)
-                return -1;
-            if (jw_obj_close(w) < 0)
-                return -1;
-            if (jw_obj_close(w) < 0)
-                return -1;
-            break;
+            }
         default:
-            /* Skip unsupported part types in Phase 1 */
-            w->depth--; /* undo arr_open's comma tracking for skipped item */
-            w->need_comma[w->depth] = false;
+            /* Skip unsupported part types */
             break;
         }
     }

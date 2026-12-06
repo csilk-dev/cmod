@@ -135,8 +135,8 @@ static char* build_anthropic_body(const cm_chat_request_t* req, const char* remo
 
     /* system: top-level field (string). Concatenate all system/developer text. */
     {
-        jw_t sw;
-        if (jw_init(&sw) < 0)
+        jw_sb_t sw;
+        if (jw_sb_init(&sw) < 0)
             goto fail;
         bool any = false;
         for (size_t i = 0; i < req->message_count; ++i) {
@@ -145,9 +145,9 @@ static char* build_anthropic_body(const cm_chat_request_t* req, const char* remo
                 continue;
             for (size_t j = 0; j < m->part_count; ++j) {
                 if (m->parts[j].type == CM_PART_TEXT) {
-                    if (any && jw_raw(&sw, "\n\n", 2) < 0)
+                    if (any && jw_sb_raw(&sw, "\n\n", 2) < 0)
                         goto fail_sw;
-                    if (jw_raw(&sw, m->parts[j].as.text.data, m->parts[j].as.text.len) < 0)
+                    if (jw_sb_raw(&sw, m->parts[j].as.text.data, m->parts[j].as.text.len) < 0)
                         goto fail_sw;
                     any = true;
                 }
@@ -155,14 +155,14 @@ static char* build_anthropic_body(const cm_chat_request_t* req, const char* remo
         }
         if (any) {
             if (jw_key(&w, "system") < 0 || jw_val_str(&w, sw.buf, sw.len) < 0) {
-                jw_free(&sw);
+                jw_sb_free(&sw);
                 goto fail;
             }
         }
-        jw_free(&sw);
+        jw_sb_free(&sw);
         goto sw_done;
     fail_sw:
-        jw_free(&sw);
+        jw_sb_free(&sw);
         goto fail;
     sw_done:;
     }
