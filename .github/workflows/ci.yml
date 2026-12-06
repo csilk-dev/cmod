@@ -46,7 +46,10 @@ jobs:
 
       - name: Benchmark smoke
         if: matrix.sanitizer == 'none' && matrix.build-type == 'Release'
-        run: ./build/tests/bench_sse
+        run: |
+          ./build/tests/bench_sse
+          # HTTP keep-alive benchmark: 60 requests vs mock server (self-started)
+          ./build/tests/bench_http 0 60
 
   fuzz:
     # Short libFuzzer runs over the SSE parser and all provider stream decoders.

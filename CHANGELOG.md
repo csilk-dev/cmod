@@ -33,6 +33,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (fixes a data race when one cm_client is shared across threads — curl easy
   handles are not thread-safe); TCP_NODELAY set; HTTP/2 via ALPN on HTTPS
   (prefer_http2, default on); request body cap max_request_bytes (32 MB)
+- e2e edge cases: pre-cancelled stream returns CM_ERR_CANCELLED without
+  events; 40MB request body rejected by the 32MB cap (CM_ERR_TOO_LARGE);
+  empty message list handled gracefully
+- CI runs bench_http (60 reqs vs mock) as a smoke benchmark
 - test_stress: 8 threads x 10 sync + 10 stream requests against one shared
   client + mock server (21 tests total); bench_http quantifies keep-alive
   reuse (~2.5x throughput vs one-shot clients)

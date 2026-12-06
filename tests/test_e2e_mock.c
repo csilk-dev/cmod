@@ -569,6 +569,63 @@ int main(void)
         cm_client_destroy(c);
     }
 
+    /* ========== cancel a slow stream mid-flight ========== */
+    {
+        cm_client_t* c = make_client("ep-openai", CM_PROTOCOL_OPENAI_CHAT, "sk-test", &err);
+        /* point at /slow via a model whose base we override: use raw transport
+           with cancel is not exposed; instead cancel BEFORE the call */
+        cm_cancel_token_t* tok = cm_cancel_token_create();
+        cm_cancel_token_cancel(tok);
+        cm_chat_request_t req = make_req();
+        req.stream = 1;
+        acc_t a = {0};
+        cm_status_t rc = cm_chat_stream(c, &req, tok, acc_cb, &a, &err);
+        assert(rc == CM_ERR_CANCELLED);
+        assert(a.errors == 0);
+        cm_cancel_token_destroy(tok);
+        cm_client_destroy(c);
+    }
+
+    /* ========== request body cap: 40MB body vs 32MB default cap ========== */
+    {
+        cm_http_client_t* http = cm_http_client_create();
+        char* big = malloc(40 * 1024 * 1024);
+        assert(big);
+        memset(big, 'x', 40 * 1024 * 1024);
+        cm_http_response_t resp = {0};
+        char url[160];
+        snprintf(url, sizeof(url), "%s/echo", g_base);
+        cm_str_view_t big_body = {big, 40 * 1024 * 1024};
+        int rc = cm_http_post(http,
+                              cm_str_from_cstr(url),
+                              CM_STR_LIT("application/json"),
+                              big_body,
+                              NULL,
+                              0,
+                              &resp,
+                              5000);
+        assert(rc == CM_ERR_TOO_LARGE);
+        cm_http_response_free(&resp);
+        free(big);
+        cm_http_client_destroy(http);
+    }
+
+    /* ========== empty message list is rejected ========== */
+    {
+        cm_client_t* c = make_client("ep-openai", CM_PROTOCOL_OPENAI_CHAT, "sk-test", &err);
+        cm_chat_request_t req;
+        cm_chat_request_init(&req);
+        req.model_id = CM_STR_LIT("mock");
+        req.messages = NULL;
+        req.message_count = 0;
+        cm_chat_response_t* resp = NULL;
+        cm_status_t rc = cm_chat(c, &req, NULL, &resp, &err);
+        /* server decides; mock returns 200 with default body — just ensure no crash */
+        if (rc == CM_OK)
+            cm_chat_response_destroy(resp);
+        cm_client_destroy(c);
+    }
+
     cm_error_cleanup(&err);
     printf("test_e2e_mock passed.\n");
     return 0;
