@@ -7,7 +7,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        sanitizer: [none, asan]
+        sanitizer: [none, asan, tsan]
         build-type: [Debug, Release]
     steps:
       - uses: actions/checkout@v4
@@ -15,15 +15,17 @@ jobs:
       - name: Install dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y libcurl4-openssl-dev cmake build-essential clang-format cppcheck
+          sudo apt-get install -y libcurl4-openssl-dev cmake build-essential \
+            clang-format cppcheck pkg-config
 
       - name: Configure
         run: |
           SANFLAGS=""
           if [ "${{ matrix.sanitizer }}" = "asan" ]; then SANFLAGS="-DUSE_ASAN=ON"; fi
+          if [ "${{ matrix.sanitizer }}" = "tsan" ]; then SANFLAGS="-DUSE_TSAN=ON"; fi
           cmake -B build -DCMAKE_BUILD_TYPE=${{ matrix.build-type }} $SANFLAGS
 
-      - name: Build
+      - name: Build (library, tests, examples)
         run: cmake --build build -j$(nproc)
 
       - name: Format check
@@ -32,10 +34,75 @@ jobs:
       - name: Static analysis
         run: |
           cppcheck --enable=warning,portability --std=c11 --language=c \
-            -I include -I third_party/yyjson --suppress=missingIncludeSystem \
-            --error-exitcode=1 src/
+            -I include -I third_party/yyjson -I src/core -I src/providers -I src/stream \
+            --suppress=missingIncludeSystem --error-exitcode=1 \
+            src/ tests/ examples/
 
       - name: Test
         env:
           ASAN_OPTIONS: detect_leaks=1:symbolize=1
+          TSAN_OPTIONS: halt_on_error=1
         run: ctest --test-dir build --output-on-failure -j$(nproc)
+
+      - name: Benchmark smoke
+        if: matrix.sanitizer == 'none' && matrix.build-type == 'Release'
+        run: ./build/tests/bench_sse
+
+  package-install:
+    # Verify CMake install/export + pkg-config with an external consumer.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libcurl4-openssl-dev cmake build-essential pkg-config
+
+      - name: Install cmod
+        run: |
+          cmake -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=$GITHUB_WORKSPACE/install
+          cmake --build build -j$(nproc)
+          cmake --install build
+
+      - name: Consumer via find_package(cmod)
+        env:
+          LD_LIBRARY_PATH: ${{ github.workspace }}/install/lib
+        run: |
+          mkdir -p /tmp/consumer-fp && cd /tmp/consumer-fp
+          cat > CMakeLists.txt <<'EOF'
+          cmake_minimum_required(VERSION 3.21)
+          project(consumer C)
+          find_package(cmod REQUIRED)
+          add_executable(consumer main.c)
+          target_link_libraries(consumer PRIVATE cmod::cmod)
+          EOF
+          cat > main.c <<'EOF'
+          #include <cmod/cmod.h>
+          #include <stdio.h>
+          int main(void) {
+              printf("cmod %s\n", cm_version());
+              return 0;
+          }
+          EOF
+          cmake -B b -DCMAKE_PREFIX_PATH=$GITHUB_WORKSPACE/install
+          cmake --build b
+          ./b/consumer
+
+      - name: Consumer via pkg-config
+        env:
+          PKG_CONFIG_PATH: ${{ github.workspace }}/install/lib/pkgconfig
+          LD_LIBRARY_PATH: ${{ github.workspace }}/install/lib
+        run: |
+          pkg-config --cflags --libs cmod
+          mkdir -p /tmp/consumer-pc && cd /tmp/consumer-pc
+          cat > main.c <<'EOF'
+          #include <cmod/cmod.h>
+          #include <stdio.h>
+          int main(void) {
+              printf("cmod %s (pkg-config)\n", cm_version());
+              return 0;
+          }
+          EOF
+          cc main.c $(pkg-config --cflags --libs cmod) -o consumer
+          ./consumer
