@@ -44,28 +44,37 @@ static int gemini_encode_part(jw_t* w, const cm_content_part_t* p)
 {
     switch (p->type) {
     case CM_PART_TEXT:
-        if (jw_obj_open(w) < 0) return -1;
-        if (jw_key(w, "text") < 0 || jw_val_str(w, p->as.text.data, p->as.text.len) < 0) return -1;
+        if (jw_obj_open(w) < 0)
+            return -1;
+        if (jw_key(w, "text") < 0 || jw_val_str(w, p->as.text.data, p->as.text.len) < 0)
+            return -1;
         return jw_obj_close(w);
     case CM_PART_IMAGE_URL:
-        if (jw_obj_open(w) < 0) return -1;
-        if (jw_key(w, "fileData") < 0 || jw_obj_open(w) < 0) return -1;
+        if (jw_obj_open(w) < 0)
+            return -1;
+        if (jw_key(w, "fileData") < 0 || jw_obj_open(w) < 0)
+            return -1;
         if (jw_key(w, "fileUri") < 0 ||
             jw_val_str(w, p->as.image_url.url.data, p->as.image_url.url.len) < 0)
             return -1;
-        if (jw_key(w, "mimeType") < 0 || jw_val_cstr(w, "image/jpeg") < 0) return -1;
-        if (jw_obj_close(w) < 0) return -1;
+        if (jw_key(w, "mimeType") < 0 || jw_val_cstr(w, "image/jpeg") < 0)
+            return -1;
+        if (jw_obj_close(w) < 0)
+            return -1;
         return jw_obj_close(w);
     case CM_PART_IMAGE_DATA:
-        if (jw_obj_open(w) < 0) return -1;
-        if (jw_key(w, "inlineData") < 0 || jw_obj_open(w) < 0) return -1;
+        if (jw_obj_open(w) < 0)
+            return -1;
+        if (jw_key(w, "inlineData") < 0 || jw_obj_open(w) < 0)
+            return -1;
         if (jw_key(w, "mimeType") < 0 ||
             jw_val_str(w, p->as.image_data.mime_type.data, p->as.image_data.mime_type.len) < 0)
             return -1;
         if (jw_key(w, "data") < 0 ||
             jw_val_str(w, p->as.image_data.base64_data.data, p->as.image_data.base64_data.len) < 0)
             return -1;
-        if (jw_obj_close(w) < 0) return -1;
+        if (jw_obj_close(w) < 0)
+            return -1;
         return jw_obj_close(w);
     default:
         return 1; /* unsupported */
@@ -77,90 +86,123 @@ static int gemini_encode_part(jw_t* w, const cm_content_part_t* p)
 static char* build_gemini_body(const cm_chat_request_t* req)
 {
     jw_t w;
-    if (jw_init(&w) < 0) return NULL;
+    if (jw_init(&w) < 0)
+        return NULL;
 
-    if (jw_obj_open(&w) < 0) goto fail;
+    if (jw_obj_open(&w) < 0)
+        goto fail;
 
     /* contents (required) — skip system/developer (go to systemInstruction) */
-    if (jw_key(&w, "contents") < 0 || jw_arr_open(&w) < 0) goto fail;
+    if (jw_key(&w, "contents") < 0 || jw_arr_open(&w) < 0)
+        goto fail;
     for (size_t i = 0; i < req->message_count; ++i) {
         const cm_message_t* m = &req->messages[i];
-        if (m->role == CM_ROLE_SYSTEM || m->role == CM_ROLE_DEVELOPER) continue;
+        if (m->role == CM_ROLE_SYSTEM || m->role == CM_ROLE_DEVELOPER)
+            continue;
 
         /* Gemini roles: "user" or "model" */
         const char* role = (m->role == CM_ROLE_ASSISTANT) ? "model" : "user";
-        if (jw_obj_open(&w) < 0) goto fail;
-        if (jw_key(&w, "role") < 0 || jw_val_cstr(&w, role) < 0) goto fail;
-        if (jw_key(&w, "parts") < 0 || jw_arr_open(&w) < 0) goto fail;
+        if (jw_obj_open(&w) < 0)
+            goto fail;
+        if (jw_key(&w, "role") < 0 || jw_val_cstr(&w, role) < 0)
+            goto fail;
+        if (jw_key(&w, "parts") < 0 || jw_arr_open(&w) < 0)
+            goto fail;
 
         /* regular content parts */
         for (size_t j = 0; j < m->part_count; ++j) {
             int rc = gemini_encode_part(&w, &m->parts[j]);
-            if (rc < 0) goto fail;
+            if (rc < 0)
+                goto fail;
         }
 
         /* assistant function calls -> functionCall parts */
         if (m->role == CM_ROLE_ASSISTANT && m->tool_call_count > 0 && m->tool_calls) {
             for (size_t j = 0; j < m->tool_call_count; ++j) {
                 const cm_tool_call_ref_t* tc = &m->tool_calls[j];
-                if (jw_obj_open(&w) < 0) goto fail;
-                if (jw_key(&w, "functionCall") < 0 || jw_obj_open(&w) < 0) goto fail;
+                if (jw_obj_open(&w) < 0)
+                    goto fail;
+                if (jw_key(&w, "functionCall") < 0 || jw_obj_open(&w) < 0)
+                    goto fail;
                 if (jw_key(&w, "name") < 0 ||
                     jw_val_str(&w, tc->function_name.data, tc->function_name.len) < 0)
                     goto fail;
                 if (jw_key(&w, "args") < 0 ||
                     jw_val_raw(&w, tc->arguments_json.data, tc->arguments_json.len) < 0)
                     goto fail;
-                if (jw_obj_close(&w) < 0) goto fail;
-                if (jw_obj_close(&w) < 0) goto fail;
+                if (jw_obj_close(&w) < 0)
+                    goto fail;
+                if (jw_obj_close(&w) < 0)
+                    goto fail;
             }
         }
 
         /* tool role -> functionResponse part in a user message */
         if (m->role == CM_ROLE_TOOL && m->tool_call_id.len > 0) {
-            if (jw_obj_open(&w) < 0) goto fail;
-            if (jw_key(&w, "functionResponse") < 0 || jw_obj_open(&w) < 0) goto fail;
-            if (jw_key(&w, "name") < 0) goto fail;
+            if (jw_obj_open(&w) < 0)
+                goto fail;
+            if (jw_key(&w, "functionResponse") < 0 || jw_obj_open(&w) < 0)
+                goto fail;
+            if (jw_key(&w, "name") < 0)
+                goto fail;
             /* name is required by API; we use the tool_call_id as fallback */
             if (m->name.len > 0) {
-                if (jw_val_str(&w, m->name.data, m->name.len) < 0) goto fail;
+                if (jw_val_str(&w, m->name.data, m->name.len) < 0)
+                    goto fail;
             } else {
-                if (jw_val_str(&w, m->tool_call_id.data, m->tool_call_id.len) < 0) goto fail;
+                if (jw_val_str(&w, m->tool_call_id.data, m->tool_call_id.len) < 0)
+                    goto fail;
             }
-            if (jw_key(&w, "response") < 0 || jw_obj_open(&w) < 0) goto fail;
-            if (jw_key(&w, "result") < 0) goto fail;
+            if (jw_key(&w, "response") < 0 || jw_obj_open(&w) < 0)
+                goto fail;
+            if (jw_key(&w, "result") < 0)
+                goto fail;
             /* concatenate text parts into the result string */
             if (m->part_count == 1 && m->parts[0].type == CM_PART_TEXT) {
-                if (jw_val_str(&w, m->parts[0].as.text.data, m->parts[0].as.text.len) < 0) goto fail;
+                if (jw_val_str(&w, m->parts[0].as.text.data, m->parts[0].as.text.len) < 0)
+                    goto fail;
             } else {
-                if (jw_arr_open(&w) < 0) goto fail;
+                if (jw_arr_open(&w) < 0)
+                    goto fail;
                 for (size_t j = 0; j < m->part_count; ++j) {
-                    if (m->parts[j].type != CM_PART_TEXT) continue;
-                    if (jw_val_str(&w, m->parts[j].as.text.data, m->parts[j].as.text.len) < 0) goto fail;
+                    if (m->parts[j].type != CM_PART_TEXT)
+                        continue;
+                    if (jw_val_str(&w, m->parts[j].as.text.data, m->parts[j].as.text.len) < 0)
+                        goto fail;
                 }
-                if (jw_arr_close(&w) < 0) goto fail;
+                if (jw_arr_close(&w) < 0)
+                    goto fail;
             }
-            if (jw_obj_close(&w) < 0) goto fail; /* response */
-            if (jw_obj_close(&w) < 0) goto fail; /* functionResponse */
-            if (jw_obj_close(&w) < 0) goto fail; /* part */
+            if (jw_obj_close(&w) < 0)
+                goto fail; /* response */
+            if (jw_obj_close(&w) < 0)
+                goto fail; /* functionResponse */
+            if (jw_obj_close(&w) < 0)
+                goto fail; /* part */
         }
 
-        if (jw_arr_close(&w) < 0) goto fail; /* parts */
-        if (jw_obj_close(&w) < 0) goto fail; /* content */
+        if (jw_arr_close(&w) < 0)
+            goto fail; /* parts */
+        if (jw_obj_close(&w) < 0)
+            goto fail; /* content */
     }
-    if (jw_arr_close(&w) < 0) goto fail; /* contents */
+    if (jw_arr_close(&w) < 0)
+        goto fail; /* contents */
 
     /* systemInstruction from system/developer messages */
     {
         jw_t sw;
-        if (jw_init(&sw) < 0) goto fail;
+        if (jw_init(&sw) < 0)
+            goto fail;
         bool any = false;
         for (size_t i = 0; i < req->message_count; ++i) {
             const cm_message_t* m = &req->messages[i];
-            if (m->role != CM_ROLE_SYSTEM && m->role != CM_ROLE_DEVELOPER) continue;
+            if (m->role != CM_ROLE_SYSTEM && m->role != CM_ROLE_DEVELOPER)
+                continue;
             for (size_t j = 0; j < m->part_count; ++j) {
                 if (m->parts[j].type == CM_PART_TEXT) {
-                    if (any && jw_raw(&sw, "\n\n", 2) < 0) goto fail_sw;
+                    if (any && jw_raw(&sw, "\n\n", 2) < 0)
+                        goto fail_sw;
                     if (jw_raw(&sw, m->parts[j].as.text.data, m->parts[j].as.text.len) < 0)
                         goto fail_sw;
                     any = true;
@@ -180,14 +222,26 @@ static char* build_gemini_body(const cm_chat_request_t* req)
                 jw_free(&sw);
                 goto fail;
             }
-            if (jw_obj_open(&w) < 0) { jw_free(&sw); goto fail; }
+            if (jw_obj_open(&w) < 0) {
+                jw_free(&sw);
+                goto fail;
+            }
             if (jw_key(&w, "text") < 0 || jw_val_str(&w, sw.buf, sw.len) < 0) {
                 jw_free(&sw);
                 goto fail;
             }
-            if (jw_obj_close(&w) < 0) { jw_free(&sw); goto fail; }
-            if (jw_arr_close(&w) < 0) { jw_free(&sw); goto fail; }
-            if (jw_obj_close(&w) < 0) { jw_free(&sw); goto fail; }
+            if (jw_obj_close(&w) < 0) {
+                jw_free(&sw);
+                goto fail;
+            }
+            if (jw_arr_close(&w) < 0) {
+                jw_free(&sw);
+                goto fail;
+            }
+            if (jw_obj_close(&w) < 0) {
+                jw_free(&sw);
+                goto fail;
+            }
         }
         jw_free(&sw);
         goto sw_done;
@@ -199,13 +253,18 @@ static char* build_gemini_body(const cm_chat_request_t* req)
 
     /* tools: [{"functionDeclarations":[{name,description,parameters}]}] */
     if (req->tool_count > 0 && req->tools) {
-        if (jw_key(&w, "tools") < 0 || jw_arr_open(&w) < 0) goto fail;
-        if (jw_obj_open(&w) < 0) goto fail;
-        if (jw_key(&w, "functionDeclarations") < 0 || jw_arr_open(&w) < 0) goto fail;
+        if (jw_key(&w, "tools") < 0 || jw_arr_open(&w) < 0)
+            goto fail;
+        if (jw_obj_open(&w) < 0)
+            goto fail;
+        if (jw_key(&w, "functionDeclarations") < 0 || jw_arr_open(&w) < 0)
+            goto fail;
         for (size_t i = 0; i < req->tool_count; ++i) {
             const cm_tool_t* t = &req->tools[i];
-            if (jw_obj_open(&w) < 0) goto fail;
-            if (jw_key(&w, "name") < 0 || jw_val_str(&w, t->name.data, t->name.len) < 0) goto fail;
+            if (jw_obj_open(&w) < 0)
+                goto fail;
+            if (jw_key(&w, "name") < 0 || jw_val_str(&w, t->name.data, t->name.len) < 0)
+                goto fail;
             if (t->description.len > 0) {
                 if (jw_key(&w, "description") < 0 ||
                     jw_val_str(&w, t->description.data, t->description.len) < 0)
@@ -213,34 +272,54 @@ static char* build_gemini_body(const cm_chat_request_t* req)
             }
             if (t->parameters_json_schema.len > 0) {
                 if (jw_key(&w, "parameters") < 0 ||
-                    jw_val_raw(&w, t->parameters_json_schema.data, t->parameters_json_schema.len) < 0)
+                    jw_val_raw(&w, t->parameters_json_schema.data, t->parameters_json_schema.len) <
+                        0)
                     goto fail;
             }
-            if (jw_obj_close(&w) < 0) goto fail;
+            if (jw_obj_close(&w) < 0)
+                goto fail;
         }
-        if (jw_arr_close(&w) < 0) goto fail; /* functionDeclarations */
-        if (jw_obj_close(&w) < 0) goto fail; /* tool entry */
-        if (jw_arr_close(&w) < 0) goto fail; /* tools */
+        if (jw_arr_close(&w) < 0)
+            goto fail; /* functionDeclarations */
+        if (jw_obj_close(&w) < 0)
+            goto fail; /* tool entry */
+        if (jw_arr_close(&w) < 0)
+            goto fail; /* tools */
 
         /* toolConfig.functionCallingConfig.mode */
-        if (jw_key(&w, "toolConfig") < 0 || jw_obj_open(&w) < 0) goto fail;
-        if (jw_key(&w, "functionCallingConfig") < 0 || jw_obj_open(&w) < 0) goto fail;
-        if (jw_key(&w, "mode") < 0) goto fail;
+        if (jw_key(&w, "toolConfig") < 0 || jw_obj_open(&w) < 0)
+            goto fail;
+        if (jw_key(&w, "functionCallingConfig") < 0 || jw_obj_open(&w) < 0)
+            goto fail;
+        if (jw_key(&w, "mode") < 0)
+            goto fail;
         switch (req->tool_choice) {
-        case CM_TOOL_CHOICE_NONE: jw_val_cstr(&w, "NONE"); break;
-        case CM_TOOL_CHOICE_REQUIRED: jw_val_cstr(&w, "ANY"); break;
+        case CM_TOOL_CHOICE_NONE:
+            jw_val_cstr(&w, "NONE");
+            break;
+        case CM_TOOL_CHOICE_REQUIRED:
+            jw_val_cstr(&w, "ANY");
+            break;
         case CM_TOOL_CHOICE_NAMED:
-            if (jw_val_cstr(&w, "ANY") < 0) goto fail;
+            if (jw_val_cstr(&w, "ANY") < 0)
+                goto fail;
             /* allowedFunctionNames */
-            if (jw_key(&w, "allowedFunctionNames") < 0 || jw_arr_open(&w) < 0) goto fail;
-            if (jw_val_str(&w, req->tool_choice_name.data, req->tool_choice_name.len) < 0) goto fail;
-            if (jw_arr_close(&w) < 0) goto fail;
+            if (jw_key(&w, "allowedFunctionNames") < 0 || jw_arr_open(&w) < 0)
+                goto fail;
+            if (jw_val_str(&w, req->tool_choice_name.data, req->tool_choice_name.len) < 0)
+                goto fail;
+            if (jw_arr_close(&w) < 0)
+                goto fail;
             break;
         case CM_TOOL_CHOICE_AUTO:
-        default: jw_val_cstr(&w, "AUTO"); break;
+        default:
+            jw_val_cstr(&w, "AUTO");
+            break;
         }
-        if (jw_obj_close(&w) < 0) goto fail;
-        if (jw_obj_close(&w) < 0) goto fail;
+        if (jw_obj_close(&w) < 0)
+            goto fail;
+        if (jw_obj_close(&w) < 0)
+            goto fail;
     }
 
     /* generationConfig (official camelCase field names) */
@@ -251,14 +330,16 @@ static char* build_gemini_body(const cm_chat_request_t* req)
                    (req->options.stop_sequence_count > 0 && req->options.stop_sequences) ||
                    req->response_format_json.len > 0;
         if (any) {
-            if (jw_key(&w, "generationConfig") < 0 || jw_obj_open(&w) < 0) goto fail;
+            if (jw_key(&w, "generationConfig") < 0 || jw_obj_open(&w) < 0)
+                goto fail;
             if (req->options.has_temperature) {
                 if (jw_key(&w, "temperature") < 0 ||
                     jw_val_double(&w, req->options.temperature) < 0)
                     goto fail;
             }
             if (req->options.has_top_p) {
-                if (jw_key(&w, "topP") < 0 || jw_val_double(&w, req->options.top_p) < 0) goto fail;
+                if (jw_key(&w, "topP") < 0 || jw_val_double(&w, req->options.top_p) < 0)
+                    goto fail;
             }
             if (req->options.has_max_output_tokens && req->options.max_output_tokens > 0) {
                 if (jw_key(&w, "maxOutputTokens") < 0 ||
@@ -271,28 +352,33 @@ static char* build_gemini_body(const cm_chat_request_t* req)
                     goto fail;
             }
             if (req->options.stop_sequence_count > 0 && req->options.stop_sequences) {
-                if (jw_key(&w, "stopSequences") < 0 || jw_arr_open(&w) < 0) goto fail;
+                if (jw_key(&w, "stopSequences") < 0 || jw_arr_open(&w) < 0)
+                    goto fail;
                 for (size_t i = 0; i < req->options.stop_sequence_count; ++i) {
                     if (jw_val_str(&w,
                                    req->options.stop_sequences[i].data,
                                    req->options.stop_sequences[i].len) < 0)
                         goto fail;
                 }
-                if (jw_arr_close(&w) < 0) goto fail;
+                if (jw_arr_close(&w) < 0)
+                    goto fail;
             }
             if (req->response_format_json.len > 0) {
                 /* JSON mode: responseMimeType + responseJsonSchema */
                 if (jw_key(&w, "responseMimeType") < 0 || jw_val_cstr(&w, "application/json") < 0)
                     goto fail;
                 if (jw_key(&w, "responseJsonSchema") < 0 ||
-                    jw_val_raw(&w, req->response_format_json.data, req->response_format_json.len) < 0)
+                    jw_val_raw(&w, req->response_format_json.data, req->response_format_json.len) <
+                        0)
                     goto fail;
             }
-            if (jw_obj_close(&w) < 0) goto fail;
+            if (jw_obj_close(&w) < 0)
+                goto fail;
         }
     }
 
-    if (jw_obj_close(&w) < 0) goto fail;
+    if (jw_obj_close(&w) < 0)
+        goto fail;
     return jw_detach(&w);
 
 fail:
@@ -316,17 +402,20 @@ int gemini_http_chat(cm_http_client_t* http,
 {
     char* json = build_gemini_body(req);
     if (!json) {
-        if (error) error->code = CM_ERR_NOMEM;
+        if (error)
+            error->code = CM_ERR_NOMEM;
         return CM_ERR_NOMEM;
     }
 
     /* URL: {base}/v1beta/models/{model}:generateContent
      * API key via x-goog-api-key header (official; avoids key in URL/logs) */
     char url[1024];
-    int n = snprintf(url, sizeof(url), "%s/v1beta/models/%s:generateContent", base_url, remote_model);
+    int n =
+        snprintf(url, sizeof(url), "%s/v1beta/models/%s:generateContent", base_url, remote_model);
     if (n < 0 || (size_t)n >= sizeof(url)) {
         free(json);
-        if (error) error->code = CM_ERR_INVALID_ARG;
+        if (error)
+            error->code = CM_ERR_INVALID_ARG;
         return CM_ERR_INVALID_ARG;
     }
 
@@ -348,7 +437,8 @@ int gemini_http_chat(cm_http_client_t* http,
     free(json);
 
     if (rc != CM_OK) {
-        if (error) error->code = rc;
+        if (error)
+            error->code = rc;
         return rc;
     }
     if (http_resp.status_code != 200) {
@@ -374,7 +464,8 @@ int gemini_http_chat(cm_http_client_t* http,
     cm_chat_response_t* r = (cm_chat_response_t*)calloc(1, sizeof(*r));
     if (!r) {
         cm_http_response_free(&http_resp);
-        if (error) error->code = CM_ERR_NOMEM;
+        if (error)
+            error->code = CM_ERR_NOMEM;
         return CM_ERR_NOMEM;
     }
 
@@ -397,21 +488,36 @@ int gemini_http_chat(cm_http_client_t* http,
                             int depth = 0, in_str = 0, esc = 0;
                             const char* scan;
                             for (scan = parts; *scan; ++scan) {
-                                if (esc) { esc = 0; continue; }
-                                if (in_str) {
-                                    if (*scan == '\\') esc = 1;
-                                    else if (*scan == '"') in_str = 0;
+                                if (esc) {
+                                    esc = 0;
                                     continue;
                                 }
-                                if (*scan == '"') { in_str = 1; continue; }
+                                if (in_str) {
+                                    if (*scan == '\\')
+                                        esc = 1;
+                                    else if (*scan == '"')
+                                        in_str = 0;
+                                    continue;
+                                }
+                                if (*scan == '"') {
+                                    in_str = 1;
+                                    continue;
+                                }
                                 if (*scan == '{') {
-                                    if (depth == 1) nblocks++;
+                                    if (depth == 1)
+                                        nblocks++;
                                     depth++;
                                     continue;
                                 }
-                                if (*scan == '}') depth--;
-                                if (*scan == '[') depth++;
-                                if (*scan == ']') { depth--; if (depth == 0) break; }
+                                if (*scan == '}')
+                                    depth--;
+                                if (*scan == '[')
+                                    depth++;
+                                if (*scan == ']') {
+                                    depth--;
+                                    if (depth == 0)
+                                        break;
+                                }
                             }
                             if (nblocks > 0) {
                                 cm_content_part_t* parr =
@@ -421,13 +527,14 @@ int gemini_http_chat(cm_http_client_t* http,
                                 /* count functionCall parts */
                                 for (scan = parts; *scan; ++scan) {
                                     const char* fc = strstr(scan, "\"functionCall\"");
-                                    if (!fc) break;
+                                    if (!fc)
+                                        break;
                                     nfc++;
                                     scan = fc + 13;
                                 }
                                 if (nfc > 0)
                                     tarr = (cm_tool_call_ref_t*)calloc(nfc,
-                                                                        sizeof(cm_tool_call_ref_t));
+                                                                       sizeof(cm_tool_call_ref_t));
 
                                 r->choices = (cm_message_t*)calloc(1, sizeof(cm_message_t));
                                 r->choices_count = 1;
@@ -442,18 +549,29 @@ int gemini_http_chat(cm_http_client_t* http,
                                 /* walk blocks */
                                 size_t pi = 0, fi = 0;
                                 const char* block_start = NULL;
-                                depth = 0; in_str = 0; esc = 0;
+                                depth = 0;
+                                in_str = 0;
+                                esc = 0;
                                 for (scan = parts; *scan; ++scan) {
-                                    if (esc) { esc = 0; continue; }
-                                    if (in_str) {
-                                        if (*scan == '\\') esc = 1;
-                                        else if (*scan == '"') in_str = 0;
+                                    if (esc) {
+                                        esc = 0;
                                         continue;
                                     }
-                                    if (*scan == '"') { in_str = 1; continue; }
+                                    if (in_str) {
+                                        if (*scan == '\\')
+                                            esc = 1;
+                                        else if (*scan == '"')
+                                            in_str = 0;
+                                        continue;
+                                    }
+                                    if (*scan == '"') {
+                                        in_str = 1;
+                                        continue;
+                                    }
                                     if (*scan == '{') {
                                         depth++;
-                                        if (depth == 2) block_start = scan;
+                                        if (depth == 2)
+                                            block_start = scan;
                                         continue;
                                     }
                                     if (*scan == '}') {
@@ -465,7 +583,9 @@ int gemini_http_chat(cm_http_client_t* http,
                                                 blk[blen] = '\0';
                                                 if (strstr(blk, "\"text\"")) {
                                                     char text[8192];
-                                                    if (cm_extract_json_str(blk, "\"text\"", text, sizeof(text)) > 0 &&
+                                                    if (cm_extract_json_str(
+                                                            blk, "\"text\"", text, sizeof(text)) >
+                                                            0 &&
                                                         pi < nblocks) {
                                                         cm_content_part_t* pp = &parr[pi++];
                                                         pp->struct_size = sizeof(cm_content_part_t);
@@ -473,7 +593,8 @@ int gemini_http_chat(cm_http_client_t* http,
                                                         pp->as.text.data = strdup(text);
                                                         pp->as.text.len = strlen(text);
                                                     }
-                                                } else if (strstr(blk, "\"functionCall\"") && fi < nfc) {
+                                                } else if (strstr(blk, "\"functionCall\"") &&
+                                                           fi < nfc) {
                                                     cm_tool_call_ref_t* tc = &tarr[fi++];
                                                     tc->struct_size = sizeof(cm_tool_call_ref_t);
                                                     {
@@ -482,34 +603,57 @@ int gemini_http_chat(cm_http_client_t* http,
                                                         tc->type.len = 12;
                                                     }
                                                     char nb[256], args[8192];
-                                                    if (cm_extract_json_str(blk, "\"name\"", nb, sizeof(nb)) > 0) {
+                                                    if (cm_extract_json_str(
+                                                            blk, "\"name\"", nb, sizeof(nb)) > 0) {
                                                         tc->function_name.data = strdup(nb);
                                                         tc->function_name.len = strlen(nb);
                                                     }
-                                                    const char* ap = cm_find_json_str(blk, "\"args\"");
+                                                    const char* ap =
+                                                        cm_find_json_str(blk, "\"args\"");
                                                     if (ap) {
                                                         ap += strlen("\"args\"");
-                                                        while (*ap == ' ' || *ap == ':' || *ap == '\t') ap++;
+                                                        while (*ap == ' ' || *ap == ':' ||
+                                                               *ap == '\t')
+                                                            ap++;
                                                         if (*ap == '{') {
                                                             int d = 0, ins = 0, es = 0;
                                                             const char* st = ap;
                                                             while (*ap) {
-                                                                if (es) { es = 0; ap++; continue; }
-                                                                if (ins) {
-                                                                    if (*ap == '\\') es = 1;
-                                                                    else if (*ap == '"') ins = 0;
-                                                                    ap++; continue;
+                                                                if (es) {
+                                                                    es = 0;
+                                                                    ap++;
+                                                                    continue;
                                                                 }
-                                                                if (*ap == '"') { ins = 1; ap++; continue; }
-                                                                if (*ap == '{') d++;
-                                                                if (*ap == '}') { d--; if (d == 0) { ap++; break; } }
+                                                                if (ins) {
+                                                                    if (*ap == '\\')
+                                                                        es = 1;
+                                                                    else if (*ap == '"')
+                                                                        ins = 0;
+                                                                    ap++;
+                                                                    continue;
+                                                                }
+                                                                if (*ap == '"') {
+                                                                    ins = 1;
+                                                                    ap++;
+                                                                    continue;
+                                                                }
+                                                                if (*ap == '{')
+                                                                    d++;
+                                                                if (*ap == '}') {
+                                                                    d--;
+                                                                    if (d == 0) {
+                                                                        ap++;
+                                                                        break;
+                                                                    }
+                                                                }
                                                                 ap++;
                                                             }
                                                             size_t al = (size_t)(ap - st);
                                                             if (al < sizeof(args)) {
                                                                 memcpy(args, st, al);
                                                                 args[al] = '\0';
-                                                                tc->arguments_json.data = strdup(args);
+                                                                tc->arguments_json.data =
+                                                                    strdup(args);
                                                                 tc->arguments_json.len = al;
                                                             }
                                                         }
@@ -522,10 +666,12 @@ int gemini_http_chat(cm_http_client_t* http,
                                         depth--;
                                         continue;
                                     }
-                                    if (*scan == '[') depth++;
+                                    if (*scan == '[')
+                                        depth++;
                                     if (*scan == ']') {
                                         depth--;
-                                        if (depth == 0) break;
+                                        if (depth == 0)
+                                            break;
                                     }
                                 }
                                 cm->part_count = pi;
@@ -581,6 +727,7 @@ int gemini_http_chat(cm_http_client_t* http,
 
     cm_http_response_free(&http_resp);
     *resp = r;
-    if (error) error->code = CM_OK;
+    if (error)
+        error->code = CM_OK;
     return CM_OK;
 }

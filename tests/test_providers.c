@@ -350,9 +350,154 @@ int main(void)
 
         body = cm_test_build_gemini_body(&r2);
         assert(body != NULL);
-        assert(strstr(body, "\"systemInstruction\":{\"parts\":[{\"text\":\"Be brief.\"}]}") !=
-               NULL);
+        assert(strstr(body,
+                      "\"systemInstruction\":{\"role\":\"system\",\"parts\":[{\"text\":\"Be "
+                      "brief.\"}]}") != NULL);
         free(body);
+    }
+
+    /* Gemini official conformance: functionDeclarations, toolConfig mode,
+       generationConfig camelCase fields, inlineData, functionCall/Response */
+    {
+        cm_tool_call_ref_t tc = {0};
+        tc.struct_size = sizeof(tc);
+        tc.id = CM_STR_LIT("fc_1");
+        static const char tt[] = "functionCall";
+        tc.type.data = tt;
+        tc.type.len = 12;
+        tc.function_name = CM_STR_LIT("get_weather");
+        tc.arguments_json = CM_STR_LIT("{\"city\":\"Paris\"}");
+
+        cm_message_t asst;
+        cm_message_init(&asst);
+        asst.role = CM_ROLE_ASSISTANT;
+        asst.tool_calls = &tc;
+        asst.tool_call_count = 1;
+
+        cm_content_part_t rpart;
+        cm_content_part_init(&rpart);
+        rpart.type = CM_PART_TEXT;
+        rpart.as.text = CM_STR_LIT("sunny");
+        cm_message_t toolmsg;
+        cm_message_init(&toolmsg);
+        toolmsg.role = CM_ROLE_TOOL;
+        toolmsg.tool_call_id = CM_STR_LIT("fc_1");
+        toolmsg.name = CM_STR_LIT("get_weather");
+        toolmsg.parts = &rpart;
+        toolmsg.part_count = 1;
+
+        cm_content_part_t parts2[2];
+        cm_content_part_init(&parts2[0]);
+        parts2[0].type = CM_PART_TEXT;
+        parts2[0].as.text = CM_STR_LIT("weather?");
+        cm_content_part_init(&parts2[1]);
+        parts2[1].type = CM_PART_IMAGE_DATA;
+        parts2[1].as.image_data.mime_type = CM_STR_LIT("image/png");
+        parts2[1].as.image_data.base64_data = CM_STR_LIT("AAAA");
+        cm_message_t umsg;
+        cm_message_init(&umsg);
+        umsg.role = CM_ROLE_USER;
+        umsg.parts = parts2;
+        umsg.part_count = 2;
+
+        cm_message_t msgs[3] = {umsg, asst, toolmsg};
+
+        cm_tool_t tool;
+        cm_tool_init(&tool);
+        tool.name = CM_STR_LIT("get_weather");
+        tool.description = CM_STR_LIT("Get weather");
+        tool.parameters_json_schema = CM_STR_LIT("{\"type\":\"object\"}");
+
+        cm_chat_request_t r3;
+        cm_chat_request_init(&r3);
+        r3.model_id = CM_STR_LIT("gemini-2.0-flash");
+        r3.messages = msgs;
+        r3.message_count = 3;
+        r3.tools = &tool;
+        r3.tool_count = 1;
+        r3.tool_choice = CM_TOOL_CHOICE_REQUIRED;
+        r3.options.has_temperature = true;
+        r3.options.temperature = 0.7;
+        r3.options.has_top_p = true;
+        r3.options.top_p = 0.9;
+        r3.options.has_max_output_tokens = true;
+        r3.options.max_output_tokens = 512;
+        r3.options.has_seed = true;
+        r3.options.seed = 7;
+        cm_str_view_t stops[1] = {CM_STR_LIT("END")};
+        r3.options.stop_sequences = stops;
+        r3.options.stop_sequence_count = 1;
+        r3.response_format_json = CM_STR_LIT("{\"type\":\"object\"}");
+
+        char* b = cm_test_build_gemini_body(&r3);
+        assert(b != NULL);
+        /* roles: assistant -> model, tool -> user */
+        assert(strstr(b,
+                      "\"role\":\"user\",\"parts\":[{\"text\":\"weather?\"},{\"inlineData\":{"
+                      "\"mimeType\":\"image/png\",\"data\":\"AAAA\"}}]") != NULL);
+        assert(strstr(b,
+                      "\"role\":\"model\",\"parts\":[{\"functionCall\":{\"name\":\"get_weather\","
+                      "\"args\":{\"city\":\"Paris\"}}}]") != NULL);
+        assert(strstr(b,
+                      "{\"functionResponse\":{\"name\":\"get_weather\",\"response\":{\"result\":"
+                      "\"sunny\"}}}") != NULL);
+        /* tools: functionDeclarations wrapper */
+        assert(strstr(b,
+                      "\"tools\":[{\"functionDeclarations\":[{\"name\":\"get_weather\","
+                      "\"description\":\"Get weather\",\"parameters\":{\"type\":\"object\"}}]}]") !=
+               NULL);
+        /* toolConfig: ANY for REQUIRED */
+        assert(strstr(b, "\"toolConfig\":{\"functionCallingConfig\":{\"mode\":\"ANY\"}}") != NULL);
+        /* generationConfig camelCase */
+        assert(strstr(b,
+                      "\"generationConfig\":{\"temperature\":0.7,\"topP\":0.9,\"maxOutputTokens\":"
+                      "512,\"seed\":7,\"stopSequences\":[\"END\"],\"responseMimeType\":"
+                      "\"application/json\",\"responseJsonSchema\":{\"type\":\"object\"}}") !=
+               NULL);
+        /* JSON balanced */
+        {
+            int depth = 0, in_str = 0, esc = 0;
+            for (char* p = b; *p; ++p) {
+                if (esc) {
+                    esc = 0;
+                    continue;
+                }
+                if (*p == '\\' && in_str) {
+                    esc = 1;
+                    continue;
+                }
+                if (*p == '"') {
+                    in_str = !in_str;
+                    continue;
+                }
+                if (in_str)
+                    continue;
+                if (*p == '{' || *p == '[')
+                    depth++;
+                if (*p == '}' || *p == ']')
+                    depth--;
+                assert(depth >= 0);
+            }
+            assert(depth == 0 && !in_str);
+        }
+        free(b);
+
+        /* named tool choice -> ANY + allowedFunctionNames */
+        r3.tool_choice = CM_TOOL_CHOICE_NAMED;
+        r3.tool_choice_name = CM_STR_LIT("get_weather");
+        b = cm_test_build_gemini_body(&r3);
+        assert(b != NULL);
+        assert(strstr(b, "\"mode\":\"ANY\",\"allowedFunctionNames\":[\"get_weather\"]") != NULL);
+        free(b);
+
+        /* NONE -> mode NONE */
+        r3.tool_choice = CM_TOOL_CHOICE_NONE;
+        b = cm_test_build_gemini_body(&r3);
+        assert(b != NULL);
+        assert(strstr(b, "\"mode\":\"NONE\"") != NULL);
+        free(b);
+
+        cm_tool_cleanup(&tool);
     }
 
     /* --- Protocol routing in client --- */
