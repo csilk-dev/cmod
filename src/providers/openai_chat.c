@@ -15,63 +15,12 @@
 #include "cmod/cm_transport.h"
 #include "cmod/cm_sse_parser.h"
 #include "../stream/tool_assembly.h"
+#include "json_writer.h"
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
 
 #define OPENAI_CHAT_PATH "/chat/completions"
-
-/* Escape a JSON string into dst. Returns bytes written (excluding NUL). */
-static size_t json_escape(const char* src, size_t len, char* dst, size_t dst_size)
-{
-    size_t pos = 0;
-    for (size_t i = 0; i < len && pos + 1 < dst_size; ++i) {
-        unsigned char c = (unsigned char)src[i];
-        switch (c) {
-        case '"':
-            if (pos + 2 < dst_size) {
-                dst[pos++] = '\\';
-                dst[pos++] = '"';
-            }
-            break;
-        case '\\':
-            if (pos + 2 < dst_size) {
-                dst[pos++] = '\\';
-                dst[pos++] = '\\';
-            }
-            break;
-        case '\n':
-            if (pos + 2 < dst_size) {
-                dst[pos++] = '\\';
-                dst[pos++] = 'n';
-            }
-            break;
-        case '\r':
-            if (pos + 2 < dst_size) {
-                dst[pos++] = '\\';
-                dst[pos++] = 'r';
-            }
-            break;
-        case '\t':
-            if (pos + 2 < dst_size) {
-                dst[pos++] = '\\';
-                dst[pos++] = 't';
-            }
-            break;
-        default:
-            if (c < 0x20) {
-                if (pos + 6 < dst_size) {
-                    pos += snprintf(dst + pos, dst_size - pos, "\\u%04x", c);
-                }
-            } else {
-                dst[pos++] = (char)c;
-            }
-            break;
-        }
-    }
-    dst[pos] = '\0';
-    return pos;
-}
 
 /* Find the start of a JSON string value after a key like "content":" */
 static const char* find_json_string_value(const char* json, const char* key)
@@ -141,275 +90,334 @@ static int copy_json_string(const char* p, char* out, size_t out_size)
 }
 
 /* Helper to build JSON body manually. */
-static char* build_json_body_impl(const cm_chat_request_t* req)
+/* ============================================================================
+ * OpenAI Chat Completions request body builder.
+ * Reference: https://platform.openai.com/docs/api-reference/chat/create
+ * ==========================================================================*/
+
+/* Encode one message's content per OpenAI spec:
+ * - single TEXT part  -> "content": "string"
+ * - otherwise         -> "content": [ {"type":"text","text":"..."}, ... ]
+ *   image_url  -> {"type":"image_url","image_url":{"url":"...","detail":"..."}}
+ *   image_data -> {"type":"image_url","image_url":{"url":"data:<mime>;base64,<data>"}}
+ */
+static int openai_encode_content(jw_t* w, const cm_message_t* m)
 {
-    size_t cap = 8192;
-    char* buf = (char*)malloc(cap);
-    if (!buf)
-        return NULL;
-
-    size_t pos = 0;
-    int n;
-
-    n = snprintf(buf + pos, cap - pos, "{\"model\":\"");
-    if (n < 0 || (size_t)n >= cap - pos)
-        goto fail;
-    pos += (size_t)n;
-
-    {
-        char esc[1024];
-        size_t elen = json_escape(req->model_id.data, req->model_id.len, esc, sizeof(esc));
-        if (elen + pos >= cap)
-            goto fail;
-        memcpy(buf + pos, esc, elen);
-        pos += elen;
+    if (m->part_count == 1 && m->parts[0].type == CM_PART_TEXT) {
+        /* Simple string content */
+        return jw_val_str(w, m->parts[0].as.text.data, m->parts[0].as.text.len);
     }
 
-    n = snprintf(buf + pos, cap - pos, "\",\"messages\":[");
-    if (n < 0 || (size_t)n >= cap - pos)
-        goto fail;
-    pos += (size_t)n;
-
-    for (size_t i = 0; i < req->message_count; ++i) {
-        const cm_message_t* m = &req->messages[i];
-        if (i > 0) {
-            if (pos + 1 >= cap)
-                goto fail;
-            buf[pos++] = ',';
-        }
-        n = snprintf(buf + pos, cap - pos, "{\"role\":\"");
-        if (n < 0 || (size_t)n >= cap - pos)
-            goto fail;
-        pos += (size_t)n;
-
-        const char* role_str = "user";
-        switch (m->role) {
-        case CM_ROLE_SYSTEM:
-            role_str = "system";
+    /* Content parts array */
+    if (jw_arr_open(w) < 0)
+        return -1;
+    for (size_t j = 0; j < m->part_count; ++j) {
+        const cm_content_part_t* p = &m->parts[j];
+        switch (p->type) {
+        case CM_PART_TEXT:
+            if (jw_obj_open(w) < 0)
+                return -1;
+            if (jw_key(w, "type") < 0 || jw_val_cstr(w, "text") < 0)
+                return -1;
+            if (jw_key(w, "text") < 0 || jw_val_str(w, p->as.text.data, p->as.text.len) < 0)
+                return -1;
+            if (jw_obj_close(w) < 0)
+                return -1;
             break;
-        case CM_ROLE_USER:
-            role_str = "user";
+        case CM_PART_IMAGE_URL:
+            if (jw_obj_open(w) < 0)
+                return -1;
+            if (jw_key(w, "type") < 0 || jw_val_cstr(w, "image_url") < 0)
+                return -1;
+            if (jw_key(w, "image_url") < 0 || jw_obj_open(w) < 0)
+                return -1;
+            if (jw_key(w, "url") < 0 ||
+                jw_val_str(w, p->as.image_url.url.data, p->as.image_url.url.len) < 0)
+                return -1;
+            if (p->as.image_url.detail.len > 0) {
+                if (jw_key(w, "detail") < 0 ||
+                    jw_val_str(w, p->as.image_url.detail.data, p->as.image_url.detail.len) < 0)
+                    return -1;
+            }
+            if (jw_obj_close(w) < 0)
+                return -1; /* image_url */
+            if (jw_obj_close(w) < 0)
+                return -1; /* part */
             break;
-        case CM_ROLE_ASSISTANT:
-            role_str = "assistant";
-            break;
-        case CM_ROLE_DEVELOPER:
-            role_str = "developer";
-            break;
-        case CM_ROLE_TOOL:
-            role_str = "tool";
+        case CM_PART_IMAGE_DATA:
+            /* OpenAI accepts base64 images as data: URLs in image_url */
+            if (jw_obj_open(w) < 0)
+                return -1;
+            if (jw_key(w, "type") < 0 || jw_val_cstr(w, "image_url") < 0)
+                return -1;
+            if (jw_key(w, "image_url") < 0 || jw_obj_open(w) < 0)
+                return -1;
+            if (jw_key(w, "url") < 0)
+                return -1;
+            if (jw_raw(w, "\"data:", 6) < 0)
+                return -1;
+            if (jw_raw(w, p->as.image_data.mime_type.data, p->as.image_data.mime_type.len) < 0)
+                return -1;
+            if (jw_raw(w, ";base64,", 8) < 0)
+                return -1;
+            if (jw_raw(w, p->as.image_data.base64_data.data, p->as.image_data.base64_data.len) < 0)
+                return -1;
+            if (jw_raw(w, "\"", 1) < 0)
+                return -1;
+            if (jw_obj_close(w) < 0)
+                return -1;
+            if (jw_obj_close(w) < 0)
+                return -1;
             break;
         default:
-            role_str = "user";
+            /* Skip unsupported part types in Phase 1 */
+            w->depth--; /* undo arr_open's comma tracking for skipped item */
+            w->need_comma[w->depth] = false;
             break;
         }
-        size_t rlen = strlen(role_str);
-        if (rlen + pos >= cap)
-            goto fail;
-        memcpy(buf + pos, role_str, rlen);
-        pos += rlen;
-
-        n = snprintf(buf + pos, cap - pos, "\",\"content\":\"");
-        if (n < 0 || (size_t)n >= cap - pos)
-            goto fail;
-        pos += (size_t)n;
-
-        for (size_t j = 0; j < m->part_count; ++j) {
-            if (m->parts[j].type == CM_PART_TEXT) {
-                char esc[2048];
-                size_t elen = json_escape(
-                    m->parts[j].as.text.data, m->parts[j].as.text.len, esc, sizeof(esc));
-                if (elen + pos >= cap)
-                    goto fail;
-                memcpy(buf + pos, esc, elen);
-                pos += elen;
-            }
-        }
-
-        if (pos + 2 >= cap)
-            goto fail;
-        buf[pos++] = '"';
-        buf[pos++] = '}';
     }
+    return jw_arr_close(w);
+}
 
-    n = snprintf(buf + pos, cap - pos, "],\"stream\":false");
-    if (n < 0 || (size_t)n >= cap - pos)
+static const char* openai_role_str(cm_role_t r)
+{
+    switch (r) {
+    case CM_ROLE_SYSTEM:
+        return "system";
+    case CM_ROLE_DEVELOPER:
+        return "developer";
+    case CM_ROLE_USER:
+        return "user";
+    case CM_ROLE_ASSISTANT:
+        return "assistant";
+    case CM_ROLE_TOOL:
+        return "tool";
+    default:
+        return "user";
+    }
+}
+
+/* Build the full OpenAI Chat Completions request JSON.
+ * Reference: POST https://api.openai.com/v1/chat/completions */
+static char* build_json_body_impl(const cm_chat_request_t* req)
+{
+    jw_t w;
+    if (jw_init(&w) < 0)
+        return NULL;
+
+    if (jw_obj_open(&w) < 0)
         goto fail;
-    pos += (size_t)n;
 
-    if (req->options.has_temperature) {
-        n = snprintf(buf + pos, cap - pos, ",\"temperature\":%g", req->options.temperature);
-        if (n < 0 || (size_t)n >= cap - pos)
-            goto fail;
-        pos += (size_t)n;
-    }
+    /* model (required) */
+    if (jw_key(&w, "model") < 0 || jw_val_str(&w, req->model_id.data, req->model_id.len) < 0)
+        goto fail;
 
-    if (req->options.has_top_p) {
-        n = snprintf(buf + pos, cap - pos, ",\"top_p\":%g", req->options.top_p);
-        if (n < 0 || (size_t)n >= cap - pos)
+    /* messages (required) */
+    if (jw_key(&w, "messages") < 0 || jw_arr_open(&w) < 0)
+        goto fail;
+    for (size_t i = 0; i < req->message_count; ++i) {
+        const cm_message_t* m = &req->messages[i];
+        if (jw_obj_open(&w) < 0)
             goto fail;
-        pos += (size_t)n;
-    }
+        if (jw_key(&w, "role") < 0 || jw_val_cstr(&w, openai_role_str(m->role)) < 0)
+            goto fail;
 
-    if (req->options.has_max_output_tokens && req->options.max_output_tokens > 0) {
-        n = snprintf(buf + pos,
-                     cap - pos,
-                     ",\"max_tokens\":%lld",
-                     (long long)req->options.max_output_tokens);
-        if (n < 0 || (size_t)n >= cap - pos)
-            goto fail;
-        pos += (size_t)n;
-    }
-
-    if (req->options.has_seed) {
-        n = snprintf(buf + pos, cap - pos, ",\"seed\":%llu", (unsigned long long)req->options.seed);
-        if (n < 0 || (size_t)n >= cap - pos)
-            goto fail;
-        pos += (size_t)n;
-    }
-
-    if (req->options.stop_sequence_count > 0 && req->options.stop_sequences) {
-        n = snprintf(buf + pos, cap - pos, ",\"stop\":[");
-        if (n < 0 || (size_t)n >= cap - pos)
-            goto fail;
-        pos += (size_t)n;
-        for (size_t i = 0; i < req->options.stop_sequence_count; ++i) {
-            if (i > 0) {
-                if (pos + 1 >= cap)
-                    goto fail;
-                buf[pos++] = ',';
-            }
-            if (pos + 1 >= cap)
+        if (m->role == CM_ROLE_TOOL && m->tool_call_id.len > 0) {
+            if (jw_key(&w, "tool_call_id") < 0 ||
+                jw_val_str(&w, m->tool_call_id.data, m->tool_call_id.len) < 0)
                 goto fail;
-            buf[pos++] = '"';
-            char esc[1024];
-            size_t elen = json_escape(req->options.stop_sequences[i].data,
-                                      req->options.stop_sequences[i].len,
-                                      esc,
-                                      sizeof(esc));
-            if (elen + pos >= cap)
-                goto fail;
-            memcpy(buf + pos, esc, elen);
-            pos += elen;
-            if (pos + 1 >= cap)
-                goto fail;
-            buf[pos++] = '"';
         }
-        if (pos + 1 >= cap)
-            goto fail;
-        buf[pos++] = ']';
-    }
 
-    /* tools */
+        if (m->name.len > 0) {
+            if (jw_key(&w, "name") < 0 || jw_val_str(&w, m->name.data, m->name.len) < 0)
+                goto fail;
+        }
+
+        /* content: string or parts array */
+        if (m->part_count > 0) {
+            if (jw_key(&w, "content") < 0)
+                goto fail;
+            if (openai_encode_content(&w, m) < 0)
+                goto fail;
+        } else {
+            /* null content (e.g. assistant message with only tool_calls) */
+            if (jw_key(&w, "content") < 0 || jw_val_null(&w) < 0)
+                goto fail;
+        }
+
+        /* assistant tool_calls */
+        if (m->role == CM_ROLE_ASSISTANT && m->tool_call_count > 0 && m->tool_calls) {
+            if (jw_key(&w, "tool_calls") < 0 || jw_arr_open(&w) < 0)
+                goto fail;
+            for (size_t j = 0; j < m->tool_call_count; ++j) {
+                const cm_tool_call_ref_t* tc = &m->tool_calls[j];
+                if (jw_obj_open(&w) < 0)
+                    goto fail;
+                if (jw_key(&w, "id") < 0 || jw_val_str(&w, tc->id.data, tc->id.len) < 0)
+                    goto fail;
+                if (jw_key(&w, "type") < 0 || jw_val_cstr(&w, "function") < 0)
+                    goto fail;
+                if (jw_key(&w, "function") < 0 || jw_obj_open(&w) < 0)
+                    goto fail;
+                if (jw_key(&w, "name") < 0 ||
+                    jw_val_str(&w, tc->function_name.data, tc->function_name.len) < 0)
+                    goto fail;
+                if (jw_key(&w, "arguments") < 0 ||
+                    jw_val_str(&w, tc->arguments_json.data, tc->arguments_json.len) < 0)
+                    goto fail;
+                if (jw_obj_close(&w) < 0)
+                    goto fail; /* function */
+                if (jw_obj_close(&w) < 0)
+                    goto fail; /* tool_call */
+            }
+            if (jw_arr_close(&w) < 0)
+                goto fail;
+        }
+
+        if (jw_obj_close(&w) < 0)
+            goto fail; /* message */
+    }
+    if (jw_arr_close(&w) < 0)
+        goto fail; /* messages */
+
+    /* tools: [{"type":"function","function":{"name","description","parameters","strict"}}] */
     if (req->tool_count > 0 && req->tools) {
-        n = snprintf(buf + pos, cap - pos, ",\"tools\":[");
-        if (n < 0 || (size_t)n >= cap - pos)
+        if (jw_key(&w, "tools") < 0 || jw_arr_open(&w) < 0)
             goto fail;
-        pos += (size_t)n;
         for (size_t i = 0; i < req->tool_count; ++i) {
             const cm_tool_t* t = &req->tools[i];
-            if (i > 0) {
-                if (pos + 1 >= cap)
-                    goto fail;
-                buf[pos++] = ',';
-            }
-            n = snprintf(buf + pos, cap - pos, "{\"type\":\"function\",\"function\":{\"name\":\"");
-            if (n < 0 || (size_t)n >= cap - pos)
+            if (jw_obj_open(&w) < 0)
                 goto fail;
-            pos += (size_t)n;
-            {
-                char esc[1024];
-                size_t elen = json_escape(t->name.data, t->name.len, esc, sizeof(esc));
-                if (elen + pos >= cap)
-                    goto fail;
-                memcpy(buf + pos, esc, elen);
-                pos += elen;
-            }
-            n = snprintf(buf + pos, cap - pos, "\",\"description\":\"");
-            if (n < 0 || (size_t)n >= cap - pos)
+            if (jw_key(&w, "type") < 0 || jw_val_cstr(&w, "function") < 0)
                 goto fail;
-            pos += (size_t)n;
-            {
-                char esc[2048];
-                size_t elen =
-                    json_escape(t->description.data, t->description.len, esc, sizeof(esc));
-                if (elen + pos >= cap)
-                    goto fail;
-                memcpy(buf + pos, esc, elen);
-                pos += elen;
-            }
-            n = snprintf(buf + pos, cap - pos, "\",\"parameters\":");
-            if (n < 0 || (size_t)n >= cap - pos)
+            if (jw_key(&w, "function") < 0 || jw_obj_open(&w) < 0)
                 goto fail;
-            pos += (size_t)n;
-            /* parameters is already a JSON object string, insert raw */
-            if (t->parameters_json_schema.data && t->parameters_json_schema.len) {
-                if (pos + t->parameters_json_schema.len >= cap)
+            if (jw_key(&w, "name") < 0 || jw_val_str(&w, t->name.data, t->name.len) < 0)
+                goto fail;
+            if (t->description.len > 0) {
+                if (jw_key(&w, "description") < 0 ||
+                    jw_val_str(&w, t->description.data, t->description.len) < 0)
                     goto fail;
-                memcpy(buf + pos, t->parameters_json_schema.data, t->parameters_json_schema.len);
-                pos += t->parameters_json_schema.len;
+            }
+            if (t->parameters_json_schema.len > 0) {
+                if (jw_key(&w, "parameters") < 0 ||
+                    jw_val_raw(&w, t->parameters_json_schema.data, t->parameters_json_schema.len) <
+                        0)
+                    goto fail;
             } else {
-                if (pos + 2 >= cap)
+                if (jw_key(&w, "parameters") < 0 || jw_obj_open(&w) < 0 || jw_obj_close(&w) < 0)
                     goto fail;
-                buf[pos++] = '{';
-                buf[pos++] = '}';
             }
-            if (pos + 2 >= cap)
+            if (t->strict) {
+                if (jw_key(&w, "strict") < 0 || jw_val_bool(&w, true) < 0)
+                    goto fail;
+            }
+            if (jw_obj_close(&w) < 0)
+                goto fail; /* function */
+            if (jw_obj_close(&w) < 0)
+                goto fail; /* tool */
+        }
+        if (jw_arr_close(&w) < 0)
+            goto fail;
+
+        /* tool_choice: "none"|"auto"|"required"|{"type":"function","function":{"name":"..."}} */
+        if (jw_key(&w, "tool_choice") < 0)
+            goto fail;
+        switch (req->tool_choice) {
+        case CM_TOOL_CHOICE_NONE:
+            jw_val_cstr(&w, "none");
+            break;
+        case CM_TOOL_CHOICE_REQUIRED:
+            jw_val_cstr(&w, "required");
+            break;
+        case CM_TOOL_CHOICE_NAMED:
+            if (jw_obj_open(&w) < 0)
                 goto fail;
-            buf[pos++] = '}'; /* close function */
-            buf[pos++] = '}'; /* close tool object */
-        }
-        if (pos + 1 >= cap)
-            goto fail;
-        buf[pos++] = ']';
-
-        /* tool_choice */
-        const char* tc = "\"auto\"";
-        if (req->tool_choice == CM_TOOL_CHOICE_NONE)
-            tc = "\"none\"";
-        else if (req->tool_choice == CM_TOOL_CHOICE_REQUIRED)
-            tc = "\"required\"";
-        n = snprintf(buf + pos, cap - pos, ",\"tool_choice\":%s", tc);
-        if (n < 0 || (size_t)n >= cap - pos)
-            goto fail;
-        pos += (size_t)n;
-    }
-
-    /* response_format (raw JSON, inserted as-is) */
-    if (req->response_format_json.data && req->response_format_json.len) {
-        n = snprintf(buf + pos, cap - pos, ",\"response_format\":");
-        if (n < 0 || (size_t)n >= cap - pos)
-            goto fail;
-        pos += (size_t)n;
-        if (pos + req->response_format_json.len >= cap)
-            goto fail;
-        memcpy(buf + pos, req->response_format_json.data, req->response_format_json.len);
-        pos += req->response_format_json.len;
-    }
-
-    if (req->stream) {
-        /* Replace the trailing "stream":false with true */
-        const char* sf = "\"stream\":false";
-        const char* st = "\"stream\":true";
-        char* found = strstr(buf, sf);
-        if (found) {
-            memmove(found + strlen(st),
-                    found + strlen(sf),
-                    pos - (size_t)(found + strlen(sf) - buf) + 1);
-            memcpy(found, st, strlen(st));
-            pos = pos - strlen(sf) + strlen(st);
+            if (jw_key(&w, "type") < 0 || jw_val_cstr(&w, "function") < 0)
+                goto fail;
+            if (jw_key(&w, "function") < 0 || jw_obj_open(&w) < 0)
+                goto fail;
+            if (jw_key(&w, "name") < 0 ||
+                jw_val_str(&w, req->tool_choice_name.data, req->tool_choice_name.len) < 0)
+                goto fail;
+            if (jw_obj_close(&w) < 0)
+                goto fail;
+            if (jw_obj_close(&w) < 0)
+                goto fail;
+            break;
+        case CM_TOOL_CHOICE_AUTO:
+        default:
+            jw_val_cstr(&w, "auto");
+            break;
         }
     }
 
-    if (pos + 1 >= cap)
+    /* Generation options */
+    if (req->options.has_temperature) {
+        if (jw_key(&w, "temperature") < 0 || jw_val_double(&w, req->options.temperature) < 0)
+            goto fail;
+    }
+    if (req->options.has_top_p) {
+        if (jw_key(&w, "top_p") < 0 || jw_val_double(&w, req->options.top_p) < 0)
+            goto fail;
+    }
+    if (req->options.has_max_output_tokens && req->options.max_output_tokens > 0) {
+        if (jw_key(&w, "max_tokens") < 0 ||
+            jw_val_int(&w, (long long)req->options.max_output_tokens) < 0)
+            goto fail;
+    }
+    if (req->options.has_frequency_penalty) {
+        if (jw_key(&w, "frequency_penalty") < 0 ||
+            jw_val_double(&w, req->options.frequency_penalty) < 0)
+            goto fail;
+    }
+    if (req->options.has_presence_penalty) {
+        if (jw_key(&w, "presence_penalty") < 0 ||
+            jw_val_double(&w, req->options.presence_penalty) < 0)
+            goto fail;
+    }
+    if (req->options.has_seed) {
+        if (jw_key(&w, "seed") < 0 || jw_val_uint(&w, (unsigned long long)req->options.seed) < 0)
+            goto fail;
+    }
+    if (req->options.stop_sequence_count > 0 && req->options.stop_sequences) {
+        if (jw_key(&w, "stop") < 0 || jw_arr_open(&w) < 0)
+            goto fail;
+        for (size_t i = 0; i < req->options.stop_sequence_count; ++i) {
+            if (jw_val_str(&w,
+                           req->options.stop_sequences[i].data,
+                           req->options.stop_sequences[i].len) < 0)
+                goto fail;
+        }
+        if (jw_arr_close(&w) < 0)
+            goto fail;
+    }
+
+    /* response_format (raw JSON object) */
+    if (req->response_format_json.len > 0) {
+        if (jw_key(&w, "response_format") < 0 ||
+            jw_val_raw(&w, req->response_format_json.data, req->response_format_json.len) < 0)
+            goto fail;
+    }
+
+    /* stream + stream_options (include_usage so the final chunk carries usage) */
+    if (jw_key(&w, "stream") < 0 || jw_val_bool(&w, req->stream != 0) < 0)
         goto fail;
-    buf[pos++] = '}';
-    buf[pos] = '\0';
+    if (req->stream) {
+        if (jw_key(&w, "stream_options") < 0 || jw_obj_open(&w) < 0)
+            goto fail;
+        if (jw_key(&w, "include_usage") < 0 || jw_val_bool(&w, true) < 0)
+            goto fail;
+        if (jw_obj_close(&w) < 0)
+            goto fail;
+    }
 
-    return buf;
+    if (jw_obj_close(&w) < 0)
+        goto fail;
+    return jw_detach(&w);
 
 fail:
-    free(buf);
+    jw_free(&w);
     return NULL;
 }
 
@@ -653,9 +661,18 @@ int openai_http_chat(cm_http_client_t* http,
     }
 
     if (http_resp.status_code != 200) {
+        /* Official error body: {"error":{"message":"...","type":"...","code":"..."}} */
         if (error) {
             error->code = CM_ERR_HTTP;
             error->http_status = http_resp.status_code;
+            const char* ep = find_json_string_value(http_resp.body, "\"message\"");
+            if (ep) {
+                static _Thread_local char err_buf[512];
+                if (copy_json_string(ep, err_buf, sizeof(err_buf)) >= 0) {
+                    error->message.data = err_buf;
+                    error->message.len = strlen(err_buf);
+                }
+            }
         }
         cm_http_response_free(&http_resp);
         return CM_ERR_HTTP;
@@ -746,6 +763,96 @@ int openai_http_chat(cm_http_client_t* http,
                                         part->as.text.len = strlen(tmp);
                                         cm->parts = part;
                                         cm->part_count = 1;
+                                    }
+                                }
+                            }
+
+                            /* finish_reason of this choice (official response field) */
+                            const char* fr = find_json_string_value(q, "\"finish_reason\"");
+                            if (fr) {
+                                char tmp[64];
+                                if (copy_json_string(fr, tmp, sizeof(tmp)) >= 0) {
+                                    if (strcmp(tmp, "tool_calls") == 0)
+                                        r->finish_reason = CM_FINISH_TOOL_CALLS;
+                                    else if (strcmp(tmp, "length") == 0)
+                                        r->finish_reason = CM_FINISH_LENGTH;
+                                    else if (strcmp(tmp, "content_filter") == 0)
+                                        r->finish_reason = CM_FINISH_CONTENT_FILTER;
+                                    else
+                                        r->finish_reason = CM_FINISH_STOP;
+                                }
+                            }
+
+                            /* tool_calls:
+                             * [{"id","type":"function","function":{"name","arguments"}}] */
+                            const char* tcs = strstr(msg, "\"tool_calls\"");
+                            if (tcs && tcs < q + 65536) {
+                                tcs = strchr(tcs, '[');
+                                if (tcs) {
+                                    size_t nt = 0;
+                                    const char* tp = tcs;
+                                    while (*tp && *tp != ']') {
+                                        if (*tp == '{')
+                                            nt++;
+                                        tp++;
+                                    }
+                                    if (nt > 0) {
+                                        cm_tool_call_ref_t* tcs_arr = (cm_tool_call_ref_t*)calloc(
+                                            nt, sizeof(cm_tool_call_ref_t));
+                                        cm->tool_calls = tcs_arr;
+                                        cm->tool_call_count = nt;
+                                        tp = tcs;
+                                        size_t ti = 0;
+                                        while (*tp && *tp != ']' && ti < nt) {
+                                            if (*tp == '{') {
+                                                cm_tool_call_ref_t* tc = &tcs_arr[ti];
+                                                tc->struct_size = sizeof(cm_tool_call_ref_t);
+                                                {
+                                                    static const char fn_type[] = "function";
+                                                    tc->type.data = fn_type;
+                                                    tc->type.len = 8;
+                                                }
+                                                const char* idp =
+                                                    find_json_string_value(tp, "\"id\"");
+                                                if (idp) {
+                                                    char tmp[256];
+                                                    if (copy_json_string(idp, tmp, sizeof(tmp)) >=
+                                                        0) {
+                                                        tc->id.data = strdup(tmp);
+                                                        tc->id.len = strlen(tmp);
+                                                    }
+                                                }
+                                                const char* fn = strstr(tp, "\"function\"");
+                                                if (fn) {
+                                                    const char* np =
+                                                        find_json_string_value(fn, "\"name\"");
+                                                    if (np) {
+                                                        char tmp[256];
+                                                        if (copy_json_string(
+                                                                np, tmp, sizeof(tmp)) >= 0) {
+                                                            tc->function_name.data = strdup(tmp);
+                                                            tc->function_name.len = strlen(tmp);
+                                                        }
+                                                    }
+                                                    const char* ap =
+                                                        find_json_string_value(fn, "\"arguments\"");
+                                                    if (ap) {
+                                                        char tmp[8192];
+                                                        if (copy_json_string(
+                                                                ap, tmp, sizeof(tmp)) >= 0) {
+                                                            tc->arguments_json.data = strdup(tmp);
+                                                            tc->arguments_json.len = strlen(tmp);
+                                                        }
+                                                    }
+                                                }
+                                                ti++;
+                                                /* skip to next '{' */
+                                                while (*tp && *tp != '{')
+                                                    tp++;
+                                                continue;
+                                            }
+                                            tp++;
+                                        }
                                     }
                                 }
                             }

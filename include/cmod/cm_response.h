@@ -18,7 +18,8 @@ extern "C" {
 typedef enum {
     CM_FINISH_STOP,
     CM_FINISH_LENGTH,
-    CM_FINISH_TOOL_CALL,
+    CM_FINISH_TOOL_CALL,  /**< Alias of TOOL_CALLS (OpenAI finish_reason="tool_calls") */
+    CM_FINISH_TOOL_CALLS, /**< OpenAI finish_reason="tool_calls" */
     CM_FINISH_CONTENT_FILTER,
     CM_FINISH_ERROR,
     CM_FINISH_UNKNOWN
