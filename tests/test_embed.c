@@ -4,7 +4,8 @@
 #include <string.h>
 #include <stdlib.h>
 
-int main(void) {
+int main(void)
+{
     cm_error_t err = {0};
     cm_error_init(&err, NULL);
 
@@ -49,7 +50,7 @@ int main(void) {
     cm_client_start(client, &err);
 
     /* --- cm_embed with unknown model -> INVALID_ARG --- */
-    cm_str_view_t inputs[2] = { CM_STR_LIT("hello"), CM_STR_LIT("world") };
+    cm_str_view_t inputs[2] = {CM_STR_LIT("hello"), CM_STR_LIT("world")};
     ereq.model_id = CM_STR_LIT("unknown");
     ereq.inputs = inputs;
     ereq.input_count = 2;
@@ -65,7 +66,7 @@ int main(void) {
     assert(rc == CM_ERR_NETWORK || rc == CM_ERR_TIMEOUT || rc == CM_ERR_HTTP);
 
     /* --- cm_rerank routing --- */
-    cm_str_view_t docs[3] = { CM_STR_LIT("doc1"), CM_STR_LIT("doc2"), CM_STR_LIT("doc3") };
+    cm_str_view_t docs[3] = {CM_STR_LIT("doc1"), CM_STR_LIT("doc2"), CM_STR_LIT("doc3")};
     rreq.model_id = CM_STR_LIT("rerank-v1");
     rreq.query = CM_STR_LIT("query");
     rreq.documents = docs;

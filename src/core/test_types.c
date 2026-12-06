@@ -1,7 +1,8 @@
 #include "cmod/cm_types.h"
 #include <assert.h>
 
-int main(void) {
+int main(void)
+{
     /* Test CM_STR_LIT macro */
     cm_str_view_t s = CM_STR_LIT("hello");
     assert(s.len == 5);

@@ -15,7 +15,8 @@
 #include <stdio.h>
 #include <string.h>
 
-int main(void) {
+int main(void)
+{
     cm_error_t err = {0};
     cm_error_init(&err, NULL);
 
@@ -104,8 +105,7 @@ int main(void) {
     }
 
     /* --- Print response --- */
-    printf("Response ID: %.*s\n",
-           (int)cm_response_id(resp).len, cm_response_id(resp).data);
+    printf("Response ID: %.*s\n", (int)cm_response_id(resp).len, cm_response_id(resp).data);
     printf("Finish reason: %d\n", cm_response_finish_reason(resp));
     cm_usage_t usage = cm_response_usage(resp);
     printf("Usage: %llu prompt + %llu completion = %llu total\n",

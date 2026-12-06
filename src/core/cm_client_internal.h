@@ -34,10 +34,10 @@ typedef struct {
 
 /* Async request tracking (Phase 5) */
 typedef struct cm_async_req {
-    void* easy;             /* CURL* */
-    void* multi;            /* CURLM* */
-    char* body;             /* request JSON */
-    char* resp_buf;         /* accumulated response */
+    void* easy;     /* CURL* */
+    void* multi;    /* CURLM* */
+    char* body;     /* request JSON */
+    char* resp_buf; /* accumulated response */
     size_t resp_len;
     long status_code;
     cm_async_chat_cb cb;
@@ -59,7 +59,7 @@ struct cm_client {
     size_t model_count;
     size_t model_cap;
 
-    void* multi;            /* CURLM* for async */
+    void* multi;             /* CURLM* for async */
     cm_async_req_t* pending; /* linked list of in-flight async requests */
     size_t pending_count;
 };

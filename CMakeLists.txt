@@ -15,6 +15,17 @@ option(CMODEL_BUILD_SHARED "Build shared library" ON)
 option(CMODEL_BUILD_STATIC "Build static library" ON)
 option(CMODEL_BUILD_TESTS "Build tests" ON)
 option(CMODEL_BUILD_EXAMPLES "Build examples" ON)
+option(USE_ASAN "Enable AddressSanitizer + UBSan" OFF)
+option(USE_TSAN "Enable ThreadSanitizer" OFF)
+
+if(USE_ASAN)
+    add_compile_options(-fsanitize=address,undefined -fno-omit-frame-pointer -g)
+    add_link_options(-fsanitize=address,undefined)
+endif()
+if(USE_TSAN)
+    add_compile_options(-fsanitize=thread -fno-omit-frame-pointer -g)
+    add_link_options(-fsanitize=thread)
+endif()
 
 # libcurl
 find_package(CURL REQUIRED)
@@ -106,4 +117,16 @@ endif()
 # Examples
 if(CMODEL_BUILD_EXAMPLES)
     add_subdirectory(examples)
+endif()
+
+# Format check (requires clang-format)
+find_program(CLANG_FORMAT clang-format)
+if(CLANG_FORMAT)
+    file(GLOB_RECURSE CMOD_SOURCES "src/*.c" "src/*.h" "include/*.h" "tests/*.c" "examples/*.c")
+    add_custom_target(check-format
+        COMMAND ${CLANG_FORMAT} --dry-run --Werror ${CMOD_SOURCES}
+        COMMENT "Checking code format")
+    add_custom_target(format
+        COMMAND ${CLANG_FORMAT} -i ${CMOD_SOURCES}
+        COMMENT "Formatting code")
 endif()

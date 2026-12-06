@@ -21,7 +21,7 @@ typedef struct {
     int status_code;
     char* body;
     size_t body_len;
-    char* headers;  /* Raw header dump */
+    char* headers; /* Raw header dump */
 } cm_http_response_t;
 
 /**
@@ -38,16 +38,14 @@ void cm_http_client_destroy(cm_http_client_t* client);
 /**
  * @brief Perform a POST request.
  */
-int cm_http_post(
-    cm_http_client_t* client,
-    cm_str_view_t url,
-    cm_str_view_t content_type,
-    cm_str_view_t body,
-    const char* const* headers,
-    size_t header_count,
-    cm_http_response_t* response,
-    int timeout_ms
-);
+int cm_http_post(cm_http_client_t* client,
+                 cm_str_view_t url,
+                 cm_str_view_t content_type,
+                 cm_str_view_t body,
+                 const char* const* headers,
+                 size_t header_count,
+                 cm_http_response_t* response,
+                 int timeout_ms);
 
 /**
  * @brief Free HTTP response resources.
@@ -81,18 +79,16 @@ typedef int (*cm_http_chunk_callback_fn)(const char* data, size_t len, void* use
  * @param timeout_ms Request timeout in milliseconds.
  * @return CM_OK on success, CM_ERR_* on failure.
  */
-int cm_http_post_stream(
-    cm_http_client_t* client,
-    cm_str_view_t url,
-    cm_str_view_t content_type,
-    cm_str_view_t body,
-    const char* const* headers,
-    size_t header_count,
-    cm_http_chunk_callback_fn chunk_cb,
-    void* chunk_userdata,
-    int* status_out,
-    int timeout_ms
-);
+int cm_http_post_stream(cm_http_client_t* client,
+                        cm_str_view_t url,
+                        cm_str_view_t content_type,
+                        cm_str_view_t body,
+                        const char* const* headers,
+                        size_t header_count,
+                        cm_http_chunk_callback_fn chunk_cb,
+                        void* chunk_userdata,
+                        int* status_out,
+                        int timeout_ms);
 
 #ifdef __cplusplus
 }

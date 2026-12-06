@@ -5,7 +5,8 @@
 
 static int g_event_count = 0;
 
-static cm_stream_action_t on_event(const cm_event_t* event, void* userdata) {
+static cm_stream_action_t on_event(const cm_event_t* event, void* userdata)
+{
     (void)userdata;
     g_event_count++;
     if (event->type == CM_EVENT_TEXT_DELTA) {
@@ -15,7 +16,8 @@ static cm_stream_action_t on_event(const cm_event_t* event, void* userdata) {
     return CM_STREAM_CONTINUE;
 }
 
-int main(void) {
+int main(void)
+{
     cm_sse_parser_t* parser = cm_sse_parser_create();
     assert(parser != NULL);
 

@@ -24,16 +24,16 @@ extern "C" {
  * construct from a regular C string.
  */
 typedef struct {
-    const char* data;  /**< Pointer to string data */
-    size_t len;        /**< Length in bytes (not including NUL) */
+    const char* data; /**< Pointer to string data */
+    size_t len;       /**< Length in bytes (not including NUL) */
 } cm_str_view_t;
 
 /**
  * @brief Non-owning bytes view.
  */
 typedef struct {
-    const void* data;  /**< Pointer to binary data */
-    size_t len;        /**< Length in bytes */
+    const void* data; /**< Pointer to binary data */
+    size_t len;       /**< Length in bytes */
 } cm_bytes_view_t;
 
 /**
@@ -42,18 +42,21 @@ typedef struct {
  * Usage: CM_STR_LIT("hello") creates a cm_str_view_t with
  * compile-time known length.
  */
-#define CM_STR_LIT(s) ((cm_str_view_t){ .data = ("" s), .len = sizeof("" s) - 1 })
+#define CM_STR_LIT(s) ((cm_str_view_t){.data = ("" s), .len = sizeof("" s) - 1})
 
 /**
  * @brief Construct a string view from a null-terminated C string.
  * @param s The C string (may be NULL).
  * @return A string view; .data == NULL and .len == 0 if s is NULL.
  */
-static inline cm_str_view_t cm_str_from_cstr(const char* s) {
-    if (!s) return (cm_str_view_t){0};
-    cm_str_view_t v = { .data = s, .len = 0 };
+static inline cm_str_view_t cm_str_from_cstr(const char* s)
+{
+    if (!s)
+        return (cm_str_view_t){0};
+    cm_str_view_t v = {.data = s, .len = 0};
     const char* p = s;
-    while (*p++) v.len++;
+    while (*p++)
+        v.len++;
     return v;
 }
 

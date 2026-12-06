@@ -20,19 +20,19 @@ extern "C" {
  * @brief Unified status codes returned by all SDK functions.
  */
 typedef enum {
-    CM_OK = 0,                /**< No error */
-    CM_ERR_NOMEM = 1,         /**< Out of memory */
-    CM_ERR_INVALID_ARG = 2,   /**< Invalid argument provided */
-    CM_ERR_HTTP = 3,          /**< HTTP transport error */
-    CM_ERR_NETWORK = 4,       /**< Network connectivity error */
-    CM_ERR_TIMEOUT = 5,       /**< Operation timed out */
-    CM_ERR_TLS = 6,           /**< TLS/SSL verification failed */
-    CM_ERR_AUTH = 7,          /**< Authentication failed */
-    CM_ERR_RATE_LIMIT = 8,    /**< Rate limit exceeded */
-    CM_ERR_QUOTA = 9,         /**< Quota exceeded */
-    CM_ERR_CANCELLED = 10,    /**< Operation cancelled */
-    CM_ERR_PROVIDER = 11,     /**< Provider-specific error */
-    CM_ERR_UNKNOWN = 100      /**< Unknown/unclassified error */
+    CM_OK = 0,              /**< No error */
+    CM_ERR_NOMEM = 1,       /**< Out of memory */
+    CM_ERR_INVALID_ARG = 2, /**< Invalid argument provided */
+    CM_ERR_HTTP = 3,        /**< HTTP transport error */
+    CM_ERR_NETWORK = 4,     /**< Network connectivity error */
+    CM_ERR_TIMEOUT = 5,     /**< Operation timed out */
+    CM_ERR_TLS = 6,         /**< TLS/SSL verification failed */
+    CM_ERR_AUTH = 7,        /**< Authentication failed */
+    CM_ERR_RATE_LIMIT = 8,  /**< Rate limit exceeded */
+    CM_ERR_QUOTA = 9,       /**< Quota exceeded */
+    CM_ERR_CANCELLED = 10,  /**< Operation cancelled */
+    CM_ERR_PROVIDER = 11,   /**< Provider-specific error */
+    CM_ERR_UNKNOWN = 100    /**< Unknown/unclassified error */
 } cm_status_t;
 
 /**
@@ -42,15 +42,15 @@ typedef enum {
  * All string fields point to internal storage; valid until cleanup.
  */
 typedef struct {
-    uint32_t struct_size;       /**< Must equal sizeof(cm_error_t) */
-    cm_status_t code;           /**< Error code */
-    long http_status;           /**< HTTP status or -1 */
-    cm_str_view_t message;      /**< Human-readable message */
-    cm_str_view_t provider_code;/**< Provider-specific code */
-    cm_str_view_t request_id;   /**< Optional request ID */
-    int64_t retry_after_ms;     /**< 0 if no retry delay */
-    bool retryable;             /**< Whether retry may succeed */
-    void* _storage;             /**< Opaque internal storage */
+    uint32_t struct_size;        /**< Must equal sizeof(cm_error_t) */
+    cm_status_t code;            /**< Error code */
+    long http_status;            /**< HTTP status or -1 */
+    cm_str_view_t message;       /**< Human-readable message */
+    cm_str_view_t provider_code; /**< Provider-specific code */
+    cm_str_view_t request_id;    /**< Optional request ID */
+    int64_t retry_after_ms;      /**< 0 if no retry delay */
+    bool retryable;              /**< Whether retry may succeed */
+    void* _storage;              /**< Opaque internal storage */
 } cm_error_t;
 
 /**

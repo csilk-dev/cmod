@@ -5,6 +5,7 @@
 
 #include "cmod/cmod.h"
 
-const char* cm_version(void) {
+const char* cm_version(void)
+{
     return "0.1.0";
 }

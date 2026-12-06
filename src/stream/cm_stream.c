@@ -5,16 +5,16 @@
 #include <string.h>
 #include <stdlib.h>
 
-cm_status_t cm_chat_stream(
-    struct cm_client* client,
-    const cm_chat_request_t* req,
-    cm_cancel_token_t* cancel,
-    cm_event_callback_fn cb,
-    void* userdata,
-    cm_error_t* error
-) {
+cm_status_t cm_chat_stream(struct cm_client* client,
+                           const cm_chat_request_t* req,
+                           cm_cancel_token_t* cancel,
+                           cm_event_callback_fn cb,
+                           void* userdata,
+                           cm_error_t* error)
+{
     if (!client || !req || !cb || !error) {
-        if (error) error->code = CM_ERR_INVALID_ARG;
+        if (error)
+            error->code = CM_ERR_INVALID_ARG;
         return CM_ERR_INVALID_ARG;
     }
 
@@ -33,24 +33,22 @@ cm_status_t cm_chat_stream(
     }
 
     /* Look up endpoint */
-    const cm_endpoint_entry_t* ep = cm_client_find_endpoint(client,
-        cm_str_from_cstr(model->endpoint_id));
+    const cm_endpoint_entry_t* ep =
+        cm_client_find_endpoint(client, cm_str_from_cstr(model->endpoint_id));
     if (!ep) {
         error->code = CM_ERR_INVALID_ARG;
         return CM_ERR_INVALID_ARG;
     }
 
     /* Route to OpenAI streaming adapter */
-    int rc = openai_http_chat_stream(
-        client->http,
-        ep->base_url,
-        ep->api_key ? ep->api_key : "",
-        req,
-        model->remote_model,
-        cb,
-        userdata,
-        error
-    );
+    int rc = openai_http_chat_stream(client->http,
+                                     ep->base_url,
+                                     ep->api_key ? ep->api_key : "",
+                                     req,
+                                     model->remote_model,
+                                     cb,
+                                     userdata,
+                                     error);
 
     return (cm_status_t)rc;
 }

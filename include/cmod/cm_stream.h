@@ -36,10 +36,10 @@ typedef enum {
 /* Tool call delta (streaming) */
 typedef struct {
     uint32_t struct_size;
-    int index;                  /**< Tool call index (for parallel calls) */
-    cm_str_view_t id;           /**< Set on first chunk */
-    cm_str_view_t function_name;/**< Set on first chunk */
-    cm_str_view_t arguments_json;/**< Fragment; accumulated across chunks */
+    int index;                    /**< Tool call index (for parallel calls) */
+    cm_str_view_t id;             /**< Set on first chunk */
+    cm_str_view_t function_name;  /**< Set on first chunk */
+    cm_str_view_t arguments_json; /**< Fragment; accumulated across chunks */
 } cm_tool_call_delta_t;
 
 /* Complete tool call (emitted as CM_EVENT_TOOL_CALL_READY) */
@@ -54,21 +54,23 @@ typedef struct {
 typedef struct {
     cm_event_type_t type;
     union {
-        cm_str_view_t text;              /* CM_EVENT_TEXT_DELTA */
-        struct { cm_str_view_t text; cm_str_view_t signature; } thinking_delta;  /* CM_EVENT_THINKING_DELTA */
-        cm_tool_call_delta_t tool_call_delta;  /* CM_EVENT_TOOL_CALL_START/DELTA */
-        cm_tool_call_t tool_call;              /* CM_EVENT_TOOL_CALL_READY */
-        cm_usage_t usage;                /* CM_EVENT_USAGE */
-        struct { cm_finish_reason_t reason; } finish;  /* CM_EVENT_FINISH */
-        cm_error_t error;                /* CM_EVENT_ERROR */
+        cm_str_view_t text; /* CM_EVENT_TEXT_DELTA */
+        struct {
+            cm_str_view_t text;
+            cm_str_view_t signature;
+        } thinking_delta;                     /* CM_EVENT_THINKING_DELTA */
+        cm_tool_call_delta_t tool_call_delta; /* CM_EVENT_TOOL_CALL_START/DELTA */
+        cm_tool_call_t tool_call;             /* CM_EVENT_TOOL_CALL_READY */
+        cm_usage_t usage;                     /* CM_EVENT_USAGE */
+        struct {
+            cm_finish_reason_t reason;
+        } finish;         /* CM_EVENT_FINISH */
+        cm_error_t error; /* CM_EVENT_ERROR */
     } as;
 } cm_event_t;
 
 /* Stream action returned by callback */
-typedef enum {
-    CM_STREAM_CONTINUE,
-    CM_STREAM_STOP
-} cm_stream_action_t;
+typedef enum { CM_STREAM_CONTINUE, CM_STREAM_STOP } cm_stream_action_t;
 
 /* Callback type */
 typedef cm_stream_action_t (*cm_event_callback_fn)(const cm_event_t* event, void* userdata);
@@ -83,14 +85,12 @@ typedef cm_stream_action_t (*cm_event_callback_fn)(const cm_event_t* event, void
  * @param error Receives error details on failure.
  * @return CM_OK on success, CM_ERR_* on failure.
  */
-cm_status_t cm_chat_stream(
-    struct cm_client* client,
-    const cm_chat_request_t* req,
-    cm_cancel_token_t* cancel,
-    cm_event_callback_fn cb,
-    void* userdata,
-    cm_error_t* error
-);
+cm_status_t cm_chat_stream(struct cm_client* client,
+                           const cm_chat_request_t* req,
+                           cm_cancel_token_t* cancel,
+                           cm_event_callback_fn cb,
+                           void* userdata,
+                           cm_error_t* error);
 
 #ifdef __cplusplus
 }

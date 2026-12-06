@@ -7,7 +7,8 @@
 #include <assert.h>
 
 /* Simple test: compile-time check that provider types are compatible */
-int main(void) {
+int main(void)
+{
     cm_str_view_t model = CM_STR_LIT("gpt-4o-mini");
     assert(model.len == 11);
 

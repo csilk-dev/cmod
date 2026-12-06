@@ -31,13 +31,11 @@ cm_sse_parser_t* cm_sse_parser_create(void);
  * @param userdata User data for callback.
  * @return Number of bytes consumed, or -1 on error.
  */
-int cm_sse_parser_feed(
-    cm_sse_parser_t* parser,
-    const char* data,
-    size_t len,
-    cm_event_callback_fn callback,
-    void* userdata
-);
+int cm_sse_parser_feed(cm_sse_parser_t* parser,
+                       const char* data,
+                       size_t len,
+                       cm_event_callback_fn callback,
+                       void* userdata);
 
 /**
  * @brief Destroy the parser.

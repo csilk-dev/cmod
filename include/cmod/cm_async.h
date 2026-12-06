@@ -28,12 +28,10 @@ struct cm_client; /* forward */
  * @param error   Error details (valid on failure).
  * @param userdata User-provided context.
  */
-typedef void (*cm_async_chat_cb)(
-    cm_status_t status,
-    cm_chat_response_t* resp,
-    cm_error_t* error,
-    void* userdata
-);
+typedef void (*cm_async_chat_cb)(cm_status_t status,
+                                 cm_chat_response_t* resp,
+                                 cm_error_t* error,
+                                 void* userdata);
 
 /**
  * @brief Submit an async chat request (non-blocking).
@@ -48,13 +46,11 @@ typedef void (*cm_async_chat_cb)(
  * @param error    Receives error details on submission failure.
  * @return CM_OK if queued, CM_ERR_* on failure.
  */
-cm_status_t cm_chat_async(
-    struct cm_client* client,
-    const cm_chat_request_t* req,
-    cm_async_chat_cb cb,
-    void* userdata,
-    cm_error_t* error
-);
+cm_status_t cm_chat_async(struct cm_client* client,
+                          const cm_chat_request_t* req,
+                          cm_async_chat_cb cb,
+                          void* userdata,
+                          cm_error_t* error);
 
 /**
  * @brief Drive the event loop: process completed async transfers.

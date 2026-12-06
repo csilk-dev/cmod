@@ -40,9 +40,15 @@ typedef struct {
     uint32_t struct_size;
     cm_part_type_t type;
     union {
-        cm_str_view_t text;              /* TEXT, JSON */
-        struct { cm_str_view_t url; cm_str_view_t detail; } image_url;
-        struct { cm_str_view_t text; cm_str_view_t signature; } thinking;
+        cm_str_view_t text; /* TEXT, JSON */
+        struct {
+            cm_str_view_t url;
+            cm_str_view_t detail;
+        } image_url;
+        struct {
+            cm_str_view_t text;
+            cm_str_view_t signature;
+        } thinking;
     } as;
 } cm_content_part_t;
 
@@ -62,7 +68,7 @@ typedef struct cm_tool_t {
     cm_str_view_t description;
     cm_str_view_t parameters_json_schema;
     bool strict;
-    void* _storage;  /**< Internal: owned copies when set via cm_tool_set_* */
+    void* _storage; /**< Internal: owned copies when set via cm_tool_set_* */
 } cm_tool_t;
 
 /* Tool choice */
@@ -97,7 +103,7 @@ typedef struct {
     size_t tool_count;
     cm_tool_choice_type_t tool_choice;
     cm_generation_options_t options;
-    int stream;  /* 0 = sync, 1 = stream */
+    int stream; /* 0 = sync, 1 = stream */
 } cm_chat_request_t;
 
 /* Initializers */

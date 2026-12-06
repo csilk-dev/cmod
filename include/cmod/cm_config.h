@@ -22,28 +22,28 @@ extern "C" {
 typedef uint64_t cm_capability_bits_t;
 
 enum {
-    CM_CAP_CHAT         = 1ULL << 0,
-    CM_CAP_STREAM       = 1ULL << 1,
-    CM_CAP_TOOL_CALL    = 1ULL << 2,
-    CM_CAP_JSON_MODE    = 1ULL << 4,
-    CM_CAP_EMBEDDING    = 1ULL << 12,
+    CM_CAP_CHAT = 1ULL << 0,
+    CM_CAP_STREAM = 1ULL << 1,
+    CM_CAP_TOOL_CALL = 1ULL << 2,
+    CM_CAP_JSON_MODE = 1ULL << 4,
+    CM_CAP_EMBEDDING = 1ULL << 12,
 };
 
 /**
  * @brief Capability bitmask for a model.
  */
 typedef struct {
-    cm_capability_bits_t known;      /**< This capability is known */
-    cm_capability_bits_t supported;  /**< Subset: supported */
+    cm_capability_bits_t known;     /**< This capability is known */
+    cm_capability_bits_t supported; /**< Subset: supported */
 } cm_capabilities_t;
 
 /**
  * @brief Provider protocol type.
  */
 typedef enum {
-    CM_PROTOCOL_OPENAI_CHAT = 0,       /**< OpenAI Chat Completions API */
-    CM_PROTOCOL_ANTHROPIC_MESSAGES = 1,/**< Anthropic Messages API */
-    CM_PROTOCOL_GEMINI_GENERATE = 2,   /**< Google Gemini generateContent API */
+    CM_PROTOCOL_OPENAI_CHAT = 0,        /**< OpenAI Chat Completions API */
+    CM_PROTOCOL_ANTHROPIC_MESSAGES = 1, /**< Anthropic Messages API */
+    CM_PROTOCOL_GEMINI_GENERATE = 2,    /**< Google Gemini generateContent API */
 } cm_protocol_t;
 
 /**
@@ -51,14 +51,14 @@ typedef enum {
  */
 typedef struct {
     uint32_t struct_size;
-    cm_str_view_t id;           /**< Unique endpoint ID */
-    cm_str_view_t base_url;     /**< e.g. "https://api.openai.com/v1" */
-    cm_protocol_t protocol;     /**< Provider protocol */
-    cm_str_view_t api_key;      /**< API key (may be empty for local) */
-    cm_str_view_t api_version;  /**< Anthropic: "2023-06-01"; Gemini: "v1beta" */
-    int timeout_ms;             /**< Request timeout */
-    int connect_timeout_ms;     /**< Connection timeout */
-    bool verify_tls;            /**< Verify TLS certificate */
+    cm_str_view_t id;          /**< Unique endpoint ID */
+    cm_str_view_t base_url;    /**< e.g. "https://api.openai.com/v1" */
+    cm_protocol_t protocol;    /**< Provider protocol */
+    cm_str_view_t api_key;     /**< API key (may be empty for local) */
+    cm_str_view_t api_version; /**< Anthropic: "2023-06-01"; Gemini: "v1beta" */
+    int timeout_ms;            /**< Request timeout */
+    int connect_timeout_ms;    /**< Connection timeout */
+    bool verify_tls;           /**< Verify TLS certificate */
 } cm_endpoint_config_t;
 
 /**
@@ -66,9 +66,9 @@ typedef struct {
  */
 typedef struct {
     uint32_t struct_size;
-    cm_str_view_t id;               /**< SDK-internal model ID */
-    cm_str_view_t endpoint_id;      /**< References an endpoint */
-    cm_str_view_t remote_model;     /**< Actual model name at provider */
+    cm_str_view_t id;           /**< SDK-internal model ID */
+    cm_str_view_t endpoint_id;  /**< References an endpoint */
+    cm_str_view_t remote_model; /**< Actual model name at provider */
     cm_capabilities_t capabilities;
     int64_t context_window;
     int64_t max_output_tokens;

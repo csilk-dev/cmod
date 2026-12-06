@@ -28,11 +28,11 @@ typedef struct cm_client cm_client_t;
  * @brief Client configuration.
  */
 typedef struct {
-    uint32_t struct_size;       /**< Must equal sizeof(cm_client_config_t) */
-    void* allocator;            /**< Optional custom allocator (NULL = default) */
-    size_t max_idle_connections;/**< Default 16 */
-    int timeout_ms;             /**< Default 30000 */
-    int max_retries;            /**< Default 3 */
+    uint32_t struct_size;        /**< Must equal sizeof(cm_client_config_t) */
+    void* allocator;             /**< Optional custom allocator (NULL = default) */
+    size_t max_idle_connections; /**< Default 16 */
+    int timeout_ms;              /**< Default 30000 */
+    int max_retries;             /**< Default 3 */
 } cm_client_config_t;
 
 /**
@@ -56,11 +56,8 @@ cm_client_t* cm_client_create(const cm_client_config_t* cfg, cm_error_t* error);
  * @param error Receives error details on failure.
  * @return CM_OK on success, CM_ERR_* on failure.
  */
-cm_status_t cm_client_add_endpoint(
-    cm_client_t* client,
-    const cm_endpoint_config_t* cfg,
-    cm_error_t* error
-);
+cm_status_t
+cm_client_add_endpoint(cm_client_t* client, const cm_endpoint_config_t* cfg, cm_error_t* error);
 
 /**
  * @brief Register a model with the client (before cm_client_start).
@@ -69,11 +66,8 @@ cm_status_t cm_client_add_endpoint(
  * @param error Receives error details on failure.
  * @return CM_OK on success, CM_ERR_* on failure.
  */
-cm_status_t cm_client_add_model(
-    cm_client_t* client,
-    const cm_model_config_t* cfg,
-    cm_error_t* error
-);
+cm_status_t
+cm_client_add_model(cm_client_t* client, const cm_model_config_t* cfg, cm_error_t* error);
 
 /**
  * @brief Start the client (freeze endpoint/model registry).
@@ -98,13 +92,11 @@ void cm_client_destroy(cm_client_t* client);
  * @param error Receives error details on failure.
  * @return CM_OK on success, CM_ERR_* on failure.
  */
-cm_status_t cm_chat(
-    cm_client_t* client,
-    const cm_chat_request_t* req,
-    cm_cancel_token_t* cancel,
-    cm_chat_response_t** response,
-    cm_error_t* error
-);
+cm_status_t cm_chat(cm_client_t* client,
+                    const cm_chat_request_t* req,
+                    cm_cancel_token_t* cancel,
+                    cm_chat_response_t** response,
+                    cm_error_t* error);
 
 #ifdef __cplusplus
 }

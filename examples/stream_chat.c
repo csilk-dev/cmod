@@ -14,36 +14,37 @@
 #include <stdio.h>
 #include <string.h>
 
-static cm_stream_action_t on_event(const cm_event_t* ev, void* userdata) {
+static cm_stream_action_t on_event(const cm_event_t* ev, void* userdata)
+{
     (void)userdata;
     switch (ev->type) {
-        case CM_EVENT_START:
-            printf("[START]\n");
-            break;
-        case CM_EVENT_TEXT_DELTA:
-            printf("%.*s", (int)ev->as.text.len, ev->as.text.data);
-            fflush(stdout);
-            break;
-        case CM_EVENT_USAGE:
-            printf("\n[USAGE] prompt=%llu completion=%llu total=%llu\n",
-                   (unsigned long long)ev->as.usage.prompt_tokens,
-                   (unsigned long long)ev->as.usage.completion_tokens,
-                   (unsigned long long)ev->as.usage.total_tokens);
-            break;
-        case CM_EVENT_FINISH:
-            printf("\n[FINISH] reason=%d\n", ev->as.finish.reason);
-            break;
-        case CM_EVENT_ERROR:
-            fprintf(stderr, "[ERROR] code=%d http=%ld\n",
-                    ev->as.error.code, ev->as.error.http_status);
-            return CM_STREAM_STOP;
-        default:
-            break;
+    case CM_EVENT_START:
+        printf("[START]\n");
+        break;
+    case CM_EVENT_TEXT_DELTA:
+        printf("%.*s", (int)ev->as.text.len, ev->as.text.data);
+        fflush(stdout);
+        break;
+    case CM_EVENT_USAGE:
+        printf("\n[USAGE] prompt=%llu completion=%llu total=%llu\n",
+               (unsigned long long)ev->as.usage.prompt_tokens,
+               (unsigned long long)ev->as.usage.completion_tokens,
+               (unsigned long long)ev->as.usage.total_tokens);
+        break;
+    case CM_EVENT_FINISH:
+        printf("\n[FINISH] reason=%d\n", ev->as.finish.reason);
+        break;
+    case CM_EVENT_ERROR:
+        fprintf(stderr, "[ERROR] code=%d http=%ld\n", ev->as.error.code, ev->as.error.http_status);
+        return CM_STREAM_STOP;
+    default:
+        break;
     }
     return CM_STREAM_CONTINUE;
 }
 
-int main(void) {
+int main(void)
+{
     cm_error_t err = {0};
     cm_error_init(&err, NULL);
 
@@ -62,7 +63,8 @@ int main(void) {
     ep.base_url = CM_STR_LIT("https://api.openai.com/v1");
     ep.api_key = CM_STR_LIT(""); /* set your API key here */
 
-    if (cm_client_add_endpoint(client, &ep, &err) != CM_OK) goto fail;
+    if (cm_client_add_endpoint(client, &ep, &err) != CM_OK)
+        goto fail;
 
     cm_model_config_t model = {0};
     cm_model_config_init(&model);
@@ -71,8 +73,10 @@ int main(void) {
     model.remote_model = CM_STR_LIT("gpt-4o-mini");
     model.capabilities.supported = CM_CAP_CHAT | CM_CAP_STREAM;
 
-    if (cm_client_add_model(client, &model, &err) != CM_OK) goto fail;
-    if (cm_client_start(client, &err) != CM_OK) goto fail;
+    if (cm_client_add_model(client, &model, &err) != CM_OK)
+        goto fail;
+    if (cm_client_start(client, &err) != CM_OK)
+        goto fail;
 
     cm_message_t msg = {0};
     cm_message_init(&msg);

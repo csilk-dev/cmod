@@ -1,7 +1,8 @@
 #include "cmod/cm_config.h"
 #include <string.h>
 
-void cm_endpoint_config_init(cm_endpoint_config_t* cfg) {
+void cm_endpoint_config_init(cm_endpoint_config_t* cfg)
+{
     memset(cfg, 0, sizeof(*cfg));
     cfg->struct_size = sizeof(cm_endpoint_config_t);
     cfg->protocol = CM_PROTOCOL_OPENAI_CHAT;
@@ -10,7 +11,8 @@ void cm_endpoint_config_init(cm_endpoint_config_t* cfg) {
     cfg->verify_tls = true;
 }
 
-void cm_model_config_init(cm_model_config_t* cfg) {
+void cm_model_config_init(cm_model_config_t* cfg)
+{
     memset(cfg, 0, sizeof(*cfg));
     cfg->struct_size = sizeof(cm_model_config_t);
     cfg->context_window = 0; /* Unknown */

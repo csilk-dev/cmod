@@ -50,3 +50,7 @@ add_test(NAME test_embed COMMAND test_embed)
 add_executable(test_async test_async.c)
 target_link_libraries(test_async PRIVATE cmod)
 add_test(NAME test_async COMMAND test_async)
+
+add_executable(test_edge_cases test_edge_cases.c)
+target_link_libraries(test_edge_cases PRIVATE cmod)
+add_test(NAME test_edge_cases COMMAND test_edge_cases)

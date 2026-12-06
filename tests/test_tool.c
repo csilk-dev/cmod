@@ -3,7 +3,8 @@
 #include <assert.h>
 #include <string.h>
 
-int main(void) {
+int main(void)
+{
     /* --- cm_tool_init + cm_tool_set_* --- */
     cm_tool_t tool = {0};
     cm_tool_init(&tool);

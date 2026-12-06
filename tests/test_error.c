@@ -3,7 +3,8 @@
 #include <string.h>
 #include <assert.h>
 
-int main(void) {
+int main(void)
+{
     cm_error_t err = {0};
     cm_error_init(&err, NULL);
 

@@ -36,15 +36,13 @@ extern "C" {
  * @param error     Receives error details on failure.
  * @return CM_OK on success, CM_ERR_* on failure.
  */
-int openai_http_chat(
-    cm_http_client_t* http,
-    const char* base_url,
-    const char* api_key,
-    const cm_chat_request_t* req,
-    const char* remote_model,
-    cm_chat_response_t** resp,
-    cm_error_t* error
-);
+int openai_http_chat(cm_http_client_t* http,
+                     const char* base_url,
+                     const char* api_key,
+                     const cm_chat_request_t* req,
+                     const char* remote_model,
+                     cm_chat_response_t** resp,
+                     cm_error_t* error);
 
 /**
  * @brief OpenAI Chat Completions streaming adapter.
@@ -62,16 +60,14 @@ int openai_http_chat(
  * @param error     Receives error details on failure.
  * @return CM_OK on success, CM_ERR_* on failure.
  */
-int openai_http_chat_stream(
-    cm_http_client_t* http,
-    const char* base_url,
-    const char* api_key,
-    const cm_chat_request_t* req,
-    const char* remote_model,
-    cm_event_callback_fn cb,
-    void* userdata,
-    cm_error_t* error
-);
+int openai_http_chat_stream(cm_http_client_t* http,
+                            const char* base_url,
+                            const char* api_key,
+                            const cm_chat_request_t* req,
+                            const char* remote_model,
+                            cm_event_callback_fn cb,
+                            void* userdata,
+                            cm_error_t* error);
 
 /**
  * @brief Anthropic Messages API adapter (sync).
@@ -86,16 +82,14 @@ int openai_http_chat_stream(
  * @param error        Receives error details on failure.
  * @return CM_OK on success, CM_ERR_* on failure.
  */
-int anthropic_http_chat(
-    cm_http_client_t* http,
-    const char* base_url,
-    const char* api_key,
-    const char* api_version,
-    const cm_chat_request_t* req,
-    const char* remote_model,
-    cm_chat_response_t** resp,
-    cm_error_t* error
-);
+int anthropic_http_chat(cm_http_client_t* http,
+                        const char* base_url,
+                        const char* api_key,
+                        const char* api_version,
+                        const cm_chat_request_t* req,
+                        const char* remote_model,
+                        cm_chat_response_t** resp,
+                        cm_error_t* error);
 
 /**
  * @brief Google Gemini generateContent API adapter (sync).
@@ -109,15 +103,13 @@ int anthropic_http_chat(
  * @param error        Receives error details on failure.
  * @return CM_OK on success, CM_ERR_* on failure.
  */
-int gemini_http_chat(
-    cm_http_client_t* http,
-    const char* base_url,
-    const char* api_key,
-    const cm_chat_request_t* req,
-    const char* remote_model,
-    cm_chat_response_t** resp,
-    cm_error_t* error
-);
+int gemini_http_chat(cm_http_client_t* http,
+                     const char* base_url,
+                     const char* api_key,
+                     const cm_chat_request_t* req,
+                     const char* remote_model,
+                     cm_chat_response_t** resp,
+                     cm_error_t* error);
 
 #include "cmod/cm_embed.h"
 
@@ -130,29 +122,25 @@ char* cm_test_build_gemini_body(const cm_chat_request_t* req);
  * @brief OpenAI Embeddings adapter.
  * POST {base_url}/embeddings
  */
-int openai_http_embed(
-    cm_http_client_t* http,
-    const char* base_url,
-    const char* api_key,
-    const cm_embed_request_t* req,
-    const char* remote_model,
-    cm_embed_response_t** resp,
-    cm_error_t* error
-);
+int openai_http_embed(cm_http_client_t* http,
+                      const char* base_url,
+                      const char* api_key,
+                      const cm_embed_request_t* req,
+                      const char* remote_model,
+                      cm_embed_response_t** resp,
+                      cm_error_t* error);
 
 /**
  * @brief OpenAI-compatible Rerank adapter (Cohere-style).
  * POST {base_url}/rerank
  */
-int openai_http_rerank(
-    cm_http_client_t* http,
-    const char* base_url,
-    const char* api_key,
-    const cm_rerank_request_t* req,
-    const char* remote_model,
-    cm_rerank_response_t** resp,
-    cm_error_t* error
-);
+int openai_http_rerank(cm_http_client_t* http,
+                       const char* base_url,
+                       const char* api_key,
+                       const cm_rerank_request_t* req,
+                       const char* remote_model,
+                       cm_rerank_response_t** resp,
+                       cm_error_t* error);
 
 #ifdef __cplusplus
 }

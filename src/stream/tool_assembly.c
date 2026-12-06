@@ -21,9 +21,9 @@
 
 typedef struct {
     int active;
-    char* id;           /* owned */
-    char* name;         /* owned */
-    char* args;         /* owned, accumulated */
+    char* id;   /* owned */
+    char* name; /* owned */
+    char* args; /* owned, accumulated */
     size_t args_len;
     size_t args_cap;
 } tool_slot_t;
@@ -32,12 +32,15 @@ struct cm_tool_assembler {
     tool_slot_t slots[MAX_TOOL_CALLS];
 };
 
-cm_tool_assembler_t* cm_tool_assembler_create(void) {
+cm_tool_assembler_t* cm_tool_assembler_create(void)
+{
     return (cm_tool_assembler_t*)calloc(1, sizeof(cm_tool_assembler_t));
 }
 
-void cm_tool_assembler_destroy(cm_tool_assembler_t* a) {
-    if (!a) return;
+void cm_tool_assembler_destroy(cm_tool_assembler_t* a)
+{
+    if (!a)
+        return;
     for (int i = 0; i < MAX_TOOL_CALLS; ++i) {
         free(a->slots[i].id);
         free(a->slots[i].name);
@@ -46,27 +49,36 @@ void cm_tool_assembler_destroy(cm_tool_assembler_t* a) {
     free(a);
 }
 
-static tool_slot_t* get_slot(cm_tool_assembler_t* a, int index) {
-    if (index < 0 || index >= MAX_TOOL_CALLS) return NULL;
+static tool_slot_t* get_slot(cm_tool_assembler_t* a, int index)
+{
+    if (index < 0 || index >= MAX_TOOL_CALLS)
+        return NULL;
     return &a->slots[index];
 }
 
-static char* dup_view(cm_str_view_t v) {
-    if (!v.data || v.len == 0) return NULL;
+static char* dup_view(cm_str_view_t v)
+{
+    if (!v.data || v.len == 0)
+        return NULL;
     char* s = (char*)malloc(v.len + 1);
-    if (!s) return NULL;
+    if (!s)
+        return NULL;
     memcpy(s, v.data, v.len);
     s[v.len] = '\0';
     return s;
 }
 
-static int append_args(tool_slot_t* slot, cm_str_view_t frag) {
-    if (!frag.data || frag.len == 0) return 0;
+static int append_args(tool_slot_t* slot, cm_str_view_t frag)
+{
+    if (!frag.data || frag.len == 0)
+        return 0;
     if (slot->args_len + frag.len + 1 > slot->args_cap) {
         size_t new_cap = slot->args_cap ? slot->args_cap * 2 : 256;
-        while (new_cap < slot->args_len + frag.len + 1) new_cap *= 2;
+        while (new_cap < slot->args_len + frag.len + 1)
+            new_cap *= 2;
         char* tmp = (char*)realloc(slot->args, new_cap);
-        if (!tmp) return -1;
+        if (!tmp)
+            return -1;
         slot->args = tmp;
         slot->args_cap = new_cap;
     }
@@ -76,19 +88,28 @@ static int append_args(tool_slot_t* slot, cm_str_view_t frag) {
     return 0;
 }
 
-int cm_tool_assembler_feed(
-    cm_tool_assembler_t* a,
-    int index,
-    cm_str_view_t id,
-    cm_str_view_t name,
-    cm_str_view_t args_fragment,
-    cm_event_callback_fn cb,
-    void* userdata
-) {
+int cm_tool_assembler_feed(cm_tool_assembler_t* a,
+                           int index,
+                           cm_str_view_t id,
+                           cm_str_view_t name,
+                           cm_str_view_t args_fragment,
+                           cm_event_callback_fn cb,
+                           void* userdata)
+{
     tool_slot_t* slot = get_slot(a, index);
-    if (!slot) return -1;
+    if (!slot)
+        return -1;
 
     if (!slot->active) {
+        /* Free any stale data from a previous call on this slot */
+        free(slot->id);
+        slot->id = NULL;
+        free(slot->name);
+        slot->name = NULL;
+        free(slot->args);
+        slot->args = NULL;
+        slot->args_len = 0;
+        slot->args_cap = 0;
         slot->active = 1;
         slot->id = dup_view(id);
         slot->name = dup_view(name);
@@ -107,13 +128,16 @@ int cm_tool_assembler_feed(
         }
     } else {
         /* Update id/name if provided on later chunks */
-        if (id.data && id.len && !slot->id) slot->id = dup_view(id);
-        if (name.data && name.len && !slot->name) slot->name = dup_view(name);
+        if (id.data && id.len && !slot->id)
+            slot->id = dup_view(id);
+        if (name.data && name.len && !slot->name)
+            slot->name = dup_view(name);
     }
 
     /* Append arguments fragment and emit DELTA */
     if (args_fragment.data && args_fragment.len > 0) {
-        if (append_args(slot, args_fragment) < 0) return -1;
+        if (append_args(slot, args_fragment) < 0)
+            return -1;
         if (cb) {
             cm_event_t ev = {0};
             ev.type = CM_EVENT_TOOL_CALL_DELTA;
@@ -127,10 +151,12 @@ int cm_tool_assembler_feed(
     return 0;
 }
 
-int cm_tool_assembler_flush(cm_tool_assembler_t* a, cm_event_callback_fn cb, void* userdata) {
+int cm_tool_assembler_flush(cm_tool_assembler_t* a, cm_event_callback_fn cb, void* userdata)
+{
     for (int i = 0; i < MAX_TOOL_CALLS; ++i) {
         tool_slot_t* slot = &a->slots[i];
-        if (!slot->active) continue;
+        if (!slot->active)
+            continue;
         if (cb) {
             cm_event_t ev = {0};
             ev.type = CM_EVENT_TOOL_CALL_READY;
@@ -143,6 +169,8 @@ int cm_tool_assembler_flush(cm_tool_assembler_t* a, cm_event_callback_fn cb, voi
             ev.as.tool_call.arguments_json.len = slot->args_len;
             cb(&ev, userdata);
         }
+        /* Keep accumulated data for potential inspection, but mark inactive.
+           Data is freed on next feed() to this slot or on destroy(). */
         slot->active = 0;
     }
     return 0;

@@ -6,17 +6,19 @@
 static int g_cb_count = 0;
 static cm_status_t g_last_status = CM_ERR_UNKNOWN;
 
-static void on_done(cm_status_t status, cm_chat_response_t* resp,
-                    cm_error_t* error, void* userdata) {
+static void on_done(cm_status_t status, cm_chat_response_t* resp, cm_error_t* error, void* userdata)
+{
     (void)error;
     int* counter = (int*)userdata;
     (*counter)++;
     g_cb_count++;
     g_last_status = status;
-    if (resp) cm_chat_response_destroy(resp);
+    if (resp)
+        cm_chat_response_destroy(resp);
 }
 
-int main(void) {
+int main(void)
+{
     cm_error_t err = {0};
     cm_error_init(&err, NULL);
 

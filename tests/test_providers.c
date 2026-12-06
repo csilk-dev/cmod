@@ -6,8 +6,9 @@
 #include <stdlib.h>
 
 /* Build a simple request with one user message + one tool */
-static void make_req(cm_chat_request_t* req, cm_message_t* msg, cm_content_part_t* part,
-                     cm_tool_t* tool) {
+static void
+make_req(cm_chat_request_t* req, cm_message_t* msg, cm_content_part_t* part, cm_tool_t* tool)
+{
     cm_message_init(msg);
     msg->role = CM_ROLE_USER;
     cm_content_part_init(part);
@@ -19,7 +20,8 @@ static void make_req(cm_chat_request_t* req, cm_message_t* msg, cm_content_part_
     cm_tool_init(tool);
     cm_tool_set_name(tool, "get_weather");
     cm_tool_set_description(tool, "Get weather for a city");
-    cm_tool_set_schema(tool, "{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}}}");
+    cm_tool_set_schema(tool,
+                       "{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}}}");
 
     cm_chat_request_init(req);
     req->model_id = CM_STR_LIT("test-model");
@@ -32,7 +34,8 @@ static void make_req(cm_chat_request_t* req, cm_message_t* msg, cm_content_part_
     req->options.temperature = 0.5;
 }
 
-int main(void) {
+int main(void)
+{
     cm_message_t msg;
     cm_content_part_t part;
     cm_tool_t tool;
@@ -54,8 +57,10 @@ int main(void) {
     {
         int depth = 0;
         for (char* p = body; *p; ++p) {
-            if (*p == '{') depth++;
-            else if (*p == '}') depth--;
+            if (*p == '{')
+                depth++;
+            else if (*p == '}')
+                depth--;
         }
         assert(depth == 0);
     }
@@ -99,7 +104,7 @@ int main(void) {
         user_msg.parts = &user_part;
         user_msg.part_count = 1;
 
-        cm_message_t msgs[2] = { sys_msg, user_msg };
+        cm_message_t msgs[2] = {sys_msg, user_msg};
         cm_chat_request_t r2 = {0};
         cm_chat_request_init(&r2);
         r2.model_id = CM_STR_LIT("claude");
@@ -143,7 +148,7 @@ int main(void) {
         user_msg.parts = &user_part;
         user_msg.part_count = 1;
 
-        cm_message_t msgs[2] = { sys_msg, user_msg };
+        cm_message_t msgs[2] = {sys_msg, user_msg};
         cm_chat_request_t r2 = {0};
         cm_chat_request_init(&r2);
         r2.model_id = CM_STR_LIT("gemini");
@@ -152,7 +157,8 @@ int main(void) {
 
         body = cm_test_build_gemini_body(&r2);
         assert(body != NULL);
-        assert(strstr(body, "\"systemInstruction\":{\"parts\":[{\"text\":\"Be brief.\"}]}") != NULL);
+        assert(strstr(body, "\"systemInstruction\":{\"parts\":[{\"text\":\"Be brief.\"}]}") !=
+               NULL);
         free(body);
     }
 
@@ -166,17 +172,12 @@ int main(void) {
         assert(client);
 
         /* Register three endpoints with different protocols */
-        const char* urls[] = {
-            "http://127.0.0.1:1/openai",
-            "http://127.0.0.1:1/anthropic",
-            "http://127.0.0.1:1/gemini"
-        };
+        const char* urls[] = {"http://127.0.0.1:1/openai",
+                              "http://127.0.0.1:1/anthropic",
+                              "http://127.0.0.1:1/gemini"};
         const cm_protocol_t protos[] = {
-            CM_PROTOCOL_OPENAI_CHAT,
-            CM_PROTOCOL_ANTHROPIC_MESSAGES,
-            CM_PROTOCOL_GEMINI_GENERATE
-        };
-        const char* ep_ids[] = { "ep-openai", "ep-anthropic", "ep-gemini" };
+            CM_PROTOCOL_OPENAI_CHAT, CM_PROTOCOL_ANTHROPIC_MESSAGES, CM_PROTOCOL_GEMINI_GENERATE};
+        const char* ep_ids[] = {"ep-openai", "ep-anthropic", "ep-gemini"};
         for (int i = 0; i < 3; ++i) {
             cm_endpoint_config_t ep = {0};
             cm_endpoint_config_init(&ep);

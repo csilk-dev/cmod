@@ -1,0 +1,41 @@
+name: CI
+on: [push, pull_request]
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        sanitizer: [none, asan]
+        build-type: [Debug, Release]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libcurl4-openssl-dev cmake build-essential clang-format cppcheck
+
+      - name: Configure
+        run: |
+          SANFLAGS=""
+          if [ "${{ matrix.sanitizer }}" = "asan" ]; then SANFLAGS="-DUSE_ASAN=ON"; fi
+          cmake -B build -DCMAKE_BUILD_TYPE=${{ matrix.build-type }} $SANFLAGS
+
+      - name: Build
+        run: cmake --build build -j$(nproc)
+
+      - name: Format check
+        run: cmake --build build --target check-format
+
+      - name: Static analysis
+        run: |
+          cppcheck --enable=warning,portability --std=c11 --language=c \
+            -I include -I third_party/yyjson --suppress=missingIncludeSystem \
+            --error-exitcode=1 src/
+
+      - name: Test
+        env:
+          ASAN_OPTIONS: detect_leaks=1:symbolize=1
+        run: ctest --test-dir build --output-on-failure -j$(nproc)
