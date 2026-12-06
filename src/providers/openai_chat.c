@@ -16,6 +16,7 @@
 #include "cmod/cm_sse_parser.h"
 #include "../stream/tool_assembly.h"
 #include "json_writer.h"
+#include "provider_util.h"
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
@@ -23,71 +24,9 @@
 #define OPENAI_CHAT_PATH "/chat/completions"
 
 /* Find the start of a JSON string value after a key like "content":" */
-static const char* find_json_string_value(const char* json, const char* key)
-{
-    const char* p = strstr(json, key);
-    if (!p)
-        return NULL;
-    p += strlen(key);
-    /* Skip whitespace and colon */
-    while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r')
-        p++;
-    if (*p != ':')
-        return NULL;
-    p++;
-    while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r')
-        p++;
-    if (*p != '"')
-        return NULL;
-    p++; /* skip opening quote */
-    return p;
-}
 
 /* Copy a JSON string value (until unescaped quote) into out buffer.
    Returns length, or -1 on truncation. */
-static int copy_json_string(const char* p, char* out, size_t out_size)
-{
-    size_t pos = 0;
-    while (*p && *p != '"' && pos + 1 < out_size) {
-        if (*p == '\\' && *(p + 1)) {
-            p++; /* skip backslash */
-            switch (*p) {
-            case '"':
-                out[pos++] = '"';
-                break;
-            case '\\':
-                out[pos++] = '\\';
-                break;
-            case '/':
-                out[pos++] = '/';
-                break;
-            case 'b':
-                out[pos++] = '\b';
-                break;
-            case 'f':
-                out[pos++] = '\f';
-                break;
-            case 'n':
-                out[pos++] = '\n';
-                break;
-            case 'r':
-                out[pos++] = '\r';
-                break;
-            case 't':
-                out[pos++] = '\t';
-                break;
-            default:
-                out[pos++] = *p;
-                break;
-            }
-        } else {
-            out[pos++] = *p;
-        }
-        p++;
-    }
-    out[pos] = '\0';
-    return *p == '"' ? (int)pos : -1;
-}
 
 /* Helper to build JSON body manually. */
 /* ============================================================================
@@ -425,31 +364,8 @@ char* cm_test_build_openai_body(const cm_chat_request_t* req)
 
 /* Extract a JSON string field value (after "key":") into out.
    Returns length, -1 if not found or truncated. */
-static int extract_json_str(const char* json, const char* key, char* out, size_t out_size)
-{
-    const char* p = find_json_string_value(json, key);
-    if (!p)
-        return -1;
-    return copy_json_string(p, out, out_size);
-}
 
 /* Extract a numeric field (after "key":) as long long. Returns 1 if found. */
-static int extract_json_num(const char* json, const char* key, long long* out)
-{
-    const char* p = strstr(json, key);
-    if (!p)
-        return 0;
-    p += strlen(key);
-    while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r')
-        p++;
-    if (*p != ':')
-        return 0;
-    p++;
-    while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r')
-        p++;
-    *out = atoll(p);
-    return 1;
-}
 
 /* Forward declarations */
 static void parse_sse_data_ex(const char* data,
@@ -458,149 +374,106 @@ static void parse_sse_data_ex(const char* data,
                               void* userdata,
                               cm_tool_assembler_t* asm);
 
-/* Parse tool_calls array from an OpenAI SSE delta. Feeds the assembler. */
-static void parse_tool_calls(const char* json,
-                             cm_tool_assembler_t* asm,
-                             cm_event_callback_fn cb,
-                             void* userdata)
-{
-    const char* tc = strstr(json, "\"tool_calls\"");
-    if (!tc)
-        return;
-
-    /* Iterate over each tool_call object in the array */
-    const char* p = strchr(tc, '[');
-    if (!p)
-        return;
-    p++;
-
-    while (*p && *p != ']') {
-        if (*p != '{') {
-            p++;
-            continue;
-        }
-
-        /* Find the matching close brace of this tool_call object */
-        int depth = 1;
-        const char* start = p + 1;
-        p++;
-        while (*p && depth > 0) {
-            if (*p == '{')
-                depth++;
-            else if (*p == '}')
-                depth--;
-            if (depth > 0)
-                p++;
-        }
-        size_t obj_len = (size_t)(p - start);
-
-        /* Make a NUL-terminated copy of this tool_call object */
-        char* obj = (char*)malloc(obj_len + 1);
-        if (!obj)
-            return;
-        memcpy(obj, start, obj_len);
-        obj[obj_len] = '\0';
-
-        /* Extract index */
-        long long idx = 0;
-        extract_json_num(obj, "\"index\"", &idx);
-
-        /* Extract id, name, arguments */
-        char id[128] = {0}, name[256] = {0}, args[4096] = {0};
-        int has_id = extract_json_str(obj, "\"id\"", id, sizeof(id)) > 0;
-        int has_name = extract_json_str(obj, "\"name\"", name, sizeof(name)) > 0;
-        int has_args = extract_json_str(obj, "\"arguments\"", args, sizeof(args)) > 0;
-
-        cm_str_view_t id_v = has_id ? cm_str_from_cstr(id) : (cm_str_view_t){0};
-        cm_str_view_t name_v = has_name ? cm_str_from_cstr(name) : (cm_str_view_t){0};
-        cm_str_view_t args_v = has_args ? cm_str_from_cstr(args) : (cm_str_view_t){0};
-
-        if (asm) {
-            cm_tool_assembler_feed(asm, (int)idx, id_v, name_v, args_v, cb, userdata);
-        }
-
-        free(obj);
-        p++; /* skip closing } */
-    }
-}
-
-/* Parse one SSE data payload (OpenAI chat completion chunk) and emit events. */
-static void parse_sse_data_ex(
-    const char* data, size_t len, cm_event_callback_fn cb, void* userdata, cm_tool_assembler_t* asm)
+/* Parse one OpenAI SSE data payload (chat.completion chunk) with yyjson.
+ * Official chunk schema (platform.openai.com/docs/api-reference/chat/streaming):
+ * {"id","choices":[{"index","delta":{"role","content","tool_calls":[{"index","id",
+ *   "type","function":{"name","arguments"}}]},"finish_reason":null}],"usage":{...}}
+ */
+static void parse_sse_data_ex(const char* data,
+                              size_t len,
+                              cm_event_callback_fn cb,
+                              void* userdata,
+                              cm_tool_assembler_t* asm)
 {
     if (!data || len == 0)
         return;
     if (len == 6 && memcmp(data, "[DONE]", 6) == 0)
         return;
 
-    /* Make a NUL-terminated copy for strstr-based parsing */
-    char* json = (char*)malloc(len + 1);
-    if (!json)
+    yyjson_doc* doc = cm_json_parse(data, len);
+    if (!doc)
         return;
-    memcpy(json, data, len);
-    json[len] = '\0';
+    yyjson_val* root = yyjson_doc_get_root(doc);
 
-    /* Extract delta content */
-    const char* delta = strstr(json, "\"delta\"");
-    if (delta) {
-        char content[4096];
-        if (extract_json_str(delta, "\"content\"", content, sizeof(content)) > 0) {
-            cm_event_t ev = {0};
-            ev.type = CM_EVENT_TEXT_DELTA;
-            ev.as.text.data = content;
-            ev.as.text.len = strlen(content);
-            if (cb)
+    yyjson_val* choices = cm_jget(root, "choices");
+    if (cm_jis_arr(choices)) {
+        size_t idx, max;
+        yyjson_val* ch;
+        yyjson_arr_foreach(choices, idx, max, ch) {
+            yyjson_val* delta = cm_jget(ch, "delta");
+            if (cm_jis_obj(delta)) {
+                /* content -> TEXT_DELTA */
+                yyjson_val* content = cm_jget(delta, "content");
+                if (cm_jis_str(content) && cb) {
+                    cm_event_t ev = {0};
+                    ev.type = CM_EVENT_TEXT_DELTA;
+                    ev.as.text.data = yyjson_get_str(content);
+                    ev.as.text.len = yyjson_get_len(content);
+                    cb(&ev, userdata);
+                }
+                /* tool_calls[] -> assembler */
+                yyjson_val* tcs = cm_jget(delta, "tool_calls");
+                if (cm_jis_arr(tcs) && asm) {
+                    size_t ti, tmax;
+                    yyjson_val* tc;
+                    yyjson_arr_foreach(tcs, ti, tmax, tc) {
+                        cm_str_view_t id = {0}, name = {0}, args = {0};
+                        id.data = cm_jstr(cm_jget(tc, "id"));
+                        id.len = cm_jlen(cm_jget(tc, "id"));
+                        yyjson_val* fn = cm_jget(tc, "function");
+                        if (cm_jis_obj(fn)) {
+                            name.data = cm_jstr(cm_jget(fn, "name"));
+                            name.len = cm_jlen(cm_jget(fn, "name"));
+                            args.data = cm_jstr(cm_jget(fn, "arguments"));
+                            args.len = cm_jlen(cm_jget(fn, "arguments"));
+                        }
+                        int tindex = (int)cm_jint(cm_jget(tc, "index"));
+                        cm_tool_assembler_feed(asm, tindex, id, name, args, cb, userdata);
+                    }
+                }
+            }
+            /* finish_reason */
+            const char* fr = cm_jstr(cm_jget(ch, "finish_reason"));
+            if (fr && cb) {
+                if (asm && strcmp(fr, "tool_calls") == 0)
+                    cm_tool_assembler_flush(asm, cb, userdata);
+                cm_event_t ev = {0};
+                ev.type = CM_EVENT_FINISH;
+                if (strcmp(fr, "stop") == 0)
+                    ev.as.finish.reason = CM_FINISH_STOP;
+                else if (strcmp(fr, "length") == 0)
+                    ev.as.finish.reason = CM_FINISH_LENGTH;
+                else if (strcmp(fr, "tool_calls") == 0)
+                    ev.as.finish.reason = CM_FINISH_TOOL_CALLS;
+                else if (strcmp(fr, "content_filter") == 0)
+                    ev.as.finish.reason = CM_FINISH_CONTENT_FILTER;
+                else
+                    ev.as.finish.reason = CM_FINISH_UNKNOWN;
                 cb(&ev, userdata);
+            }
         }
-
-        /* Tool calls */
-        parse_tool_calls(delta, asm, cb, userdata);
     }
 
-    /* Extract finish_reason */
-    char finish[64];
-    if (extract_json_str(json, "\"finish_reason\"", finish, sizeof(finish)) > 0) {
-        /* Flush tool calls before emitting FINISH */
-        if (asm && strcmp(finish, "tool_calls") == 0) {
-            cm_tool_assembler_flush(asm, cb, userdata);
-        }
-        cm_event_t ev = {0};
-        ev.type = CM_EVENT_FINISH;
-        if (strcmp(finish, "stop") == 0)
-            ev.as.finish.reason = CM_FINISH_STOP;
-        else if (strcmp(finish, "length") == 0)
-            ev.as.finish.reason = CM_FINISH_LENGTH;
-        else if (strcmp(finish, "tool_calls") == 0)
-            ev.as.finish.reason = CM_FINISH_TOOL_CALL;
-        else if (strcmp(finish, "content_filter") == 0)
-            ev.as.finish.reason = CM_FINISH_CONTENT_FILTER;
-        else
-            ev.as.finish.reason = CM_FINISH_UNKNOWN;
-        if (cb)
-            cb(&ev, userdata);
-    }
-
-    /* Extract usage */
-    const char* usage = strstr(json, "\"usage\"");
-    if (usage) {
-        long long pt = 0, ct = 0, tt = 0;
-        extract_json_num(usage, "\"prompt_tokens\"", &pt);
-        extract_json_num(usage, "\"completion_tokens\"", &ct);
-        extract_json_num(usage, "\"total_tokens\"", &tt);
+    /* usage (final chunk with stream_options.include_usage) */
+    yyjson_val* usage = cm_jget(root, "usage");
+    if (cm_jis_obj(usage) && cb) {
+        uint64_t pt = (uint64_t)cm_juint(cm_jget(usage, "prompt_tokens"));
+        uint64_t ct = (uint64_t)cm_juint(cm_jget(usage, "completion_tokens"));
+        uint64_t tt = (uint64_t)cm_juint(cm_jget(usage, "total_tokens"));
         if (pt || ct || tt) {
             cm_event_t ev = {0};
             ev.type = CM_EVENT_USAGE;
-            ev.as.usage.prompt_tokens = (uint64_t)pt;
-            ev.as.usage.completion_tokens = (uint64_t)ct;
-            ev.as.usage.total_tokens = (uint64_t)tt;
+            ev.as.usage.prompt_tokens = pt;
+            ev.as.usage.completion_tokens = ct;
+            ev.as.usage.total_tokens = tt;
             ev.as.usage.available = true;
-            if (cb)
-                cb(&ev, userdata);
+            cb(&ev, userdata);
         }
     }
 
-    free(json);
+    yyjson_doc_free(doc);
 }
+
 
 int openai_http_chat(cm_http_client_t* http,
                      const char* base_url,
@@ -661,20 +534,34 @@ int openai_http_chat(cm_http_client_t* http,
         if (error) {
             error->code = CM_ERR_HTTP;
             error->http_status = http_resp.status_code;
-            const char* ep = find_json_string_value(http_resp.body, "\"message\"");
-            if (ep) {
-                static _Thread_local char err_buf[512];
-                if (copy_json_string(ep, err_buf, sizeof(err_buf)) >= 0) {
+            yyjson_doc* edoc = cm_json_parse(http_resp.body, strlen(http_resp.body));
+            if (edoc) {
+                yyjson_val* emsg = cm_jget(cm_jget(yyjson_doc_get_root(edoc), "error"),
+                                           "message");
+                const char* ms = cm_jstr(emsg);
+                if (ms) {
+                    static _Thread_local char err_buf[512];
+                    size_t n = cm_jlen(emsg);
+                    if (n >= sizeof(err_buf))
+                        n = sizeof(err_buf) - 1;
+                    memcpy(err_buf, ms, n);
+                    err_buf[n] = '\0';
                     error->message.data = err_buf;
-                    error->message.len = strlen(err_buf);
+                    error->message.len = n;
                 }
+                yyjson_doc_free(edoc);
             }
         }
         cm_http_response_free(&http_resp);
         return CM_ERR_HTTP;
     }
 
-    /* Manual JSON decode of the response body */
+    /* Decode the response body with yyjson.
+     * Official schema (platform.openai.com/docs/api-reference/chat/object):
+     * {"id","object","created","model",
+     *  "choices":[{"index","message":{"role","content","tool_calls"},
+     *              "finish_reason"}],
+     *  "usage":{"prompt_tokens","completion_tokens","total_tokens"}} */
     const char* body = http_resp.body;
 
     cm_chat_response_t* r = (cm_chat_response_t*)calloc(1, sizeof(*r));
@@ -685,222 +572,107 @@ int openai_http_chat(cm_http_client_t* http,
         return CM_ERR_NOMEM;
     }
 
-    /* id */
-    const char* p = find_json_string_value(body, "\"id\"");
-    if (p) {
-        char tmp[256];
-        if (copy_json_string(p, tmp, sizeof(tmp)) >= 0) {
-            r->id = strdup(tmp);
+    yyjson_doc* doc = cm_json_parse(body, strlen(body));
+    if (doc) {
+        yyjson_val* root = yyjson_doc_get_root(doc);
+
+        r->id = cm_jdup_str(cm_jget(root, "id"));
+        r->model = cm_jdup_str(cm_jget(root, "model"));
+        r->created = (int)cm_jint(cm_jget(root, "created"));
+        {
+            char* obj = cm_jdup_str(cm_jget(root, "object"));
+            r->object = obj;
         }
-    }
 
-    /* model */
-    p = find_json_string_value(body, "\"model\"");
-    if (p) {
-        char tmp[256];
-        if (copy_json_string(p, tmp, sizeof(tmp)) >= 0) {
-            r->model = strdup(tmp);
-        }
-    }
+        /* choices[] */
+        yyjson_val* choices = cm_jget(root, "choices");
+        if (cm_jis_arr(choices)) {
+            size_t n = yyjson_arr_size(choices);
+            r->choices = (cm_message_t*)calloc(n ? n : 1, sizeof(cm_message_t));
+            r->choices_count = n;
+            size_t idx, max;
+            yyjson_val* ch;
+            yyjson_arr_foreach(choices, idx, max, ch) {
+                cm_message_t* cm = &r->choices[idx];
+                cm->struct_size = sizeof(cm_message_t);
+                cm->role = CM_ROLE_ASSISTANT;
 
-    /* created */
-    const char* cp = strstr(body, "\"created\"");
-    if (cp) {
-        cp += strlen("\"created\"");
-        while (*cp == ' ' || *cp == '\t' || *cp == '\n' || *cp == '\r')
-            cp++;
-        if (*cp == ':')
-            cp++;
-        while (*cp == ' ' || *cp == '\t' || *cp == '\n' || *cp == '\r')
-            cp++;
-        r->created = (int)strtoll(cp, NULL, 10);
-    }
-
-    /* choices */
-    const char* choices = strstr(body, "\"choices\"");
-    if (choices) {
-        choices = strchr(choices, '[');
-        if (choices) {
-            size_t nn = 0;
-            const char* q = choices;
-            while (*q) {
-                if (*q == '{')
-                    nn++;
-                if (*q == ']')
-                    break;
-                q++;
-            }
-            r->choices = (cm_message_t*)calloc(nn, sizeof(cm_message_t));
-            r->choices_count = nn;
-
-            q = choices;
-            size_t ci = 0;
-            while (*q && ci < nn) {
-                if (*q == '{') {
-                    /* Find message object */
-                    const char* msg = strstr(q, "\"message\"");
-                    if (msg) {
-                        msg = strchr(msg, '{');
-                        if (msg) {
-                            cm_message_t* cm = &r->choices[ci];
-                            cm->struct_size = sizeof(cm_message_t);
-                            cm->role = CM_ROLE_ASSISTANT;
-
-                            const char* content_p = find_json_string_value(msg, "\"content\"");
-                            if (content_p) {
-                                char tmp[4096];
-                                if (copy_json_string(content_p, tmp, sizeof(tmp)) >= 0) {
-                                    cm_content_part_t* part =
-                                        (cm_content_part_t*)calloc(1, sizeof(cm_content_part_t));
-                                    if (part) {
-                                        part->struct_size = sizeof(cm_content_part_t);
-                                        part->type = CM_PART_TEXT;
-                                        part->as.text.data = strdup(tmp);
-                                        part->as.text.len = strlen(tmp);
-                                        cm->parts = part;
-                                        cm->part_count = 1;
-                                    }
-                                }
+                yyjson_val* msg = cm_jget(ch, "message");
+                if (cm_jis_obj(msg)) {
+                    yyjson_val* content = cm_jget(msg, "content");
+                    if (cm_jis_str(content)) {
+                        cm_content_part_t* part =
+                            (cm_content_part_t*)calloc(1, sizeof(cm_content_part_t));
+                        if (part) {
+                            part->struct_size = sizeof(cm_content_part_t);
+                            part->type = CM_PART_TEXT;
+                            part->as.text.data = cm_jdup_str(content);
+                            part->as.text.len = cm_jlen(content);
+                            cm->parts = part;
+                            cm->part_count = 1;
+                        }
+                    }
+                    /* tool_calls[]: [{"id","type","function":{"name","arguments"}}] */
+                    yyjson_val* tcs = cm_jget(msg, "tool_calls");
+                    if (cm_jis_arr(tcs) && yyjson_arr_size(tcs) > 0) {
+                        size_t nt = yyjson_arr_size(tcs);
+                        cm_tool_call_ref_t* arr = (cm_tool_call_ref_t*)calloc(
+                            nt, sizeof(cm_tool_call_ref_t));
+                        cm->tool_calls = arr;
+                        cm->tool_call_count = nt;
+                        size_t ti, tmax;
+                        yyjson_val* tc;
+                        yyjson_arr_foreach(tcs, ti, tmax, tc) {
+                            cm_tool_call_ref_t* t = &arr[ti];
+                            t->struct_size = sizeof(cm_tool_call_ref_t);
+                            t->id.data = cm_jdup_str(cm_jget(tc, "id"));
+                            t->id.len = cm_jlen(cm_jget(tc, "id"));
+                            {
+                                static const char fn[] = "function";
+                                t->type.data = fn;
+                                t->type.len = 8;
                             }
-
-                            /* finish_reason of this choice (official response field) */
-                            const char* fr = find_json_string_value(q, "\"finish_reason\"");
-                            if (fr) {
-                                char tmp[64];
-                                if (copy_json_string(fr, tmp, sizeof(tmp)) >= 0) {
-                                    if (strcmp(tmp, "tool_calls") == 0)
-                                        r->finish_reason = CM_FINISH_TOOL_CALLS;
-                                    else if (strcmp(tmp, "length") == 0)
-                                        r->finish_reason = CM_FINISH_LENGTH;
-                                    else if (strcmp(tmp, "content_filter") == 0)
-                                        r->finish_reason = CM_FINISH_CONTENT_FILTER;
-                                    else
-                                        r->finish_reason = CM_FINISH_STOP;
-                                }
+                            yyjson_val* fn = cm_jget(tc, "function");
+                            if (cm_jis_obj(fn)) {
+                                t->function_name.data = cm_jdup_str(cm_jget(fn, "name"));
+                                t->function_name.len = cm_jlen(cm_jget(fn, "name"));
+                                t->arguments_json.data = cm_jdup_str(cm_jget(fn, "arguments"));
+                                t->arguments_json.len = cm_jlen(cm_jget(fn, "arguments"));
                             }
-
-                            /* tool_calls:
-                             * [{"id","type":"function","function":{"name","arguments"}}] */
-                            const char* tcs = strstr(msg, "\"tool_calls\"");
-                            if (tcs && tcs < q + 65536) {
-                                tcs = strchr(tcs, '[');
-                                if (tcs) {
-                                    size_t nt = 0;
-                                    const char* tp = tcs;
-                                    while (*tp && *tp != ']') {
-                                        if (*tp == '{')
-                                            nt++;
-                                        tp++;
-                                    }
-                                    if (nt > 0) {
-                                        cm_tool_call_ref_t* tcs_arr = (cm_tool_call_ref_t*)calloc(
-                                            nt, sizeof(cm_tool_call_ref_t));
-                                        cm->tool_calls = tcs_arr;
-                                        cm->tool_call_count = nt;
-                                        tp = tcs;
-                                        size_t ti = 0;
-                                        while (*tp && *tp != ']' && ti < nt) {
-                                            if (*tp == '{') {
-                                                cm_tool_call_ref_t* tc = &tcs_arr[ti];
-                                                tc->struct_size = sizeof(cm_tool_call_ref_t);
-                                                {
-                                                    static const char fn_type[] = "function";
-                                                    tc->type.data = fn_type;
-                                                    tc->type.len = 8;
-                                                }
-                                                const char* idp =
-                                                    find_json_string_value(tp, "\"id\"");
-                                                if (idp) {
-                                                    char tmp[256];
-                                                    if (copy_json_string(idp, tmp, sizeof(tmp)) >=
-                                                        0) {
-                                                        tc->id.data = strdup(tmp);
-                                                        tc->id.len = strlen(tmp);
-                                                    }
-                                                }
-                                                const char* fn = strstr(tp, "\"function\"");
-                                                if (fn) {
-                                                    const char* np =
-                                                        find_json_string_value(fn, "\"name\"");
-                                                    if (np) {
-                                                        char tmp[256];
-                                                        if (copy_json_string(
-                                                                np, tmp, sizeof(tmp)) >= 0) {
-                                                            tc->function_name.data = strdup(tmp);
-                                                            tc->function_name.len = strlen(tmp);
-                                                        }
-                                                    }
-                                                    const char* ap =
-                                                        find_json_string_value(fn, "\"arguments\"");
-                                                    if (ap) {
-                                                        char tmp[8192];
-                                                        if (copy_json_string(
-                                                                ap, tmp, sizeof(tmp)) >= 0) {
-                                                            tc->arguments_json.data = strdup(tmp);
-                                                            tc->arguments_json.len = strlen(tmp);
-                                                        }
-                                                    }
-                                                }
-                                                ti++;
-                                                /* skip to next '{' */
-                                                while (*tp && *tp != '{')
-                                                    tp++;
-                                                continue;
-                                            }
-                                            tp++;
-                                        }
-                                    }
-                                }
-                            }
-                            ci++;
                         }
                     }
                 }
-                q++;
+
+                /* finish_reason per choice -> response-level finish_reason */
+                yyjson_val* fr = cm_jget(ch, "finish_reason");
+                const char* frs = cm_jstr(fr);
+                if (frs) {
+                    if (strcmp(frs, "tool_calls") == 0)
+                        r->finish_reason = CM_FINISH_TOOL_CALLS;
+                    else if (strcmp(frs, "length") == 0)
+                        r->finish_reason = CM_FINISH_LENGTH;
+                    else if (strcmp(frs, "content_filter") == 0)
+                        r->finish_reason = CM_FINISH_CONTENT_FILTER;
+                    else
+                        r->finish_reason = CM_FINISH_STOP;
+                }
             }
         }
+
+        /* usage */
+        yyjson_val* usage = cm_jget(root, "usage");
+        if (cm_jis_obj(usage)) {
+            r->usage.prompt_tokens = (uint64_t)cm_juint(cm_jget(usage, "prompt_tokens"));
+            r->usage.completion_tokens =
+                (uint64_t)cm_juint(cm_jget(usage, "completion_tokens"));
+            r->usage.total_tokens = (uint64_t)cm_juint(cm_jget(usage, "total_tokens"));
+            r->usage.available = (r->usage.prompt_tokens || r->usage.completion_tokens ||
+                                  r->usage.total_tokens);
+        }
+
+        yyjson_doc_free(doc);
     }
 
-    /* usage */
-    const char* usage = strstr(body, "\"usage\"");
-    if (usage) {
-        const char* pt = strstr(usage, "\"prompt_tokens\"");
-        if (pt) {
-            pt += strlen("\"prompt_tokens\"");
-            while (*pt == ' ' || *pt == '\t' || *pt == '\n' || *pt == '\r')
-                pt++;
-            if (*pt == ':')
-                pt++;
-            while (*pt == ' ' || *pt == '\t' || *pt == '\n' || *pt == '\r')
-                pt++;
-            r->usage.prompt_tokens = (uint64_t)strtoll(pt, NULL, 10);
-            r->usage.available = true;
-        }
-        const char* ct = strstr(usage, "\"completion_tokens\"");
-        if (ct) {
-            ct += strlen("\"completion_tokens\"");
-            while (*ct == ' ' || *ct == '\t' || *ct == '\n' || *ct == '\r')
-                ct++;
-            if (*ct == ':')
-                ct++;
-            while (*ct == ' ' || *ct == '\t' || *ct == '\n' || *ct == '\r')
-                ct++;
-            r->usage.completion_tokens = (uint64_t)strtoll(ct, NULL, 10);
-        }
-        const char* tt = strstr(usage, "\"total_tokens\"");
-        if (tt) {
-            tt += strlen("\"total_tokens\"");
-            while (*tt == ' ' || *tt == '\t' || *tt == '\n' || *tt == '\r')
-                tt++;
-            if (*tt == ':')
-                tt++;
-            while (*tt == ' ' || *tt == '\t' || *tt == '\n' || *tt == '\r')
-                tt++;
-            r->usage.total_tokens = (uint64_t)strtoll(tt, NULL, 10);
-        }
-    }
-
-    cm_http_response_free(&http_resp);
 
     *resp = r;
     if (error)
