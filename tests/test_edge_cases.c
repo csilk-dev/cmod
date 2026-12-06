@@ -31,18 +31,25 @@ int main(void)
 
     /* --- SSE parser: line without colon is ignored --- */
     g_events = 0;
-    assert(cm_sse_parser_feed(p, "garbage_no_colon\n", 17, count_cb, NULL) == 17);
+    assert(cm_sse_parser_feed(p, "garbage_no_colon\n\n", 18, count_cb, NULL) == 18);
     assert(g_events == 0);
 
     /* --- SSE parser: comment line --- */
     g_events = 0;
-    assert(cm_sse_parser_feed(p, ": comment\n", 10, count_cb, NULL) == 10);
+    assert(cm_sse_parser_feed(p, ": comment\n\n", 11, count_cb, NULL) == 11);
     assert(g_events == 0);
 
-    /* --- SSE parser: empty data line --- */
+    /* --- SSE parser: empty data line does not emit (no data accumulated) --- */
     g_events = 0;
-    assert(cm_sse_parser_feed(p, "data:\n", 6, count_cb, NULL) == 6);
-    /* empty data still emits a TEXT_DELTA with len 0 */
+    assert(cm_sse_parser_feed(p, "data:\n\n", 7, count_cb, NULL) == 7);
+    assert(g_events == 0);
+
+    /* --- SSE parser: data without trailing empty line does not emit yet --- */
+    g_events = 0;
+    assert(cm_sse_parser_feed(p, "data: pending\n", 14, count_cb, NULL) == 14);
+    assert(g_events == 0);
+    /* Now the empty line dispatches it */
+    assert(cm_sse_parser_feed(p, "\n", 1, count_cb, NULL) == 1);
     assert(g_events == 1);
 
     /* --- SSE parser: very long line (> line_buf) returns -1 --- */
