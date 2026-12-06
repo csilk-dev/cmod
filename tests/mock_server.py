@@ -116,6 +116,12 @@ GEMINI_SSE = (
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
+    def setup(self):
+        super().setup()
+        # disable Nagle: small JSON responses must not wait 40ms on delayed ACK
+        import socket as _s
+        self.connection.setsockopt(_s.IPPROTO_TCP, _s.TCP_NODELAY, 1)
+
     def log_message(self, *a):
         pass
 

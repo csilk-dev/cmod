@@ -134,6 +134,18 @@ cfg.metrics_fn = my_metrics;  /* once per API call: op, attempts,
                                  duration_ms, http_status, status */
 ```
 
+## Transport: connection pool, HTTP/2, limits
+
+The HTTP client keeps a **pool of 4 reusable curl easy handles** guarded by a
+mutex — concurrent threads each get their own handle (curl easy handles are
+not thread-safe), and idle handles keep their TCP/TLS connection alive
+(keep-alive). Measured against the local mock server: **~2.5x higher
+throughput** than one-shot connections (696 vs 280 req/s, 300 requests).
+`TCP_NODELAY` is set to avoid Nagle stalls; HTTP/2 is negotiated via ALPN on
+HTTPS (`prefer_http2`, default on). Limits: `max_request_bytes` (default
+32 MB) and `max_response_bytes` (default 64 MB) both abort with
+`CM_ERR_TOO_LARGE`.
+
 ## Transport hardening
 
 `cm_http_client_create_ex(&cfg)` accepts TLS verify on/off, CA path,

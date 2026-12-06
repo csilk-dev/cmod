@@ -5,16 +5,61 @@
 #include <string.h>
 #include <strings.h>
 #include <stdio.h>
+#include <pthread.h>
 
 #define CMOD_DEFAULT_MAX_RESPONSE (64ULL * 1024 * 1024) /* 64 MB */
+#define CMOD_POOL_SIZE 4                                /* easy handles in the connection pool */
 
+/* Connection pool: a fixed set of reusable easy handles guarded by a mutex.
+ * curl easy handles are NOT thread-safe, so concurrent requests each acquire
+ * their own handle — this gives real parallelism plus keep-alive reuse. */
 struct cm_http_client {
     cm_http_client_config_t cfg;
     char* ca_path; /* owned copies */
     char* proxy;
     char* user_agent;
-    CURL* easy; /* reusable easy handle (connection keep-alive) */
+    CURL* pool[CMOD_POOL_SIZE];
+    bool in_use[CMOD_POOL_SIZE];
+    pthread_mutex_t lock;
+    pthread_cond_t cond;
 };
+
+/* Acquire a free easy handle from the pool (blocking). Creates handles lazily.
+ * Returns NULL only on OOM. */
+static CURL* pool_acquire(cm_http_client_t* client)
+{
+    pthread_mutex_lock(&client->lock);
+    for (;;) {
+        for (int i = 0; i < CMOD_POOL_SIZE; ++i) {
+            if (!client->in_use[i]) {
+                if (!client->pool[i]) {
+                    client->pool[i] = curl_easy_init();
+                    if (!client->pool[i]) {
+                        pthread_mutex_unlock(&client->lock);
+                        return NULL;
+                    }
+                }
+                client->in_use[i] = true;
+                pthread_mutex_unlock(&client->lock);
+                return client->pool[i];
+            }
+        }
+        pthread_cond_wait(&client->cond, &client->lock);
+    }
+}
+
+static void pool_release(cm_http_client_t* client, CURL* h)
+{
+    pthread_mutex_lock(&client->lock);
+    for (int i = 0; i < CMOD_POOL_SIZE; ++i) {
+        if (client->pool[i] == h) {
+            client->in_use[i] = false;
+            break;
+        }
+    }
+    pthread_cond_signal(&client->cond);
+    pthread_mutex_unlock(&client->lock);
+}
 
 /* ---- response body accumulation with size cap ---- */
 typedef struct {
@@ -96,6 +141,8 @@ void cm_http_client_config_init(cm_http_client_config_t* cfg)
     cfg->max_redirects = 5;
     cfg->connect_timeout_ms = 0;
     cfg->max_response_bytes = CMOD_DEFAULT_MAX_RESPONSE;
+    cfg->max_request_bytes = 32ULL * 1024 * 1024;
+    cfg->prefer_http2 = true;
 }
 
 static char* dup_view(cm_str_view_t v)
@@ -130,15 +177,8 @@ static cm_http_client_t* client_create(const cm_http_client_config_t* cfg)
         free(cli);
         return NULL;
     }
-    /* Reusable easy handle: enables HTTP keep-alive across requests */
-    cli->easy = curl_easy_init();
-    if (!cli->easy) {
-        free(cli->ca_path);
-        free(cli->proxy);
-        free(cli->user_agent);
-        free(cli);
-        return NULL;
-    }
+    pthread_mutex_init(&cli->lock, NULL);
+    pthread_cond_init(&cli->cond, NULL);
     return cli;
 }
 
@@ -158,8 +198,11 @@ void cm_http_client_destroy(cm_http_client_t* client)
 {
     if (!client)
         return;
-    if (client->easy)
-        curl_easy_cleanup(client->easy);
+    for (int i = 0; i < CMOD_POOL_SIZE; ++i)
+        if (client->pool[i])
+            curl_easy_cleanup(client->pool[i]);
+    pthread_mutex_destroy(&client->lock);
+    pthread_cond_destroy(&client->cond);
     if (client->ca_path) {
         explicit_bzero(client->ca_path, strlen(client->ca_path));
         free(client->ca_path);
@@ -176,7 +219,8 @@ void cm_http_client_destroy(cm_http_client_t* client)
 static int apply_opts(cm_http_client_t* client, CURL* h, int timeout_ms)
 {
     const cm_http_client_config_t* cfg = &client->cfg;
-    curl_easy_setopt(h, CURLOPT_NOSIGNAL, 1L); /* thread-safe timeouts (no signals) */
+    curl_easy_setopt(h, CURLOPT_NOSIGNAL, 1L);    /* thread-safe timeouts (no signals) */
+    curl_easy_setopt(h, CURLOPT_TCP_NODELAY, 1L); /* avoid 40ms Nagle/delayed-ACK stalls */
     curl_easy_setopt(h, CURLOPT_SSL_VERIFYPEER, cfg->verify_peer ? 1L : 0L);
     curl_easy_setopt(h, CURLOPT_SSL_VERIFYHOST, cfg->verify_host ? 2L : 0L);
     if (client->ca_path)
@@ -193,6 +237,9 @@ static int apply_opts(cm_http_client_t* client, CURL* h, int timeout_ms)
         curl_easy_setopt(h, CURLOPT_CONNECTTIMEOUT_MS, (long)cfg->connect_timeout_ms);
     curl_easy_setopt(h, CURLOPT_TIMEOUT_MS, timeout_ms > 0 ? (long)timeout_ms : 30000L);
     curl_easy_setopt(h, CURLOPT_ACCEPT_ENCODING, ""); /* enable gzip/deflate */
+    if (cfg->prefer_http2)
+        curl_easy_setopt(
+            h, CURLOPT_HTTP_VERSION, CURL_HTTP_VERSION_2TLS); /* ALPN: h2 on https, h1 on http */
     return 0;
 }
 
@@ -230,15 +277,13 @@ int cm_http_post(cm_http_client_t* client,
     if (!client || !response || !url.data || !body.data)
         return CM_ERR_INVALID_ARG;
 
-    CURL* h = client->easy ? client->easy : curl_easy_init();
+    CURL* h = pool_acquire(client);
     if (!h)
-        return CM_ERR_NETWORK;
-    int owned = (h != client->easy);
+        return CM_ERR_NOMEM;
 
     struct curl_slist* hdrs = build_headers(content_type, headers, header_count);
     if (!hdrs) {
-        if (owned)
-            curl_easy_cleanup(h);
+        pool_release(client, h);
         return CM_ERR_NOMEM;
     }
 
@@ -246,11 +291,16 @@ int cm_http_post(cm_http_client_t* client,
     char* url_copy = strndup(url.data, url.len);
     if (!url_copy) {
         curl_slist_free_all(hdrs);
-        if (owned)
-            curl_easy_cleanup(h);
+        pool_release(client, h);
         return CM_ERR_NOMEM;
     }
 
+    if (client->cfg.max_request_bytes > 0 && body.len > client->cfg.max_request_bytes) {
+        curl_slist_free_all(hdrs);
+        free(url_copy);
+        pool_release(client, h);
+        return CM_ERR_TOO_LARGE;
+    }
     apply_opts(client, h, timeout_ms);
     curl_easy_setopt(h, CURLOPT_URL, url_copy);
     curl_easy_setopt(h, CURLOPT_POST, 1L);
@@ -275,10 +325,9 @@ int cm_http_post(cm_http_client_t* client,
 
     free(url_copy);
     curl_slist_free_all(hdrs);
-    /* reset for next reuse */
+    /* reset for next reuse, then return handle to the pool */
     curl_easy_reset(h);
-    if (owned)
-        curl_easy_cleanup(h);
+    pool_release(client, h);
 
     if (acc.overflow)
         return CM_ERR_TOO_LARGE;
@@ -332,26 +381,29 @@ int cm_http_post_stream(cm_http_client_t* client,
     if (!client || !url.data || !body.data || !chunk_cb || !status_out)
         return CM_ERR_INVALID_ARG;
 
-    CURL* h = client->easy ? client->easy : curl_easy_init();
+    CURL* h = pool_acquire(client);
     if (!h)
-        return CM_ERR_NETWORK;
-    int owned = (h != client->easy);
+        return CM_ERR_NOMEM;
 
     struct curl_slist* hdrs = build_headers(content_type, headers, header_count);
     if (!hdrs) {
-        if (owned)
-            curl_easy_cleanup(h);
+        pool_release(client, h);
         return CM_ERR_NOMEM;
     }
 
     char* url_copy = strndup(url.data, url.len);
     if (!url_copy) {
         curl_slist_free_all(hdrs);
-        if (owned)
-            curl_easy_cleanup(h);
+        pool_release(client, h);
         return CM_ERR_NOMEM;
     }
 
+    if (client->cfg.max_request_bytes > 0 && body.len > client->cfg.max_request_bytes) {
+        curl_slist_free_all(hdrs);
+        free(url_copy);
+        pool_release(client, h);
+        return CM_ERR_TOO_LARGE;
+    }
     apply_opts(client, h, timeout_ms);
     curl_easy_setopt(h, CURLOPT_URL, url_copy);
     curl_easy_setopt(h, CURLOPT_POST, 1L);
@@ -371,8 +423,7 @@ int cm_http_post_stream(cm_http_client_t* client,
     free(url_copy);
     curl_slist_free_all(hdrs);
     curl_easy_reset(h);
-    if (owned)
-        curl_easy_cleanup(h);
+    pool_release(client, h);
 
     if (rc == CURLE_OPERATION_TIMEDOUT)
         return CM_ERR_TIMEOUT;

@@ -31,6 +31,10 @@ typedef struct {
     int connect_timeout_ms;    /**< Connect phase timeout (0 = libcurl default) */
     size_t max_response_bytes; /**< Response body cap; 0 = default 64 MB.
                                     Transfer aborts with CM_ERR_TOO_LARGE when exceeded. */
+    size_t max_request_bytes;  /**< Request body cap; 0 = default 32 MB.
+                                    cm_http_post*() refuses with CM_ERR_TOO_LARGE. */
+    bool prefer_http2;         /**< Negotiate HTTP/2 via ALPN when the server supports it
+                                    (default true; falls back to HTTP/1.1 automatically). */
 } cm_http_client_config_t;
 
 /**

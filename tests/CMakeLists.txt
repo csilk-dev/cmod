@@ -106,3 +106,15 @@ target_link_libraries(test_e2e_mock PRIVATE cmod)
 target_compile_definitions(test_e2e_mock PRIVATE
     CMOD_MOCK_SERVER_PATH="${CMAKE_CURRENT_SOURCE_DIR}/mock_server.py")
 add_test(NAME test_e2e_mock COMMAND test_e2e_mock)
+# Concurrency stress: N threads share one client against the mock server
+add_executable(test_stress test_stress.c)
+target_link_libraries(test_stress PRIVATE cmod pthread)
+target_compile_definitions(test_stress PRIVATE
+    CMOD_MOCK_SERVER_PATH="${CMAKE_CURRENT_SOURCE_DIR}/mock_server.py")
+add_test(NAME test_stress COMMAND test_stress)
+
+# HTTP benchmark: keep-alive pool vs one-shot clients (manual run, not a CTest)
+add_executable(bench_http bench_http.c)
+target_link_libraries(bench_http PRIVATE cmod pthread)
+target_compile_definitions(bench_http PRIVATE
+    CMOD_MOCK_SERVER_PATH="${CMAKE_CURRENT_SOURCE_DIR}/mock_server.py")

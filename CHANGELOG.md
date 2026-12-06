@@ -28,6 +28,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - CI: libFuzzer job (`fuzz_sse`, `fuzz_provider_sse`), gcov coverage job,
   package-install smoke
 
+### Added (round 3)
+- Transport connection pool: 4 reusable curl easy handles + mutex/cond
+  (fixes a data race when one cm_client is shared across threads — curl easy
+  handles are not thread-safe); TCP_NODELAY set; HTTP/2 via ALPN on HTTPS
+  (prefer_http2, default on); request body cap max_request_bytes (32 MB)
+- test_stress: 8 threads x 10 sync + 10 stream requests against one shared
+  client + mock server (21 tests total); bench_http quantifies keep-alive
+  reuse (~2.5x throughput vs one-shot clients)
+
 ### Added (round 2)
 - Endpoint failover: `cm_client_config_t.failover` (default true) — when the
   model's endpoint fails, calls automatically try other registered endpoints
