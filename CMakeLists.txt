@@ -30,9 +30,9 @@ endif()
 # libcurl
 find_package(CURL REQUIRED)
 
-# Include yyjson (header-only)
-add_library(yyjson INTERFACE)
-target_include_directories(yyjson INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/third_party/yyjson)
+# yyjson (header-only): add its include dir directly to library targets
+# to avoid exporting an INTERFACE target in the install set.
+set(CMODEL_THIRD_PARTY_INCLUDES ${CMAKE_CURRENT_SOURCE_DIR}/third_party/yyjson)
 
 # Sources
 set(CMODEL_SOURCES
@@ -76,37 +76,103 @@ set(CMODEL_PUBLIC_HEADERS
     include/cmod/cm_sse_parser.h
 )
 
+# Common compile settings for both library variants
+set(CMODEL_PRIVATE_INCLUDES
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/core
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/providers
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/stream)
+
 # Library target
 if(CMODEL_BUILD_STATIC)
     add_library(cmod STATIC ${CMODEL_SOURCES})
+    add_library(cmod::cmod ALIAS cmod)
     target_include_directories(cmod PUBLIC
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+        $<INSTALL_INTERFACE:include>
     )
-    target_link_libraries(cmod PUBLIC CURL::libcurl m yyjson)
-    target_include_directories(cmod PRIVATE
-        ${CMAKE_CURRENT_SOURCE_DIR}/src/core
-        ${CMAKE_CURRENT_SOURCE_DIR}/src/providers
-        ${CMAKE_CURRENT_SOURCE_DIR}/src/stream)
+    target_include_directories(cmod PRIVATE ${CMODEL_PRIVATE_INCLUDES} ${CMODEL_THIRD_PARTY_INCLUDES})
+    target_link_libraries(cmod PUBLIC CURL::libcurl m)
     target_compile_options(cmod PRIVATE -Wall -Wextra -Wpedantic)
-    set_target_properties(cmod PROPERTIES OUTPUT_NAME cmod)
+    set_target_properties(cmod PROPERTIES
+        OUTPUT_NAME cmod
+        VERSION ${PROJECT_VERSION}
+        SOVERSION ${PROJECT_VERSION_MAJOR}
+        PUBLIC_HEADER "${CMODEL_PUBLIC_HEADERS}"
+    )
 endif()
 
 if(CMODEL_BUILD_SHARED)
     add_library(cmod_shared SHARED ${CMODEL_SOURCES})
+    add_library(cmod::cmod_shared ALIAS cmod_shared)
     target_include_directories(cmod_shared PUBLIC
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+        $<INSTALL_INTERFACE:include>
     )
-    target_link_libraries(cmod_shared PUBLIC CURL::libcurl m yyjson)
-    target_include_directories(cmod_shared PRIVATE
-        ${CMAKE_CURRENT_SOURCE_DIR}/src/core
-        ${CMAKE_CURRENT_SOURCE_DIR}/src/providers
-        ${CMAKE_CURRENT_SOURCE_DIR}/src/stream)
+    target_include_directories(cmod_shared PRIVATE ${CMODEL_PRIVATE_INCLUDES} ${CMODEL_THIRD_PARTY_INCLUDES})
+    target_link_libraries(cmod_shared PUBLIC CURL::libcurl m)
     target_compile_options(cmod_shared PRIVATE -Wall -Wextra -Wpedantic)
-    set_target_properties(cmod_shared PROPERTIES OUTPUT_NAME cmod)
+    set_target_properties(cmod_shared PROPERTIES
+        OUTPUT_NAME cmod
+        VERSION ${PROJECT_VERSION}
+        SOVERSION ${PROJECT_VERSION_MAJOR}
+        PUBLIC_HEADER "${CMODEL_PUBLIC_HEADERS}"
+    )
 endif()
 
-# Install
-install(FILES ${CMODEL_PUBLIC_HEADERS} DESTINATION include/cmod)
+# ---- Install ----
+include(GNUInstallDirs)
+
+set(CMODEL_INSTALL_TARGETS)
+if(CMODEL_BUILD_STATIC)
+    list(APPEND CMODEL_INSTALL_TARGETS cmod)
+endif()
+if(CMODEL_BUILD_SHARED)
+    list(APPEND CMODEL_INSTALL_TARGETS cmod_shared)
+endif()
+
+install(TARGETS ${CMODEL_INSTALL_TARGETS}
+    EXPORT cmodTargets
+    ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
+    LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
+    RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
+    PUBLIC_HEADER DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/cmod
+)
+
+install(FILES ${CMODEL_PUBLIC_HEADERS} DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/cmod)
+
+# CMake package config
+install(EXPORT cmodTargets
+    FILE cmodTargets.cmake
+    NAMESPACE cmod::
+    DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/cmod
+)
+
+include(CMakePackageConfigHelpers)
+configure_package_config_file(
+    ${CMAKE_CURRENT_SOURCE_DIR}/cmake/cmodConfig.cmake.in
+    ${CMAKE_CURRENT_BINARY_DIR}/cmodConfig.cmake
+    INSTALL_DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/cmod
+)
+write_basic_package_version_file(
+    ${CMAKE_CURRENT_BINARY_DIR}/cmodConfigVersion.cmake
+    VERSION ${PROJECT_VERSION}
+    COMPATIBILITY SameMajorVersion
+)
+install(FILES
+    ${CMAKE_CURRENT_BINARY_DIR}/cmodConfig.cmake
+    ${CMAKE_CURRENT_BINARY_DIR}/cmodConfigVersion.cmake
+    DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/cmod
+)
+
+# pkg-config
+configure_file(
+    ${CMAKE_CURRENT_SOURCE_DIR}/cmake/cmod.pc.in
+    ${CMAKE_CURRENT_BINARY_DIR}/cmod.pc
+    @ONLY
+)
+install(FILES ${CMAKE_CURRENT_BINARY_DIR}/cmod.pc
+    DESTINATION ${CMAKE_INSTALL_LIBDIR}/pkgconfig
+)
 
 # Tests
 if(CMODEL_BUILD_TESTS)
