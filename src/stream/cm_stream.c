@@ -40,8 +40,11 @@ cm_status_t cm_chat_stream(struct cm_client* client,
         return CM_ERR_INVALID_ARG;
     }
 
-    /* Route to OpenAI streaming adapter */
-    int rc = openai_http_chat_stream(client->http,
+    /* Route by protocol */
+    int rc;
+    switch (ep->protocol) {
+    case CM_PROTOCOL_OPENAI_CHAT:
+        rc = openai_http_chat_stream(client->http,
                                      ep->base_url,
                                      ep->api_key ? ep->api_key : "",
                                      req,
@@ -49,6 +52,32 @@ cm_status_t cm_chat_stream(struct cm_client* client,
                                      cb,
                                      userdata,
                                      error);
+        break;
+    case CM_PROTOCOL_ANTHROPIC_MESSAGES:
+        rc = anthropic_http_chat_stream(client->http,
+                                        ep->base_url,
+                                        ep->api_key ? ep->api_key : "",
+                                        ep->api_version ? ep->api_version : "2023-06-01",
+                                        req,
+                                        model->remote_model,
+                                        cb,
+                                        userdata,
+                                        error);
+        break;
+    case CM_PROTOCOL_GEMINI_GENERATE:
+        rc = gemini_http_chat_stream(client->http,
+                                     ep->base_url,
+                                     ep->api_key ? ep->api_key : "",
+                                     req,
+                                     model->remote_model,
+                                     cb,
+                                     userdata,
+                                     error);
+        break;
+    default:
+        error->code = CM_ERR_INVALID_ARG;
+        return CM_ERR_INVALID_ARG;
+    }
 
     return (cm_status_t)rc;
 }

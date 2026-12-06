@@ -732,3 +732,365 @@ int anthropic_http_chat(cm_http_client_t* http,
         error->code = CM_OK;
     return CM_OK;
 }
+
+/* ==================== Streaming ==================== */
+/*
+ * Anthropic streaming uses SSE with named events
+ * (docs.anthropic.com/en/api/messages-streaming):
+ *   event: message_start        data:
+ * {"type":"message_start","message":{...,"usage":{"input_tokens":N}}} event: content_block_start
+ * data:
+ * {"type":"content_block_start","index":I,"content_block":{"type":"text"|"tool_use","id","name"}}
+ *   event: content_block_delta  data:
+ * {"type":"content_block_delta","index":I,"delta":{"type":"text_delta","text":...}}
+ *                                                            {"type":"input_json_delta","partial_json":...}
+ *                                                            {"type":"thinking_delta","thinking":...}
+ *   event: content_block_stop   data: {"type":"content_block_stop","index":I}
+ *   event: message_delta        data:
+ * {"type":"message_delta","delta":{"stop_reason":...},"usage":{"output_tokens":N}} event:
+ * message_stop         data: {"type":"message_stop"} event: error                data:
+ * {"type":"error","error":{"type":...,"message":...}}
+ */
+
+#include "cmod/cm_sse_parser.h"
+#include "../stream/tool_assembly.h"
+
+typedef struct {
+    cm_event_callback_fn cb;
+    void* userdata;
+    cm_tool_assembler_t* asm;
+    /* tool_use block tracking: index -> (id,name) seen at content_block_start */
+    struct anthropic_tool_block {
+        int index;
+        char id[256];
+        char name[256];
+        int active;
+    } tool_blocks[16];
+    int done;
+} anthropic_stream_ctx_t;
+
+/* Parse a content_block_delta and dispatch the right cm_event */
+static void anthropic_handle_delta(anthropic_stream_ctx_t* ctx, const char* data, size_t len)
+{
+    (void)len;
+    /* The delta object is nested: {"type":"content_block_delta","index":I,"delta":{...}}.
+       Locate "delta" first so we read its inner "type"/"text"/"partial_json". */
+    const char* delta = strstr(data, "\"delta\"");
+    if (!delta)
+        return;
+    delta = strchr(delta, '{');
+    if (!delta)
+        return;
+
+    const char* dt = cm_find_json_str(delta, "\"type\"");
+    char delta_type[64] = {0};
+    if (dt)
+        cm_copy_json_str(dt, delta_type, sizeof(delta_type));
+
+    /* block index */
+    long long index = 0;
+    cm_extract_json_num(data, "\"index\"", &index);
+
+    if (strcmp(delta_type, "text_delta") == 0) {
+        const char* tp = cm_find_json_str(delta, "\"text\"");
+        if (tp && ctx->cb) {
+            char* text = NULL;
+            /* copy to heap so the event owns it during the callback */
+            char tmp[8192];
+            if (cm_copy_json_str(tp, tmp, sizeof(tmp)) >= 0) {
+                text = strdup(tmp);
+                cm_event_t ev = {0};
+                ev.type = CM_EVENT_TEXT_DELTA;
+                ev.as.text.data = text;
+                ev.as.text.len = strlen(text);
+                ctx->cb(&ev, ctx->userdata);
+                free(text);
+            }
+        }
+    } else if (strcmp(delta_type, "thinking_delta") == 0) {
+        const char* tp = cm_find_json_str(delta, "\"thinking\"");
+        if (tp && ctx->cb) {
+            char tmp[8192];
+            if (cm_copy_json_str(tp, tmp, sizeof(tmp)) >= 0) {
+                char* text = strdup(tmp);
+                cm_event_t ev = {0};
+                ev.type = CM_EVENT_THINKING_DELTA;
+                ev.as.thinking_delta.text.data = text;
+                ev.as.thinking_delta.text.len = strlen(text);
+                ctx->cb(&ev, ctx->userdata);
+                free(text);
+            }
+        }
+    } else if (strcmp(delta_type, "input_json_delta") == 0) {
+        const char* jp = cm_find_json_str(delta, "\"partial_json\"");
+        if (jp && ctx->asm) {
+            char tmp[8192];
+            if (cm_copy_json_str(jp, tmp, sizeof(tmp)) >= 0) {
+                cm_tool_assembler_feed(ctx->asm,
+                                       (int)index,
+                                       (cm_str_view_t){0},
+                                       (cm_str_view_t){0},
+                                       cm_str_from_cstr(tmp),
+                                       ctx->cb,
+                                       ctx->userdata);
+            }
+        }
+    }
+}
+
+static cm_stream_action_t anthropic_sse_handler(const cm_event_t* event, void* userdata)
+{
+    anthropic_stream_ctx_t* ctx = (anthropic_stream_ctx_t*)userdata;
+    if (event->type != CM_EVENT_TEXT_DELTA)
+        return CM_STREAM_CONTINUE;
+
+    const char* data = event->as.text.data;
+    size_t len = event->as.text.len;
+    const char* en = event->sse_event.data;
+    size_t en_len = event->sse_event.len;
+
+#define EV_IS(s) (en_len == strlen(s) && memcmp(en, s, en_len) == 0)
+
+    if (EV_IS("message_start")) {
+        /* input_tokens usage */
+        long long it = 0;
+        cm_extract_json_num(data, "\"input_tokens\"", &it);
+        if (it > 0 && ctx->cb) {
+            cm_event_t ev = {0};
+            ev.type = CM_EVENT_USAGE;
+            ev.as.usage.prompt_tokens = (uint64_t)it;
+            ev.as.usage.available = true;
+            ctx->cb(&ev, ctx->userdata);
+        }
+    } else if (EV_IS("content_block_start")) {
+        long long index = 0;
+        cm_extract_json_num(data, "\"index\"", &index);
+        /* content_block.type: text or tool_use */
+        const char* cb_p = strstr(data, "\"content_block\"");
+        char bt[32] = {0};
+        if (cb_p)
+            cm_extract_json_str(cb_p, "\"type\"", bt, sizeof(bt));
+        if (strcmp(bt, "tool_use") == 0 && index >= 0 && index < 16) {
+            struct anthropic_tool_block* tb = &ctx->tool_blocks[index];
+            tb->index = (int)index;
+            tb->active = 1;
+            if (cm_extract_json_str(cb_p, "\"id\"", tb->id, sizeof(tb->id)) < 0)
+                tb->id[0] = '\0';
+            if (cm_extract_json_str(cb_p, "\"name\"", tb->name, sizeof(tb->name)) < 0)
+                tb->name[0] = '\0';
+            /* notify assembler of a new tool call */
+            if (ctx->asm) {
+                cm_tool_assembler_feed(ctx->asm,
+                                       (int)index,
+                                       cm_str_from_cstr(tb->id),
+                                       cm_str_from_cstr(tb->name),
+                                       (cm_str_view_t){0},
+                                       ctx->cb,
+                                       ctx->userdata);
+            }
+        }
+    } else if (EV_IS("content_block_delta")) {
+        anthropic_handle_delta(ctx, data, len);
+    } else if (EV_IS("content_block_stop")) {
+        /* tool_use block finished -> assembler flushes on message end;
+           nothing extra needed per-block */
+    } else if (EV_IS("message_delta")) {
+        /* stop_reason + output_tokens */
+        char sr[64] = {0};
+        if (cm_extract_json_str(data, "\"stop_reason\"", sr, sizeof(sr)) > 0 && ctx->cb) {
+            cm_event_t ev = {0};
+            ev.type = CM_EVENT_FINISH;
+            if (strcmp(sr, "end_turn") == 0 || strcmp(sr, "stop_sequence") == 0)
+                ev.as.finish.reason = CM_FINISH_STOP;
+            else if (strcmp(sr, "max_tokens") == 0)
+                ev.as.finish.reason = CM_FINISH_LENGTH;
+            else if (strcmp(sr, "tool_use") == 0)
+                ev.as.finish.reason = CM_FINISH_TOOL_CALLS;
+            else
+                ev.as.finish.reason = CM_FINISH_UNKNOWN;
+            ctx->cb(&ev, ctx->userdata);
+        }
+        long long ot = 0;
+        cm_extract_json_num(data, "\"output_tokens\"", &ot);
+        if (ot > 0 && ctx->cb) {
+            cm_event_t ev = {0};
+            ev.type = CM_EVENT_USAGE;
+            ev.as.usage.completion_tokens = (uint64_t)ot;
+            ev.as.usage.total_tokens = (uint64_t)ot;
+            ev.as.usage.available = true;
+            ctx->cb(&ev, ctx->userdata);
+        }
+    } else if (EV_IS("message_stop")) {
+        ctx->done = 1;
+        if (ctx->asm)
+            cm_tool_assembler_flush(ctx->asm, ctx->cb, ctx->userdata);
+        return CM_STREAM_STOP;
+    } else if (EV_IS("error")) {
+        /* {"type":"error","error":{"type":"...","message":"..."}} */
+        if (ctx->cb) {
+            cm_event_t ev = {0};
+            ev.type = CM_EVENT_ERROR;
+            ev.as.error.code = CM_ERR_PROVIDER;
+            const char* mp = cm_find_json_str(data, "\"message\"");
+            if (mp) {
+                static _Thread_local char eb[512];
+                if (cm_copy_json_str(mp, eb, sizeof(eb)) >= 0) {
+                    ev.as.error.message.data = eb;
+                    ev.as.error.message.len = strlen(eb);
+                }
+            }
+            ctx->cb(&ev, ctx->userdata);
+        }
+        return CM_STREAM_STOP;
+    }
+#undef EV_IS
+    return CM_STREAM_CONTINUE;
+}
+
+struct anthropic_feed_ctx {
+    cm_sse_parser_t* parser;
+    cm_event_callback_fn sse_cb;
+    void* sse_userdata;
+};
+
+static int anthropic_curl_chunk(const char* data, size_t len, void* userdata)
+{
+    struct anthropic_feed_ctx* fc = (struct anthropic_feed_ctx*)userdata;
+    int consumed = cm_sse_parser_feed(fc->parser, data, len, fc->sse_cb, fc->sse_userdata);
+    if (consumed < 0)
+        return 1;
+    return 0;
+}
+
+int anthropic_http_chat_stream(cm_http_client_t* http,
+                               const char* base_url,
+                               const char* api_key,
+                               const char* api_version,
+                               const cm_chat_request_t* req,
+                               const char* remote_model,
+                               cm_event_callback_fn cb,
+                               void* userdata,
+                               cm_error_t* error)
+{
+    cm_chat_request_t local = *req;
+    local.stream = 1;
+
+    char* json = build_anthropic_body(&local, remote_model);
+    if (!json) {
+        if (error)
+            error->code = CM_ERR_NOMEM;
+        return CM_ERR_NOMEM;
+    }
+
+    char key_hdr[512], ver_hdr[128];
+    snprintf(key_hdr, sizeof(key_hdr), "x-api-key: %s", api_key);
+    snprintf(ver_hdr, sizeof(ver_hdr), "anthropic-version: %s", api_version);
+    const char* hdrs[] = {key_hdr, ver_hdr, "Content-Type: application/json", NULL};
+
+    char url[512];
+    int n = snprintf(url, sizeof(url), "%s%s", base_url, ANTHROPIC_MESSAGES_PATH);
+    if (n < 0 || (size_t)n >= sizeof(url)) {
+        explicit_bzero(key_hdr, sizeof(key_hdr));
+        free(json);
+        if (error)
+            error->code = CM_ERR_INVALID_ARG;
+        return CM_ERR_INVALID_ARG;
+    }
+
+    /* START event */
+    if (cb) {
+        cm_event_t ev = {0};
+        ev.type = CM_EVENT_START;
+        if (cb(&ev, userdata) == CM_STREAM_STOP) {
+            explicit_bzero(key_hdr, sizeof(key_hdr));
+            free(json);
+            if (error)
+                error->code = CM_ERR_CANCELLED;
+            return CM_ERR_CANCELLED;
+        }
+    }
+
+    cm_sse_parser_t* parser = cm_sse_parser_create();
+    cm_tool_assembler_t* asm = cm_tool_assembler_create();
+    if (!parser || !asm) {
+        cm_sse_parser_destroy(parser);
+        cm_tool_assembler_destroy(asm);
+        explicit_bzero(key_hdr, sizeof(key_hdr));
+        free(json);
+        if (error)
+            error->code = CM_ERR_NOMEM;
+        return CM_ERR_NOMEM;
+    }
+
+    anthropic_stream_ctx_t ctx = {0};
+    ctx.cb = cb;
+    ctx.userdata = userdata;
+    ctx.asm = asm;
+
+    struct anthropic_feed_ctx feed = {parser, anthropic_sse_handler, &ctx};
+
+    int status = 0;
+    int rc = cm_http_post_stream(http,
+                                 cm_str_from_cstr(url),
+                                 CM_STR_LIT("application/json"),
+                                 cm_str_from_cstr(json),
+                                 hdrs,
+                                 3,
+                                 anthropic_curl_chunk,
+                                 &feed,
+                                 &status,
+                                 120000);
+
+    cm_sse_parser_destroy(parser);
+    cm_tool_assembler_destroy(asm);
+    explicit_bzero(key_hdr, sizeof(key_hdr));
+    free(json);
+
+    if (rc != CM_OK) {
+        if (error) {
+            error->code = rc;
+            error->http_status = status;
+        }
+        if (cb) {
+            cm_event_t ev = {0};
+            ev.type = CM_EVENT_ERROR;
+            ev.as.error.code = rc;
+            ev.as.error.http_status = status;
+            cb(&ev, userdata);
+        }
+        return rc;
+    }
+    if (status != 200) {
+        if (error) {
+            error->code = CM_ERR_HTTP;
+            error->http_status = status;
+        }
+        return CM_ERR_HTTP;
+    }
+
+    if (error)
+        error->code = CM_OK;
+    return CM_OK;
+}
+
+/* Test hook: feed a raw SSE stream (one or more "event:/data:" frames)
+ * through the Anthropic stream handler with persistent state. */
+int cm_test_anthropic_sse_stream(const char* sse_stream, cm_event_callback_fn cb, void* userdata)
+{
+    cm_sse_parser_t* parser = cm_sse_parser_create();
+    cm_tool_assembler_t* asm = cm_tool_assembler_create();
+    if (!parser || !asm) {
+        cm_sse_parser_destroy(parser);
+        cm_tool_assembler_destroy(asm);
+        return -1;
+    }
+    anthropic_stream_ctx_t ctx = {0};
+    ctx.cb = cb;
+    ctx.userdata = userdata;
+    ctx.asm = asm;
+    int consumed =
+        cm_sse_parser_feed(parser, sse_stream, strlen(sse_stream), anthropic_sse_handler, &ctx);
+    cm_sse_parser_destroy(parser);
+    cm_tool_assembler_destroy(asm);
+    return consumed;
+}

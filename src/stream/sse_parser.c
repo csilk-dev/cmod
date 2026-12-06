@@ -36,6 +36,8 @@ static void dispatch_event(cm_sse_parser_t* parser, cm_event_callback_fn cb, voi
     if (parser->data_len > 0 && cb) {
         cm_event_t event = {0};
         event.type = CM_EVENT_TEXT_DELTA;
+        event.sse_event.data = parser->event_name;
+        event.sse_event.len = strlen(parser->event_name);
         event.as.text.data = parser->data_buf;
         event.as.text.len = parser->data_len;
         cb(&event, userdata);

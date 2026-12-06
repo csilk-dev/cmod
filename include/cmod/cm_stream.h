@@ -53,6 +53,8 @@ typedef struct {
 /* Event union */
 typedef struct {
     cm_event_type_t type;
+    cm_str_view_t sse_event; /**< Raw SSE "event:" field (e.g. Anthropic "content_block_delta"),
+                                  empty for providers that don't use named events */
     union {
         cm_str_view_t text; /* CM_EVENT_TEXT_DELTA */
         struct {

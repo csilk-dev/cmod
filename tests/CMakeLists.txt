@@ -75,3 +75,8 @@ add_test(NAME test_thread_safety COMMAND test_thread_safety)
 # Benchmark (not a CTest test; run manually)
 add_executable(bench_sse bench_sse.c)
 target_link_libraries(bench_sse PRIVATE cmod)
+
+# Provider streaming (Anthropic/Gemini SSE handlers with official payloads)
+add_executable(test_provider_stream test_provider_stream.c)
+target_link_libraries(test_provider_stream PRIVATE cmod)
+add_test(NAME test_provider_stream COMMAND test_provider_stream)

@@ -731,3 +731,386 @@ int gemini_http_chat(cm_http_client_t* http,
         error->code = CM_OK;
     return CM_OK;
 }
+
+/* ==================== Streaming ==================== */
+/*
+ * Gemini streaming: POST .../v1beta/models/{model}:streamGenerateContent?alt=sse
+ * (docs: ai.google.dev/api/generate-content — alt=sse returns SSE instead of
+ * a chunked JSON array). Each event:
+ *   data: {"candidates":[{"content":{"parts":[{"text":...}|{"functionCall":...}],
+ *                      "finishReason":"..."}],"usageMetadata":{...}}
+ */
+
+#include "cmod/cm_sse_parser.h"
+#include "../stream/tool_assembly.h"
+
+typedef struct {
+    cm_event_callback_fn cb;
+    void* userdata;
+    cm_tool_assembler_t* asm;
+    int done;
+} gemini_stream_ctx_t;
+
+static cm_stream_action_t gemini_sse_handler(const cm_event_t* event, void* userdata)
+{
+    gemini_stream_ctx_t* ctx = (gemini_stream_ctx_t*)userdata;
+    if (event->type != CM_EVENT_TEXT_DELTA)
+        return CM_STREAM_CONTINUE;
+
+    const char* data = event->as.text.data;
+    if (!data)
+        return CM_STREAM_CONTINUE;
+
+    /* error chunk: {"error":{"code":N,"message":"...","status":"..."}} */
+    if (strstr(data, "\"error\"")) {
+        if (ctx->cb) {
+            cm_event_t ev = {0};
+            ev.type = CM_EVENT_ERROR;
+            ev.as.error.code = CM_ERR_PROVIDER;
+            long long code = 0;
+            cm_extract_json_num(data, "\"code\"", &code);
+            ev.as.error.http_status = code;
+            const char* mp = cm_find_json_str(data, "\"message\"");
+            if (mp) {
+                static _Thread_local char eb[512];
+                if (cm_copy_json_str(mp, eb, sizeof(eb)) >= 0) {
+                    ev.as.error.message.data = eb;
+                    ev.as.error.message.len = strlen(eb);
+                }
+            }
+            ctx->cb(&ev, ctx->userdata);
+        }
+        return CM_STREAM_STOP;
+    }
+
+    const char* candidates = strstr(data, "\"candidates\"");
+    if (candidates) {
+        /* parts[] */
+        const char* content = strstr(candidates, "\"content\"");
+        if (content) {
+            const char* parts = strstr(content, "\"parts\"");
+            if (parts) {
+                parts = strchr(parts, '[');
+                if (parts) {
+                    /* walk depth-1 blocks */
+                    int depth = 0, in_str = 0, esc = 0;
+                    const char* bs = NULL;
+                    const char* p;
+                    for (p = parts; *p; ++p) {
+                        if (esc) {
+                            esc = 0;
+                            continue;
+                        }
+                        if (in_str) {
+                            if (*p == '\\')
+                                esc = 1;
+                            else if (*p == '"')
+                                in_str = 0;
+                            continue;
+                        }
+                        if (*p == '"') {
+                            in_str = 1;
+                            continue;
+                        }
+                        if (*p == '{') {
+                            depth++;
+                            if (depth == 2)
+                                bs = p;
+                            continue;
+                        }
+                        if (*p == '}') {
+                            if (depth == 2 && bs) {
+                                size_t bl = (size_t)(p - bs + 1);
+                                char* blk = (char*)malloc(bl + 1);
+                                if (blk) {
+                                    memcpy(blk, bs, bl);
+                                    blk[bl] = '\0';
+                                    if (strstr(blk, "\"text\"")) {
+                                        char text[8192];
+                                        if (cm_extract_json_str(
+                                                blk, "\"text\"", text, sizeof(text)) > 0 &&
+                                            ctx->cb) {
+                                            char* t = strdup(text);
+                                            cm_event_t ev = {0};
+                                            ev.type = CM_EVENT_TEXT_DELTA;
+                                            ev.as.text.data = t;
+                                            ev.as.text.len = strlen(t);
+                                            ctx->cb(&ev, ctx->userdata);
+                                            free(t);
+                                        }
+                                    } else if (strstr(blk, "\"functionCall\"")) {
+                                        char name[256], args[8192];
+                                        long long idx = 0;
+                                        cm_extract_json_num(blk, "\"index\"", &idx);
+                                        if (cm_extract_json_str(
+                                                blk, "\"name\"", name, sizeof(name)) > 0) {
+                                            const char* ap = cm_find_json_str(blk, "\"args\"");
+                                            size_t al = 0;
+                                            if (ap) {
+                                                ap += strlen("\"args\"");
+                                                while (*ap == ' ' || *ap == ':' || *ap == '\t')
+                                                    ap++;
+                                                if (*ap == '{') {
+                                                    int d = 0, ins = 0, es = 0;
+                                                    const char* st = ap;
+                                                    while (*ap) {
+                                                        if (es) {
+                                                            es = 0;
+                                                            ap++;
+                                                            continue;
+                                                        }
+                                                        if (ins) {
+                                                            if (*ap == '\\')
+                                                                es = 1;
+                                                            else if (*ap == '"')
+                                                                ins = 0;
+                                                            ap++;
+                                                            continue;
+                                                        }
+                                                        if (*ap == '"') {
+                                                            ins = 1;
+                                                            ap++;
+                                                            continue;
+                                                        }
+                                                        if (*ap == '{')
+                                                            d++;
+                                                        if (*ap == '}') {
+                                                            d--;
+                                                            if (d == 0) {
+                                                                ap++;
+                                                                break;
+                                                            }
+                                                        }
+                                                        ap++;
+                                                    }
+                                                    al = (size_t)(ap - st);
+                                                    if (al >= sizeof(args))
+                                                        al = sizeof(args) - 1;
+                                                    memcpy(args, st, al);
+                                                    args[al] = '\0';
+                                                }
+                                            }
+                                            if (ctx->asm) {
+                                                cm_str_view_t empty = {0};
+                                                cm_str_view_t frag;
+                                                frag.data = args;
+                                                frag.len = al;
+                                                cm_tool_assembler_feed(ctx->asm,
+                                                                       (int)idx,
+                                                                       empty,
+                                                                       cm_str_from_cstr(name),
+                                                                       frag,
+                                                                       ctx->cb,
+                                                                       ctx->userdata);
+                                            }
+                                        }
+                                    }
+                                    free(blk);
+                                }
+                                bs = NULL;
+                            }
+                            depth--;
+                            continue;
+                        }
+                        if (*p == '[')
+                            depth++;
+                        if (*p == ']') {
+                            depth--;
+                            if (depth == 0)
+                                break;
+                        }
+                    }
+                }
+            }
+        }
+        /* finishReason */
+        char fr[64];
+        if (cm_extract_json_str(candidates, "\"finishReason\"", fr, sizeof(fr)) > 0 && ctx->cb) {
+            cm_event_t ev = {0};
+            ev.type = CM_EVENT_FINISH;
+            if (strcmp(fr, "STOP") == 0)
+                ev.as.finish.reason = CM_FINISH_STOP;
+            else if (strcmp(fr, "MAX_TOKENS") == 0)
+                ev.as.finish.reason = CM_FINISH_LENGTH;
+            else if (strcmp(fr, "SAFETY") == 0 || strcmp(fr, "BLOCKLIST") == 0 ||
+                     strcmp(fr, "PROHIBITED_CONTENT") == 0)
+                ev.as.finish.reason = CM_FINISH_CONTENT_FILTER;
+            else if (strcmp(fr, "FUNCTION_CALL") == 0 || strcmp(fr, "MALFORMED_FUNCTION_CALL") == 0)
+                ev.as.finish.reason = CM_FINISH_TOOL_CALLS;
+            else
+                ev.as.finish.reason = CM_FINISH_UNKNOWN;
+            ctx->cb(&ev, ctx->userdata);
+            if (ctx->asm)
+                cm_tool_assembler_flush(ctx->asm, ctx->cb, ctx->userdata);
+            ctx->done = 1;
+        }
+    }
+
+    /* usageMetadata */
+    const char* um = strstr(data, "\"usageMetadata\"");
+    if (um && ctx->cb) {
+        long long pt = 0, ct = 0, tt = 0;
+        cm_extract_json_num(um, "\"promptTokenCount\"", &pt);
+        cm_extract_json_num(um, "\"candidatesTokenCount\"", &ct);
+        cm_extract_json_num(um, "\"totalTokenCount\"", &tt);
+        if (pt || ct || tt) {
+            cm_event_t ev = {0};
+            ev.type = CM_EVENT_USAGE;
+            ev.as.usage.prompt_tokens = (uint64_t)pt;
+            ev.as.usage.completion_tokens = (uint64_t)ct;
+            ev.as.usage.total_tokens = (uint64_t)tt;
+            ev.as.usage.available = true;
+            ctx->cb(&ev, ctx->userdata);
+        }
+    }
+
+    return CM_STREAM_CONTINUE;
+}
+
+struct gemini_feed_ctx {
+    cm_sse_parser_t* parser;
+    cm_event_callback_fn sse_cb;
+    void* sse_userdata;
+};
+
+static int gemini_curl_chunk(const char* data, size_t len, void* userdata)
+{
+    struct gemini_feed_ctx* fc = (struct gemini_feed_ctx*)userdata;
+    int consumed = cm_sse_parser_feed(fc->parser, data, len, fc->sse_cb, fc->sse_userdata);
+    if (consumed < 0)
+        return 1;
+    return 0;
+}
+
+int gemini_http_chat_stream(cm_http_client_t* http,
+                            const char* base_url,
+                            const char* api_key,
+                            const cm_chat_request_t* req,
+                            const char* remote_model,
+                            cm_event_callback_fn cb,
+                            void* userdata,
+                            cm_error_t* error)
+{
+    /* Body: same as generateContent but without streaming-only concerns;
+       Gemini streams via alt=sse on the streamGenerateContent method. */
+    char* json = build_gemini_body(req);
+    if (!json) {
+        if (error)
+            error->code = CM_ERR_NOMEM;
+        return CM_ERR_NOMEM;
+    }
+
+    /* URL: {base}/v1beta/models/{model}:streamGenerateContent?alt=sse */
+    char url[1024];
+    int n = snprintf(url,
+                     sizeof(url),
+                     "%s/v1beta/models/%s:streamGenerateContent?alt=sse",
+                     base_url,
+                     remote_model);
+    if (n < 0 || (size_t)n >= sizeof(url)) {
+        free(json);
+        if (error)
+            error->code = CM_ERR_INVALID_ARG;
+        return CM_ERR_INVALID_ARG;
+    }
+
+    char key_hdr[512];
+    snprintf(key_hdr, sizeof(key_hdr), "x-goog-api-key: %s", api_key);
+    const char* hdrs[] = {key_hdr, "Content-Type: application/json", NULL};
+
+    if (cb) {
+        cm_event_t ev = {0};
+        ev.type = CM_EVENT_START;
+        if (cb(&ev, userdata) == CM_STREAM_STOP) {
+            explicit_bzero(key_hdr, sizeof(key_hdr));
+            free(json);
+            if (error)
+                error->code = CM_ERR_CANCELLED;
+            return CM_ERR_CANCELLED;
+        }
+    }
+
+    cm_sse_parser_t* parser = cm_sse_parser_create();
+    cm_tool_assembler_t* asm = cm_tool_assembler_create();
+    if (!parser || !asm) {
+        cm_sse_parser_destroy(parser);
+        cm_tool_assembler_destroy(asm);
+        explicit_bzero(key_hdr, sizeof(key_hdr));
+        free(json);
+        if (error)
+            error->code = CM_ERR_NOMEM;
+        return CM_ERR_NOMEM;
+    }
+
+    gemini_stream_ctx_t ctx = {0};
+    ctx.cb = cb;
+    ctx.userdata = userdata;
+    ctx.asm = asm;
+
+    struct gemini_feed_ctx feed = {parser, gemini_sse_handler, &ctx};
+
+    int status = 0;
+    int rc = cm_http_post_stream(http,
+                                 cm_str_from_cstr(url),
+                                 CM_STR_LIT("application/json"),
+                                 cm_str_from_cstr(json),
+                                 hdrs,
+                                 2,
+                                 gemini_curl_chunk,
+                                 &feed,
+                                 &status,
+                                 120000);
+
+    cm_sse_parser_destroy(parser);
+    cm_tool_assembler_destroy(asm);
+    explicit_bzero(key_hdr, sizeof(key_hdr));
+    free(json);
+
+    if (rc != CM_OK) {
+        if (error) {
+            error->code = rc;
+            error->http_status = status;
+        }
+        if (cb) {
+            cm_event_t ev = {0};
+            ev.type = CM_EVENT_ERROR;
+            ev.as.error.code = rc;
+            ev.as.error.http_status = status;
+            cb(&ev, userdata);
+        }
+        return rc;
+    }
+    if (status != 200) {
+        if (error) {
+            error->code = CM_ERR_HTTP;
+            error->http_status = status;
+        }
+        return CM_ERR_HTTP;
+    }
+
+    if (error)
+        error->code = CM_OK;
+    return CM_OK;
+}
+
+/* Test hook: feed a raw SSE stream (one or more "data:" frames)
+ * through the Gemini stream handler with persistent state. */
+int cm_test_gemini_sse_stream(const char* sse_stream, cm_event_callback_fn cb, void* userdata)
+{
+    cm_sse_parser_t* parser = cm_sse_parser_create();
+    cm_tool_assembler_t* asm = cm_tool_assembler_create();
+    if (!parser || !asm) {
+        cm_sse_parser_destroy(parser);
+        cm_tool_assembler_destroy(asm);
+        return -1;
+    }
+    gemini_stream_ctx_t ctx = {0};
+    ctx.cb = cb;
+    ctx.userdata = userdata;
+    ctx.asm = asm;
+    int consumed =
+        cm_sse_parser_feed(parser, sse_stream, strlen(sse_stream), gemini_sse_handler, &ctx);
+    cm_sse_parser_destroy(parser);
+    cm_tool_assembler_destroy(asm);
+    return consumed;
+}

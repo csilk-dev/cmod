@@ -92,6 +92,22 @@ int anthropic_http_chat(cm_http_client_t* http,
                         cm_error_t* error);
 
 /**
+ * @brief Anthropic Messages API streaming adapter.
+ *
+ * SSE with named events (message_start, content_block_start/delta/stop,
+ * message_delta, message_stop, error) per docs.anthropic.com/en/api/messages-streaming.
+ */
+int anthropic_http_chat_stream(cm_http_client_t* http,
+                               const char* base_url,
+                               const char* api_key,
+                               const char* api_version,
+                               const cm_chat_request_t* req,
+                               const char* remote_model,
+                               cm_event_callback_fn cb,
+                               void* userdata,
+                               cm_error_t* error);
+
+/**
  * @brief Google Gemini generateContent API adapter (sync).
  *
  * @param http         HTTP client handle.
@@ -111,6 +127,21 @@ int gemini_http_chat(cm_http_client_t* http,
                      cm_chat_response_t** resp,
                      cm_error_t* error);
 
+/**
+ * @brief Gemini streamGenerateContent adapter.
+ *
+ * POST .../models/{model}:streamGenerateContent — returns a chunked
+ * JSON array (NOT SSE); each chunk is one GenerateContentResponse.
+ */
+int gemini_http_chat_stream(cm_http_client_t* http,
+                            const char* base_url,
+                            const char* api_key,
+                            const cm_chat_request_t* req,
+                            const char* remote_model,
+                            cm_event_callback_fn cb,
+                            void* userdata,
+                            cm_error_t* error);
+
 #include "cmod/cm_embed.h"
 
 /* ---- Test-only: body builders (exposed for unit testing) ---- */
@@ -119,6 +150,8 @@ char* cm_test_build_anthropic_body(const cm_chat_request_t* req, const char* rem
 char* cm_test_build_gemini_body(const cm_chat_request_t* req);
 char* cm_test_build_embed_body(const cm_embed_request_t* req, const char* remote_model);
 char* cm_test_build_rerank_body(const cm_rerank_request_t* req, const char* remote_model);
+int cm_test_anthropic_sse_stream(const char* sse_stream, cm_event_callback_fn cb, void* userdata);
+int cm_test_gemini_sse_stream(const char* sse_stream, cm_event_callback_fn cb, void* userdata);
 
 /**
  * @brief OpenAI Embeddings adapter.
