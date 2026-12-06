@@ -214,9 +214,9 @@ int main(void)
                    tc->arguments_json.data);
             if (tc->function_name.len == strlen("get_weather") &&
                 strncmp(tc->function_name.data, "get_weather", tc->function_name.len) == 0) {
-                exec_get_weather(tc->arguments_json.data, result, sizeof(result));
+                exec_get_weather(tc->arguments_json.data, result, 256);
             } else {
-                snprintf(result, sizeof(result), "{\"error\":\"unknown tool\"}");
+                snprintf(result, 256, "{\"error\":\"unknown tool\"}");
             }
             printf("tool_result: %s\n", result);
 

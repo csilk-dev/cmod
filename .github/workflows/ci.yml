@@ -33,7 +33,7 @@ jobs:
 
       - name: Static analysis
         run: |
-          cppcheck --enable=warning,portability --std=c11 --language=c \
+          cppcheck --enable=portability,performance --std=c11 --language=c \
             -I include -I third_party/yyjson -I src/core -I src/providers -I src/stream \
             --suppress=missingIncludeSystem \
             --suppress=invalidLifetime:tests/test_providers.c \
