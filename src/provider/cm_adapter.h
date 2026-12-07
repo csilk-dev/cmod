@@ -67,16 +67,28 @@ typedef struct {
 } cm_sse_event_t;
 
 /* ========================================================================
- * 解码后的结果（普通响应）
+ * 解码后的结果（普通响应）。字符串字段指向 result 内部堆缓冲，
+ * 由 cm_result_free 释放。
  * ======================================================================== */
 
 typedef struct {
-    const cm_message_t *message;
+    cm_str_view_t message_text;        /* 助手文本（指向 text_buf） */
+    cm_str_view_t thinking_text;       /* 推理文本（可选） */
+    cm_tool_call_t *tool_calls;        /* 工具调用数组（堆） */
+    size_t tool_call_count;
     cm_finish_reason_t finish_reason;
     cm_usage_t usage;
-    cm_str_view_t request_id;
+    cm_str_view_t request_id;          /* 指向 request_id_buf */
     cm_str_view_t provider_metadata_json;
+    /* 内部存储 */
+    char *text_buf;
+    char request_id_buf[256];
+    char *str_pool;        /* 工具调用等字符串的追加池 */
+    size_t str_pool_len;
+    size_t str_pool_cap;
 } cm_result_t;
+
+void cm_result_free(cm_result_t *r);
 
 /* ========================================================================
  * 事件发射回调：Adapter 将 0..N 个 cm_event_t 派发给调用方
@@ -141,6 +153,12 @@ typedef struct cm_protocol_adapter_vtable {
 void cm_adapter_register(const cm_protocol_adapter_vtable_t *vtable);
 const cm_protocol_adapter_vtable_t *cm_adapter_lookup(cm_protocol_t protocol);
 void cm_adapter_init_builtin(void);
+
+/* 释放 cm_result_t 内部堆缓冲 */
+void cm_result_free(cm_result_t *r);
+
+/* 向 result 的字符串池追加，返回指向池内的视图 */
+cm_str_view_t cm_result_store_str(cm_result_t *r, const char *src, size_t len);
 
 #ifdef __cplusplus
 }

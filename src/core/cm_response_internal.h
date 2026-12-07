@@ -17,6 +17,18 @@ bool cm_chat_response_set_request_id(cm_chat_response_t *r,
 bool cm_chat_response_set_provider_metadata(cm_chat_response_t *r,
                                             const char *s, size_t len);
 
+/* 内部填充：助手文本内容（拷贝为拥有一个 TEXT part 的 message） */
+bool cm_chat_response_set_content(cm_chat_response_t *r,
+                                  const char *text, size_t len);
+
+/* 内部填充：finish reason / usage / tool_calls */
+void cm_chat_response_set_finish_reason(cm_chat_response_t *r,
+                                        cm_finish_reason_t fr);
+void cm_chat_response_set_usage(cm_chat_response_t *r, const cm_usage_t *u);
+bool cm_chat_response_set_tool_calls(cm_chat_response_t *r,
+                                     const cm_tool_call_t *calls,
+                                     size_t count);
+
 #ifdef __cplusplus
 }
 #endif

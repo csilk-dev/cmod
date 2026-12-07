@@ -331,35 +331,107 @@ static cm_status_t openai_decode_response(
         return CM_ERR_PROTOCOL;
     }
 
-    out->request_id = yy_to_view(yyjson_obj_get(root, "id"));
+    /* error 字段（厂商错误体） */
+    yyjson_val *err = yyjson_obj_get(root, "error");
+    if (err != NULL) {
+        const char *msg = yyjson_get_str(yyjson_obj_get(err, "message"));
+        const char *code = yyjson_get_str(yyjson_obj_get(err, "code"));
+        if (error != NULL) {
+            error->code = CM_ERR_PROVIDER;
+            error->http_status = http->http_status;
+            if (msg) cm_error_set_message(error, msg);
+            (void)code;
+        }
+        yyjson_doc_free(doc);
+        return CM_ERR_PROVIDER;
+    }
+
+    /* request_id：拷贝到 result 内部缓冲，避免 doc 释放后悬空 */
+    cm_str_view_t id = yy_to_view(yyjson_obj_get(root, "id"));
+    if (id.data != NULL) {
+        size_t n = id.len < sizeof(out->request_id_buf) - 1 ? id.len : sizeof(out->request_id_buf) - 1;
+        memcpy(out->request_id_buf, id.data, n);
+        out->request_id_buf[n] = '\0';
+        out->request_id = (cm_str_view_t){ .data = out->request_id_buf, .len = n };
+    }
 
     yyjson_val *usage = yyjson_obj_get(root, "usage");
     if (usage != NULL) {
         yyjson_val *pi = yyjson_obj_get(usage, "prompt_tokens");
         yyjson_val *co = yyjson_obj_get(usage, "completion_tokens");
         yyjson_val *tt = yyjson_obj_get(usage, "total_tokens");
+        yyjson_val *rt = yyjson_obj_get(usage, "completion_tokens_details");
         out->usage.input_tokens = pi ? yyjson_get_uint(pi) : 0;
         out->usage.output_tokens = co ? yyjson_get_uint(co) : 0;
         out->usage.total_tokens = tt ? yyjson_get_uint(tt) : 0;
+        if (rt != NULL) {
+            yyjson_val *rr = yyjson_obj_get(rt, "reasoning_tokens");
+            if (rr) out->usage.reasoning_tokens = yyjson_get_uint(rr);
+        }
         out->usage.available = true;
     }
 
-    /* choices[0].message */
+    /* choices[0] */
     yyjson_val *choices = yyjson_obj_get(root, "choices");
     if (yyjson_is_arr(choices) && yyjson_arr_size(choices) > 0) {
         yyjson_val *c0 = yyjson_arr_get(choices, 0);
-        out->finish_reason = CM_FINISH_STOP;
         yyjson_val *fr = yyjson_obj_get(c0, "finish_reason");
         if (fr != NULL) {
             const char *f = yyjson_get_str(fr);
             if (f != NULL) {
                 if (strcmp(f, "length") == 0) out->finish_reason = CM_FINISH_LENGTH;
-                else if (strcmp(f, "tool_calls") == 0)
-                    out->finish_reason = CM_FINISH_TOOL_CALL;
-                else if (strcmp(f, "content_filter") == 0)
-                    out->finish_reason = CM_FINISH_CONTENT_FILTER;
-                else if (strcmp(f, "stop") == 0)
-                    out->finish_reason = CM_FINISH_STOP;
+                else if (strcmp(f, "tool_calls") == 0) out->finish_reason = CM_FINISH_TOOL_CALL;
+                else if (strcmp(f, "content_filter") == 0) out->finish_reason = CM_FINISH_CONTENT_FILTER;
+                else out->finish_reason = CM_FINISH_STOP;
+            }
+        }
+        yyjson_val *message = yyjson_obj_get(c0, "message");
+        if (message != NULL) {
+            /* content 文本：拷贝到 text_buf */
+            cm_str_view_t content = yy_to_view(yyjson_obj_get(message, "content"));
+            if (content.data != NULL && content.len > 0) {
+                out->text_buf = malloc(content.len + 1);
+                if (out->text_buf != NULL) {
+                    memcpy(out->text_buf, content.data, content.len);
+                    out->text_buf[content.len] = '\0';
+                    out->message_text = (cm_str_view_t){ .data = out->text_buf, .len = content.len };
+                }
+            }
+            /* reasoning_content（部分兼容服务） */
+            cm_str_view_t rc = yy_to_view(yyjson_obj_get(message, "reasoning_content"));
+            if (rc.data != NULL && rc.len > 0) {
+                size_t old = out->text_buf ? strlen(out->text_buf) : 0;
+                char *nb = realloc(out->text_buf, old + rc.len + 1);
+                if (nb != NULL) {
+                    memcpy(nb + old, rc.data, rc.len);
+                    nb[old + rc.len] = '\0';
+                    out->thinking_text = (cm_str_view_t){ .data = nb, .len = rc.len };
+                    out->text_buf = nb;
+                }
+            }
+            /* tool_calls：字符串存入 result 字符串池 */
+            yyjson_val *tcs = yyjson_obj_get(message, "tool_calls");
+            if (yyjson_is_arr(tcs)) {
+                size_t n = yyjson_arr_size(tcs);
+                if (n > 0) {
+                    out->tool_calls = calloc(n, sizeof(cm_tool_call_t));
+                    if (out->tool_calls != NULL) {
+                        out->tool_call_count = n;
+                        for (size_t i = 0; i < n; i++) {
+                            yyjson_val *tc = yyjson_arr_get(tcs, i);
+                            cm_tool_call_t *dst = &out->tool_calls[i];
+                            const char *idv = yyjson_get_str(yyjson_obj_get(tc, "id"));
+                            dst->id = cm_result_store_str(out, idv ? idv : "", idv ? strlen(idv) : 0);
+                            yyjson_val *fn = yyjson_obj_get(tc, "function");
+                            if (fn != NULL) {
+                                const char *nm = yyjson_get_str(yyjson_obj_get(fn, "name"));
+                                const char *ar = yyjson_get_str(yyjson_obj_get(fn, "arguments"));
+                                dst->name = cm_result_store_str(out, nm ? nm : "", nm ? strlen(nm) : 0);
+                                dst->arguments_json = cm_result_store_str(out, ar ? ar : "", ar ? strlen(ar) : 0);
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -367,7 +439,6 @@ static cm_status_t openai_decode_response(
     yyjson_doc_free(doc);
     return CM_OK;
 }
-
 /* ========================================================================
  * 流状态机：创建 / 销毁 / 工具槽位
  * ======================================================================== */

@@ -54,6 +54,7 @@ endif()
 
 find_package(CURL REQUIRED)
 find_package(yyjson REQUIRED CONFIG)
+find_package(Threads REQUIRED)
 
 if(CMODEL_WITH_LIBUV)
     find_package(LibUV REQUIRED)
@@ -112,7 +113,7 @@ foreach(tgt cmodel cmodel_static)
         target_include_directories(${tgt} PRIVATE
             src/core src/error src/utils src/transport src/stream src/provider
         )
-        target_link_libraries(${tgt} PUBLIC CURL::libcurl yyjson::yyjson)
+        target_link_libraries(${tgt} PUBLIC CURL::libcurl yyjson::yyjson Threads::Threads)
         if(CMODEL_BUILD_OPENAI)
             target_compile_definitions(${tgt} PRIVATE CMODEL_HAVE_OPENAI_CHAT=1)
             target_include_directories(${tgt} PRIVATE src/providers/openai_chat)
