@@ -1,6 +1,7 @@
 #include "cm_sse_parser.h"
 #include "cm_error.h"
 #include <string.h>
+#include <limits.h>
 #include <stdlib.h>
 
 #define CM_SSE_DEFAULT_EVENT_MAX  (64u * 1024u)
@@ -72,7 +73,7 @@ static cm_sse_parser_t *sse_new_storage(const cm_sse_parser_config_t *config,
 
 cm_sse_parser_t *cm_sse_parser_create(const cm_sse_parser_config_t *config,
                                       cm_error_t *error) {
-    if (error != NULL) cm_error_init(error, NULL);
+    /* error 由调用方 cm_error_init() 初始化；库内不再 re-init */
     cm_sse_parser_t *p = sse_new_storage(config, error);
     if (p == NULL) return NULL;
     if (error != NULL) error->code = CM_OK;
@@ -131,9 +132,10 @@ static bool sse_process_field(cm_sse_parser_t *p, const char *line, size_t len) 
         }
         char *f = sse_field_grow(p, &p->data_field, total);
         if (f == NULL) return false;
-        if (sep) f[p->data_len - sep] = '\n';
-        if (value_len > 0) memcpy(f + p->data_len, value, value_len);
-        p->data_field[p->data_len] = '\0';
+        if (sep) f[p->data_len] = '\n';
+        if (value_len > 0) memcpy(f + p->data_len + sep, value, value_len);
+        f[total] = '\0';
+        p->data_len = total;
     } else if (field_len == 5 && memcmp(field, "event", 5) == 0) {
         char *f = sse_field_grow(p, &p->ev_field, value_len);
         if (f == NULL) return false;
@@ -148,12 +150,14 @@ static bool sse_process_field(cm_sse_parser_t *p, const char *line, size_t len) 
         p->id_len = value_len;
     } else if (field_len == 5 && memcmp(field, "retry", 5) == 0) {
         int v = 0;
+        bool overflow = false;
         for (size_t i = 0; i < value_len; i++) {
             if (value[i] < '0' || value[i] > '9') break;
+            if (v > (INT_MAX - 9) / 10) { overflow = true; break; }
             v = v * 10 + (value[i] - '0');
         }
-        p->retry_val = v;
-        p->has_retry = true;
+        p->retry_val = overflow ? 0 : v; /* 溢出视为无效（0ms） */
+        p->has_retry = !overflow;
     }
     /* 未知字段忽略 */
     return true;
@@ -204,6 +208,32 @@ static bool sse_scan_line(const char *buf, size_t buf_len,
     return false;
 }
 
+/* 处理一条非空、非注释行（field:value），累积到当前事件字段。
+ * 返回 false 表示事件超限或 OOM，调用方统一按 CM_ERR_PROTOCOL 处理 */
+static bool sse_consume_line(cm_sse_parser_t *p, const char *line, size_t line_len) {
+    char line_storage[512];
+    char *copy = line_storage;
+    bool on_stack = true;
+    if (line_len > sizeof(line_storage) - 1) {
+        copy = p->allocator->malloc_fn(p->allocator->ctx, line_len + 1);
+        if (copy == NULL) return false; /* OOM */
+        on_stack = false;
+    }
+    memcpy(copy, line, line_len);
+    copy[line_len] = '\0';
+
+    bool ok = true;
+    if (copy[0] == ':') {
+        /* 注释 / heartbeat，忽略 */
+    } else {
+        ok = sse_process_field(p, copy, line_len);
+    }
+    if (!on_stack) {
+        p->allocator->free_fn(p->allocator->ctx, copy);
+    }
+    return ok;
+}
+
 cm_status_t cm_sse_parser_feed(cm_sse_parser_t *parser,
                                const void *data, size_t len,
                                cm_sse_callback_fn callback, void *userdata) {
@@ -218,10 +248,13 @@ cm_status_t cm_sse_parser_feed(cm_sse_parser_t *parser,
         parser->buf_len += len;
     }
 
-    /* 逐行消费；每遇到空行（事件边界）即派发 */
-    while (parser->buf_len > 0) {
+    /* 逐行消费；每遇到空行（事件边界）即派发。
+     * 用读偏移代替每行 memmove（摊销 O(n)，避免高速流 O(n²)） */
+    size_t read = 0;
+    while (read < parser->buf_len) {
         size_t line_len = 0, term_len = 0;
-        if (!sse_scan_line(parser->buf, parser->buf_len, &line_len, &term_len)) {
+        if (!sse_scan_line(parser->buf + read, parser->buf_len - read,
+                           &line_len, &term_len)) {
             break; /* 尾部不完整行，等待更多数据 */
         }
 
@@ -230,35 +263,20 @@ cm_status_t cm_sse_parser_feed(cm_sse_parser_t *parser,
             cm_status_t rc = sse_dispatch(parser, callback, userdata);
             if (rc != CM_OK) return rc;
         } else {
-            char line_storage[512];
-            char *line = line_storage;
-            bool line_on_stack = true;
-            if (line_len > sizeof(line_storage) - 1) {
-                line = parser->allocator->malloc_fn(parser->allocator->ctx, line_len + 1);
-                if (line == NULL) return CM_ERR_NO_MEMORY;
-                line_on_stack = false;
-            }
-            memcpy(line, parser->buf, line_len);
-            line[line_len] = '\0';
-
-            bool ok = true;
-            if (line[0] == ':') {
-                /* 注释 / heartbeat，忽略 */
-            } else {
-                ok = sse_process_field(parser, line, line_len);
-            }
-
-            if (!line_on_stack) {
-                parser->allocator->free_fn(parser->allocator->ctx, line);
-            }
+            bool ok = sse_consume_line(parser, parser->buf + read, line_len);
             if (!ok) {
                 parser->buf_len = 0;
                 return CM_ERR_PROTOCOL; /* 事件超限 */
             }
         }
 
-        parser->buf_len -= (line_len + term_len);
-        memmove(parser->buf, parser->buf + (line_len + term_len), parser->buf_len);
+        read += line_len + term_len;
+        if (read >= parser->buf_len / 2) {
+            size_t kept = parser->buf_len - read;
+            if (kept > 0) memmove(parser->buf, parser->buf + read, kept);
+            parser->buf_len = kept;
+            read = 0;
+        }
     }
 
     return CM_OK;
@@ -267,8 +285,28 @@ cm_status_t cm_sse_parser_feed(cm_sse_parser_t *parser,
 cm_status_t cm_sse_parser_flush(cm_sse_parser_t *parser,
                                 cm_sse_callback_fn callback, void *userdata) {
     if (parser == NULL) return CM_ERR_INVALID_ARGUMENT;
-    /* 流结束：冲刷可能未闭合的事件（EOF 视为空行边界） */
-    cm_status_t rc = sse_dispatch(parser, callback, userdata);
+    /* 先消费剩余未终止的行（EOF 时最后一条行无换行也算完整），
+     * 再将空余事件作为最终事件边界派发 */
+    size_t read = 0;
+    while (read < parser->buf_len) {
+        size_t line_len = 0, term_len = 0;
+        if (sse_scan_line(parser->buf + read, parser->buf_len - read,
+                         &line_len, &term_len)) {
+            if (line_len > 0 && !sse_consume_line(parser, parser->buf + read, line_len)) {
+                parser->buf_len = 0;
+                return CM_ERR_PROTOCOL;
+            }
+            read += line_len + term_len;
+        } else {
+            /* 最后一行（无行尾）：视为完整行 */
+            line_len = parser->buf_len - read;
+            if (line_len > 0 && !sse_consume_line(parser, parser->buf + read, line_len)) {
+                parser->buf_len = 0;
+                return CM_ERR_PROTOCOL;
+            }
+            break;
+        }
+    }
     parser->buf_len = 0;
-    return rc;
+    return sse_dispatch(parser, callback, userdata);
 }

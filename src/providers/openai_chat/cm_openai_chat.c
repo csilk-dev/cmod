@@ -42,12 +42,16 @@ typedef struct {
  * 字符串辅助（http 请求缓冲用普通堆内存；Transport 负责释放）
  * ======================================================================== */
 
-static char *str_dup_cat(const char *a, size_t la, const char *b, size_t lb) {
-    char *out = malloc(la + lb + 1);
+/* 堆上字符串拼接（用指定分配器，NULL 回退默认分配器） */
+static char *str_dup_cat(const cm_allocator_t *a,
+                        const char *s1, size_t l1, const char *s2, size_t l2) {
+    const cm_allocator_t *al = (a != NULL && a->malloc_fn != NULL)
+        ? a : cm_default_allocator();
+    char *out = al->malloc_fn(al->ctx, l1 + l2 + 1);
     if (out == NULL) return NULL;
-    if (la) memcpy(out, a, la);
-    if (lb) memcpy(out + la, b, lb);
-    out[la + lb] = '\0';
+    if (l1) memcpy(out, s1, l1);
+    if (l2) memcpy(out + l1, s2, l2);
+    out[l1 + l2] = '\0';
     return out;
 }
 
@@ -58,10 +62,12 @@ static cm_str_view_t yy_to_view(yyjson_val *node) {
     return (cm_str_view_t){ .data = val, .len = strlen(val) };
 }
 
-/* 追加到动态 C 字符串（realloc 管理） */
-static bool append_grow(char **buf, const char *add, size_t add_len) {
+/* 追加到动态 C 字符串（用指定分配器管理 realloc） */
+static bool append_grow(const cm_allocator_t *a, char **buf, const char *add, size_t add_len) {
     size_t cur = *buf ? strlen(*buf) : 0;
-    char *nb = realloc(*buf, cur + add_len + 1);
+    const cm_allocator_t *al = (a != NULL && a->realloc_fn != NULL)
+        ? a : cm_default_allocator();
+    char *nb = al->realloc_fn(al->ctx, *buf, cur + add_len + 1);
     if (nb == NULL) return false;
     memcpy(nb + cur, add, add_len);
     nb[cur + add_len] = '\0';
@@ -85,7 +91,7 @@ static const char *role_name(cm_role_t role) {
  * 使用 yyjson mutable API：doc 作为 allocator，arr_add_val(arr, val)
  * ======================================================================== */
 static bool encode_message(yyjson_mut_doc *doc, yyjson_mut_val *arr,
-                           const cm_message_t *msg) {
+                           const cm_message_t *msg, const cm_allocator_t *a) {
     yyjson_mut_val *obj = yyjson_mut_obj(doc);
     if (obj == NULL) return false;
     yyjson_mut_obj_add_strcpy(doc, obj, "role", role_name(msg->role));
@@ -109,7 +115,7 @@ static bool encode_message(yyjson_mut_doc *doc, yyjson_mut_val *arr,
             size_t total = 0;
             for (size_t i = 0; i < msg->part_count; i++)
                 total += msg->parts[i].as.text.len;
-            char *buf = malloc(total + 1);
+            char *buf = a->malloc_fn(a->ctx, total + 1);
             if (buf == NULL) return false;
             size_t off = 0;
             for (size_t i = 0; i < msg->part_count; i++) {
@@ -119,7 +125,7 @@ static bool encode_message(yyjson_mut_doc *doc, yyjson_mut_val *arr,
             }
             buf[total] = '\0';
             yyjson_mut_obj_add_strcpy(doc, obj, "content", buf);
-            free(buf);
+            a->free_fn(a->ctx, buf);
         } else {
             yyjson_mut_val *carr = yyjson_mut_arr(doc);
             for (size_t i = 0; i < msg->part_count; i++) {
@@ -178,7 +184,11 @@ static cm_status_t openai_encode_request(
         return CM_ERR_INVALID_ARGUMENT;
     }
 
-    out->url = str_dup_cat(op->base_url.data, op->base_url.len,
+    const cm_allocator_t *a =
+        (op->allocator != NULL && op->allocator->malloc_fn != NULL)
+            ? op->allocator : cm_default_allocator();
+
+    out->url = str_dup_cat(a, op->base_url.data, op->base_url.len,
                            CM_OPENAI_CHAT_PATH, strlen(CM_OPENAI_CHAT_PATH));
     if (out->url == NULL) {
         if (error != NULL) error->code = CM_ERR_NO_MEMORY;
@@ -189,7 +199,7 @@ static cm_status_t openai_encode_request(
     yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
     if (doc == NULL) {
         if (error != NULL) error->code = CM_ERR_NO_MEMORY;
-        free(out->url); out->url = NULL;
+        a->free_fn(a->ctx, out->url); out->url = NULL;
         return CM_ERR_NO_MEMORY;
     }
     yyjson_mut_val *root = yyjson_mut_obj(doc);
@@ -202,9 +212,9 @@ static cm_status_t openai_encode_request(
 
     yyjson_mut_val *msgs = yyjson_mut_arr(doc);
     for (size_t i = 0; i < req->message_count; i++) {
-        if (!encode_message(doc, msgs, &req->messages[i])) {
+        if (!encode_message(doc, msgs, &req->messages[i], a)) {
             yyjson_mut_doc_free(doc);
-            free(out->url); out->url = NULL;
+            a->free_fn(a->ctx, out->url); out->url = NULL;
             if (error != NULL) error->code = CM_ERR_NO_MEMORY;
             return CM_ERR_NO_MEMORY;
         }
@@ -261,22 +271,23 @@ static cm_status_t openai_encode_request(
     out->body = yyjson_mut_write(doc, 0, NULL);
     if (out->body == NULL) {
         yyjson_mut_doc_free(doc);
-        free(out->url); out->url = NULL;
+        a->free_fn(a->ctx, out->url); out->url = NULL;
         if (error != NULL) error->code = CM_ERR_NO_MEMORY;
         return CM_ERR_NO_MEMORY;
     }
     out->body_len = strlen(out->body);
+    out->allocator = a;
     yyjson_mut_doc_free(doc);
 
-    char *auth = str_dup_cat("Authorization: Bearer ", 20,
+    char *auth = str_dup_cat(a, "Authorization: Bearer ", 20,
                              cred ? cred->raw_secret : "",
                              cred ? cred->raw_secret_len : 0);
-    out->headers = (char **)malloc(sizeof(char *) * 2);
+    out->headers = (char **)a->malloc_fn(a->ctx, sizeof(char *) * 2);
     if (out->headers == NULL || auth == NULL) {
-        free(out->body); out->body = NULL;
-        free(out->url); out->url = NULL;
-        free(auth);
-        free(out->headers); out->headers = NULL;
+        a->free_fn(a->ctx, out->body); out->body = NULL;
+        a->free_fn(a->ctx, out->url); out->url = NULL;
+        a->free_fn(a->ctx, auth);
+        a->free_fn(a->ctx, out->headers); out->headers = NULL;
         if (error != NULL) error->code = CM_ERR_NO_MEMORY;
         return CM_ERR_NO_MEMORY;
     }
@@ -287,14 +298,18 @@ static cm_status_t openai_encode_request(
     return CM_OK;
 }
 
-/* 释放 encode_request 产出的堆内存（供 Transport/Core 调用） */
-void cm_openai_http_request_free(cm_http_request_t *out) {
+/* 释放 encode_request 产出的堆内存（vtable 回调；使用 req 内记录的分配器）。
+ * 注意：headers[0] 为字符串字面量，释放循环必须从下标 1 开始。 */
+static void openai_free_http_request(void *adapter_ctx, cm_http_request_t *out) {
+    (void)adapter_ctx;
     if (out == NULL) return;
-    if (out->url) { free(out->url); out->url = NULL; }
-    if (out->body) { free(out->body); out->body = NULL; }
+    const cm_allocator_t *a = (out->allocator != NULL && out->allocator->free_fn != NULL)
+        ? out->allocator : cm_default_allocator();
+    if (out->url) { a->free_fn(a->ctx, out->url); out->url = NULL; }
+    if (out->body) { a->free_fn(a->ctx, out->body); out->body = NULL; }
     if (out->headers) {
-        for (size_t i = 1; i < out->header_count; i++) free(out->headers[i]);
-        free(out->headers); out->headers = NULL;
+        for (size_t i = 1; i < out->header_count; i++) a->free_fn(a->ctx, out->headers[i]);
+        a->free_fn(a->ctx, out->headers); out->headers = NULL;
     }
     out->header_count = 0;
 }
@@ -306,10 +321,13 @@ static cm_status_t openai_decode_response(
     void *adapter_ctx,
     const cm_http_response_t *http,
     cm_result_t *out,
+    const cm_allocator_t *allocator,
     cm_error_t *error)
 {
     (void)adapter_ctx;
     memset(out, 0, sizeof(*out));
+    out->allocator = (allocator != NULL && allocator->malloc_fn != NULL)
+        ? allocator : cm_default_allocator();
     out->finish_reason = CM_FINISH_STOP;
 
     yyjson_doc *doc = yyjson_read(http->body, http->body_len, 0);
@@ -390,7 +408,8 @@ static cm_status_t openai_decode_response(
             /* content 文本：拷贝到 text_buf */
             cm_str_view_t content = yy_to_view(yyjson_obj_get(message, "content"));
             if (content.data != NULL && content.len > 0) {
-                out->text_buf = malloc(content.len + 1);
+                out->text_buf = out->allocator->malloc_fn(
+                    out->allocator->ctx, content.len + 1);
                 if (out->text_buf != NULL) {
                     memcpy(out->text_buf, content.data, content.len);
                     out->text_buf[content.len] = '\0';
@@ -401,7 +420,8 @@ static cm_status_t openai_decode_response(
             cm_str_view_t rc = yy_to_view(yyjson_obj_get(message, "reasoning_content"));
             if (rc.data != NULL && rc.len > 0) {
                 size_t old = out->text_buf ? strlen(out->text_buf) : 0;
-                char *nb = realloc(out->text_buf, old + rc.len + 1);
+                char *nb = out->allocator->realloc_fn(
+                    out->allocator->ctx, out->text_buf, old + rc.len + 1);
                 if (nb != NULL) {
                     memcpy(nb + old, rc.data, rc.len);
                     nb[old + rc.len] = '\0';
@@ -414,8 +434,10 @@ static cm_status_t openai_decode_response(
             if (yyjson_is_arr(tcs)) {
                 size_t n = yyjson_arr_size(tcs);
                 if (n > 0) {
-                    out->tool_calls = calloc(n, sizeof(cm_tool_call_t));
+                    out->tool_calls = out->allocator->malloc_fn(
+                        out->allocator->ctx, n * sizeof(cm_tool_call_t));
                     if (out->tool_calls != NULL) {
+                        memset(out->tool_calls, 0, n * sizeof(cm_tool_call_t));
                         out->tool_call_count = n;
                         for (size_t i = 0; i < n; i++) {
                             yyjson_val *tc = yyjson_arr_get(tcs, i);
@@ -469,9 +491,9 @@ static void openai_stream_state_destroy(void *adapter_ctx, void *stream_state) {
     if (st == NULL) return;
     const cm_allocator_t *a = st->allocator;
     for (size_t i = 0; i < st->tool_count; i++) {
-        free(st->tools[i].id);
-        free(st->tools[i].name);
-        free(st->tools[i].args);
+        a->free_fn(a->ctx, st->tools[i].id);
+        a->free_fn(a->ctx, st->tools[i].name);
+        a->free_fn(a->ctx, st->tools[i].args);
     }
     a->free_fn(a->ctx, st);
 }
@@ -537,6 +559,7 @@ static cm_status_t openai_decode_stream_event(
     }
     st->emit = emit;
     st->emit_ctx = emit_ctx;
+    const cm_allocator_t *a = st->allocator;
 
     /* [DONE] 终止标记（仅 OpenAI 兼容协议） */
     if (strcmp(sse->data, "[DONE]") == 0) {
@@ -601,19 +624,30 @@ static cm_status_t openai_decode_stream_event(
                     yyjson_val *idv = yyjson_obj_get(tc, "id");
                     if (idv != NULL) {
                         const char *v = yyjson_get_str(idv);
-                        if (v) { free(st->tools[slot].id); st->tools[slot].id = strdup(v); st->tools[slot].has_id = true; }
+                        if (v) {
+                            a->free_fn(a->ctx, st->tools[slot].id);
+                            st->tools[slot].id =
+                                str_dup_cat(a, v, strlen(v), NULL, 0);
+                            st->tools[slot].has_id = true;
+                        }
                     }
                     yyjson_val *fn = yyjson_obj_get(tc, "function");
                     if (fn != NULL) {
                         yyjson_val *nm = yyjson_obj_get(fn, "name");
                         if (nm != NULL) {
                             const char *v = yyjson_get_str(nm);
-                            if (v) { free(st->tools[slot].name); st->tools[slot].name = strdup(v); }
+                            if (v) {
+                                a->free_fn(a->ctx, st->tools[slot].name);
+                                st->tools[slot].name =
+                                    str_dup_cat(a, v, strlen(v), NULL, 0);
+                            }
                         }
                         yyjson_val *ar = yyjson_obj_get(fn, "arguments");
                         if (ar != NULL) {
                             const char *v = yyjson_get_str(ar);
-                            if (v && *v) append_grow(&st->tools[slot].args, v, strlen(v));
+                            if (v && *v) {
+                                append_grow(a, &st->tools[slot].args, v, strlen(v));
+                            }
                         }
                     }
                     /* 发射 delta 事件 */
@@ -673,11 +707,12 @@ static void openai_destroy(void *adapter_ctx) {
 }
 
 static const cm_protocol_adapter_vtable_t g_openai_chat_vtable = {
-    .abi_version = 1,
+    .abi_version = 2,
     .name = { .data = "openai-chat", .len = 11 },
     .protocol = CM_PROTOCOL_OPENAI_CHAT,
     .encode_request = openai_encode_request,
     .decode_response = openai_decode_response,
+    .free_http_request = openai_free_http_request,
     .stream_state_create = openai_stream_state_create,
     .decode_stream_event = openai_decode_stream_event,
     .stream_state_finish = openai_stream_state_finish,

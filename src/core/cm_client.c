@@ -84,10 +84,6 @@ cm_client_t *cm_client_create(
             ? &config->allocator
             : cm_default_allocator();
 
-    if (error != NULL) {
-        cm_error_init(error, NULL);
-    }
-
     cm_client_t *client = allocator->malloc_fn(
         allocator->ctx, sizeof(cm_client_t));
     if (client == NULL) {
@@ -241,7 +237,11 @@ void cm_client_destroy(cm_client_t *client) {
     if (client == NULL) return;
     const cm_allocator_t *allocator = client->allocator;
     if (client->pool != NULL) cm_curl_pool_destroy(client->pool);
-    allocator->free_fn(allocator->ctx, client);
+    if (allocator != NULL && allocator->free_fn != NULL) {
+        allocator->free_fn(allocator->ctx, client);
+    } else {
+        free(client);
+    }
 }
 
 /* ========================================================================
@@ -364,6 +364,7 @@ cm_status_t cm_chat(
             .base_url = r.endpoint->config.base_url,
             .remote_model = r.model->config.remote_model,
             .stream = false,
+            .allocator = client->allocator,
         };
 
         const int max_attempts = 3;
@@ -380,16 +381,16 @@ cm_status_t cm_chat(
 
             /* 凭证已注入 Header，立即擦除临时密钥缓冲 */
             memset_explicit(secret, sizeof(secret), sizeof(secret));
-            /* 释放编码产物（url/body/headers） */
-            extern void cm_openai_http_request_free(cm_http_request_t *);
-            cm_openai_http_request_free(&http_req);
+            /* 释放编码产物（url/body/headers；各 Adapter 自己的 vtable 回调） */
+            r.adapter->free_http_request(NULL, &http_req);
 
             bool retryable = cm_should_retry(rc, tres.http_status,
                                              tres.request_sent, false);
             if (rc == CM_OK || !retryable || attempt == max_attempts - 1) {
                 if (rc == CM_OK) {
                     cm_result_t result;
-                    rc = r.adapter->decode_response(NULL, &tres.resp, &result, error);
+                    rc = r.adapter->decode_response(NULL, &tres.resp, &result,
+                                                    client->allocator, error);
                     if (rc == CM_OK && response != NULL) {
                         cm_chat_response_t *resp =
                             cm_chat_response_create(client->allocator);
@@ -416,9 +417,9 @@ cm_status_t cm_chat(
                 return rc;
             }
 
-            /* 可重试：退避后继续 */
+            /* 可重试：退避后继续（优先用服务端 Retry-After） */
             int64_t delay = cm_retry_compute_delay_ms(
-                attempt, error ? error->retry_after_ms : 0, NULL);
+                attempt, tres.retry_after_ms, NULL);
             cm_transport_result_free(&tres);
             if (cancel_token && cm_cancel_token_is_cancelled(cancel_token)) {
                 if (error != NULL) {
@@ -507,14 +508,14 @@ cm_status_t cm_chat_stream(
             .base_url = r.endpoint->config.base_url,
             .remote_model = r.model->config.remote_model,
             .stream = true,
+            .allocator = client->allocator,
         };
 
         cm_http_request_t http_req;
         rc = r.adapter->encode_request(NULL, &op, &cred, &http_req, error);
         memset_explicit(secret, sizeof(secret), sizeof(secret));
         if (rc != CM_OK) {
-            extern void cm_openai_http_request_free(cm_http_request_t *);
-            cm_openai_http_request_free(&http_req);
+            r.adapter->free_http_request(NULL, &http_req);
             return rc;
         }
 
@@ -524,8 +525,7 @@ cm_status_t cm_chat_stream(
             cm_event_t ev = {0};
             ev.type = CM_EVENT_START;
             if (emit_trampoline(&ev, &wrap0) == CM_STREAM_STOP) {
-                extern void cm_openai_http_request_free(cm_http_request_t *);
-                cm_openai_http_request_free(&http_req);
+                r.adapter->free_http_request(NULL, &http_req);
                 if (error != NULL) {
                     error->code = CM_ERR_CANCELLED;
                     cm_error_set_message(error, "stopped at START event");
@@ -539,8 +539,7 @@ cm_status_t cm_chat_stream(
         pc.allocator = client->allocator;
         cm_sse_parser_t *parser = cm_sse_parser_create(&pc, error);
         if (parser == NULL) {
-            extern void cm_openai_http_request_free(cm_http_request_t *);
-            cm_openai_http_request_free(&http_req);
+            r.adapter->free_http_request(NULL, &http_req);
             return error ? error->code : CM_ERR_NO_MEMORY;
         }
 
@@ -549,8 +548,7 @@ cm_status_t cm_chat_stream(
                                             &stream_state, error);
         if (rc != CM_OK) {
             cm_sse_parser_destroy(parser);
-            extern void cm_openai_http_request_free(cm_http_request_t *);
-            cm_openai_http_request_free(&http_req);
+            r.adapter->free_http_request(NULL, &http_req);
             return rc;
         }
 
@@ -575,8 +573,7 @@ cm_status_t cm_chat_stream(
 
         r.adapter->stream_state_destroy(NULL, stream_state);
         cm_sse_parser_destroy(parser);
-        extern void cm_openai_http_request_free(cm_http_request_t *);
-        cm_openai_http_request_free(&http_req);
+        r.adapter->free_http_request(NULL, &http_req);
 
         if (rc == CM_OK && wrap.stop) rc = CM_ERR_CANCELLED;
         return rc;

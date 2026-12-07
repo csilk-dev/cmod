@@ -19,6 +19,8 @@ typedef struct {
     struct curl_slist *header_list;
     long http_status;
     bool request_sent;          /* 请求是否已发出（用于重试判定） */
+    int64_t retry_after_ms;     /* 服务端 Retry-After（ms，仅解析整数秒形式），0 = 未知 */
+    const cm_allocator_t *allocator; /* 拥有 body_buf/resp.headers 的分配器，NULL = 默认 */
 } cm_transport_result_t;
 
 /* 同步执行一条内部 HTTP 请求（从池中借出 easy handle） */

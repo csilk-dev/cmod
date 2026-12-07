@@ -21,4 +21,7 @@ void cm_curl_pool_return(cm_curl_pool_t *pool, CURL *handle);
 
 void cm_curl_pool_destroy(cm_curl_pool_t *pool);
 
+/* 池所用分配器（transport 层把响应缓冲归到同一分配器下） */
+const cm_allocator_t *cm_curl_pool_allocator(cm_curl_pool_t *pool);
+
 #endif

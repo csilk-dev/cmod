@@ -32,6 +32,8 @@ typedef struct {
     size_t header_count;
     char *body;             /* 请求体（Adapter 拥有） */
     size_t body_len;
+    /* 拥有上述堆内存的分配器（encode_request 设置，free 时回用，NULL = 默认分配器） */
+    const cm_allocator_t *allocator;
 } cm_http_request_t;
 
 typedef struct {
@@ -52,6 +54,7 @@ typedef struct {
     cm_str_view_t base_url;      /* Endpoint 的 base_url（Core 解析） */
     cm_str_view_t remote_model;  /* 服务端实际 model 字段（Core 解析） */
     bool stream;                 /* 是否请求流式响应 */
+    const cm_allocator_t *allocator; /* 客户端分配器（Core 注入，NULL = 默认） */
 } cm_operation_t;
 
 /* ========================================================================
@@ -86,6 +89,7 @@ typedef struct {
     char *str_pool;        /* 工具调用等字符串的追加池 */
     size_t str_pool_len;
     size_t str_pool_cap;
+    const cm_allocator_t *allocator; /* 拥有上述堆缓冲的分配器（decode 时设置） */
 } cm_result_t;
 
 void cm_result_free(cm_result_t *r);
@@ -119,7 +123,12 @@ typedef struct cm_protocol_adapter_vtable {
         void *adapter_ctx,
         const cm_http_response_t *http,
         cm_result_t *out,
+        const cm_allocator_t *allocator, /* 客户端分配器，NULL = 默认 */
         cm_error_t *error);
+
+    /* 释放 encode_request 产出的堆内存（url/body/headers），
+     * 使用 req->allocator（NULL 时回退默认分配器） */
+    void (*free_http_request)(void *adapter_ctx, cm_http_request_t *req);
 
     cm_status_t (*stream_state_create)(
         void *adapter_ctx,

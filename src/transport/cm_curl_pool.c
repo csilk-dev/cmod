@@ -6,6 +6,7 @@
 #include "cm_curl_pool.h"
 #include <string.h>
 #include <threads.h>
+#include <stdatomic.h>
 
 struct cm_curl_pool {
     const cm_allocator_t *allocator;
@@ -15,8 +16,29 @@ struct cm_curl_pool {
     size_t idle_count;
     size_t idle_cap;
     mtx_t lock;
-    bool global_init_done;
 };
+
+/* 进程级 curl 全局引用计数：curl_global_init/cleanup 是模块级 API，
+ * 多客户端并存时不能在第一个客户端销毁时 cleanup */
+static _Atomic int s_curl_global_refs = 0;
+
+static void cm_curl_pool_ref_acquire(void) {
+    int old = atomic_fetch_add(&s_curl_global_refs, 1);
+    if (old == 0) {
+        curl_global_init(CURL_GLOBAL_DEFAULT);
+    }
+}
+
+static void cm_curl_pool_ref_release(void) {
+    int old = atomic_fetch_sub(&s_curl_global_refs, 1);
+    if (old == 1) {
+        curl_global_cleanup();
+    }
+}
+
+const cm_allocator_t *cm_curl_pool_allocator(cm_curl_pool_t *pool) {
+    return pool != NULL ? pool->allocator : NULL;
+}
 
 cm_curl_pool_t *cm_curl_pool_create(const cm_allocator_t *allocator,
                                     size_t max_idle,
@@ -43,8 +65,7 @@ cm_curl_pool_t *cm_curl_pool_create(const cm_allocator_t *allocator,
     }
     mtx_init(&p->lock, mtx_plain);
 
-    curl_global_init(CURL_GLOBAL_DEFAULT);
-    p->global_init_done = true;
+    cm_curl_pool_ref_acquire();
 
     p->share = curl_share_init();
     if (p->share != NULL) {
@@ -114,5 +135,5 @@ void cm_curl_pool_destroy(cm_curl_pool_t *pool) {
     a->free_fn(a->ctx, pool->idle);
     a->free_fn(a->ctx, pool);
 
-    if (pool->global_init_done) curl_global_cleanup();
+    cm_curl_pool_ref_release();
 }

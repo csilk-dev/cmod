@@ -77,6 +77,7 @@ set(CMODEL_SOURCES
     src/core/cm_tools.c
     src/core/cm_request.c
     src/core/cm_response.c
+    src/core/cm_embedding.c
     src/core/cm_cancel.c
     src/error/cm_error.c
     src/utils/cm_str_view.c
@@ -135,14 +136,22 @@ endif()
 
 # ==================== 测试与示例 ====================
 
-if(CMODEL_BUILD_TESTS)
+# 测试/示例默认链接目标：优先 shared，关闭 shared 时回退 static；
+# 两者都关时不构建测试与示例
+if(CMODEL_BUILD_SHARED)
+    set(CMODEL_LIB_TARGET cmodel)
+elseif(CMODEL_BUILD_STATIC)
+    set(CMODEL_LIB_TARGET cmodel_static)
+endif()
+
+if(CMODEL_BUILD_TESTS AND CMODEL_LIB_TARGET)
     enable_testing()
     add_subdirectory(tests/unit)
     add_subdirectory(tests/integration)
     add_subdirectory(tests/providers)
 endif()
 
-if(CMODEL_BUILD_EXAMPLES)
+if(CMODEL_BUILD_EXAMPLES AND CMODEL_LIB_TARGET)
     add_subdirectory(examples)
 endif()
 
