@@ -1,0 +1,124 @@
+#include "cm_client.h"
+#include "cm_error.h"
+#include "cm_allocator.h"
+#include <math.h>
+#include <stdlib.h>
+
+/* ========================================================================
+ * 重试策略编排（Core 层统一协调）
+ *
+ * 规则（RFC-0001 11.3）：
+ *   - 请求尚未发送（DNS/TCP/TLS 失败）：可按预算重试
+ *   - 收到明确 429 或临时 5xx：按 Retry-After 和预算退避重试
+ *   - 请求已发送但响应未知（读超时、中途断连）：默认不重试
+ *   - 流式已输出内容后：不自动从头重试
+ *   - delay = min(base_delay × 2^attempt, max_delay) + jitter
+ * ======================================================================== */
+
+typedef struct {
+    int64_t base_delay_ms;
+    int64_t max_delay_ms;
+    int max_attempts;
+    int64_t total_budget_ms;
+} cm_retry_policy_t;
+
+static const cm_retry_policy_t default_retry_policy = {
+    .base_delay_ms = 500,
+    .max_delay_ms = 30000,
+    .max_attempts = 3,
+    .total_budget_ms = 60000,
+};
+
+/* 判断 HTTP 状态码是否可重试 */
+static bool cm_is_retryable_http(long http_status) {
+    switch (http_status) {
+        case 408: /* Request Timeout */
+        case 429: /* Too Many Requests */
+        case 500:
+        case 502:
+        case 503:
+        case 504:
+            return true;
+        default:
+            return false;
+    }
+}
+
+/* 计算第 attempt 次重试的延迟（指数退避 + 抖动，毫秒） */
+int64_t cm_retry_compute_delay_ms(int attempt, int64_t retry_after_ms,
+                                  const cm_retry_policy_t *policy)
+{
+    if (policy == NULL) {
+        policy = &default_retry_policy;
+    }
+
+    int64_t base = policy->base_delay_ms;
+    int64_t exp = base;
+    for (int i = 0; i < attempt; i++) {
+        exp *= 2;
+        if (exp > policy->max_delay_ms) {
+            exp = policy->max_delay_ms;
+            break;
+        }
+    }
+
+    /* 优先使用服务端 Retry-After */
+    if (retry_after_ms > 0) {
+        return retry_after_ms;
+    }
+
+    /* 抖动：[0, exp] 范围内随机（简单实现，使用 rand） */
+    int64_t jitter = (int64_t)(rand() % (exp + 1));
+    int64_t delay = exp + jitter;
+    if (delay > policy->max_delay_ms) {
+        delay = policy->max_delay_ms;
+    }
+    return delay;
+}
+
+/* 判断错误是否应触发自动重试（仅供 Core 调度层使用） */
+bool cm_should_retry(cm_status_t code, long http_status, bool sent, bool streamed) {
+    /* 流式已输出内容后，不重放 */
+    if (streamed) return false;
+
+    /* 请求尚未发送：网络/TLS 失败可重试 */
+    if (!sent) {
+        switch (code) {
+            case CM_ERR_NETWORK:
+            case CM_ERR_TLS:
+            case CM_ERR_TIMEOUT: /* 连接阶段超时，视为未发送 */
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    /* 已发送：仅明确 429 或临时 5xx 可重试 */
+    if (cm_is_retryable_http(http_status)) {
+        return true;
+    }
+
+    switch (code) {
+        case CM_ERR_RATE_LIMIT:
+        case CM_ERR_QUOTA:
+            return true;
+        default:
+            return false;
+    }
+}
+
+/* ========================================================================
+ * 能力约束校验
+ * ======================================================================== */
+
+/* 检查请求所需的能力是否在模型的 supported 位图中 */
+bool cm_capabilities_supported(const cm_capabilities_t *caps,
+                               cm_capability_bits_t required)
+{
+    if (caps == NULL) return false;
+    /* supported 必须是 known 的子集 */
+    if ((caps->supported & ~caps->known) != 0) {
+        return false; /* 配置不一致，保守拒绝 */
+    }
+    return (caps->supported & required) == required;
+}
