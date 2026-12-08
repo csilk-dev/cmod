@@ -150,23 +150,14 @@ static cm_status_t ol_encode_request(
                 }
             }
         }
-        char *tbuf = a->malloc_fn(a->ctx, text_total + 1);
+        char *tbuf = cm_msg_concat_text(a, m, &text_total);
         if (!tbuf) {
             yyjson_mut_doc_free(doc);
             cm_http_request_free_common(out);
             if (error) error->code = CM_ERR_NO_MEMORY;
             return CM_ERR_NO_MEMORY;
         }
-        size_t off = 0;
-        for (size_t j = 0; j < m->part_count; j++) {
-            if (m->parts[j].type == CM_PART_TEXT && m->parts[j].as.text.data &&
-                m->parts[j].as.text.len > 0) {
-                memcpy(tbuf + off, m->parts[j].as.text.data, m->parts[j].as.text.len);
-                off += m->parts[j].as.text.len;
-            }
-        }
-        tbuf[off] = '\0';
-        yyjson_mut_obj_add_strncpy(doc, mobj, "content", tbuf, off);
+        yyjson_mut_obj_add_strncpy(doc, mobj, "content", tbuf, text_total);
         a->free_fn(a->ctx, tbuf);
         if (imgs) yyjson_mut_obj_add_val(doc, mobj, "images", imgs);
 
@@ -178,6 +169,10 @@ static cm_status_t ol_encode_request(
             for (size_t j = 0; j < m->tool_call_count; j++) {
                 const cm_tool_call_t *tc = &m->tool_calls[j];
                 yyjson_mut_val *tobj = yyjson_mut_obj(doc);
+                if (tc->id.data && tc->id.len > 0 &&
+                    !(tc->id.len >= 12 && memcmp(tc->id.data, "ollama_call_", 12) == 0)) {
+                    cm_yy_add_view(doc, tobj, "id", tc->id);
+                }
                 yyjson_mut_val *fn = yyjson_mut_obj(doc);
                 cm_yy_add_view(doc, fn, "name", tc->name);
                 yyjson_doc *adoc = cm_yy_read_view(tc->arguments_json, &alc);
@@ -196,13 +191,16 @@ static cm_status_t ol_encode_request(
 
     const cm_generation_options_t *o = &req->options;
     bool has_opts = o->has_temperature || o->has_top_p || o->has_max_output_tokens ||
-                    o->has_seed || (o->stop_sequence_count > 0);
+                    o->has_seed || o->has_frequency_penalty || o->has_presence_penalty ||
+                    (o->stop_sequence_count > 0);
     if (has_opts) {
         yyjson_mut_val *opts = yyjson_mut_obj(doc);
         if (o->has_temperature) yyjson_mut_obj_add_real(doc, opts, "temperature", o->temperature);
         if (o->has_top_p) yyjson_mut_obj_add_real(doc, opts, "top_p", o->top_p);
         if (o->has_max_output_tokens) yyjson_mut_obj_add_int(doc, opts, "num_predict", o->max_output_tokens);
         if (o->has_seed) yyjson_mut_obj_add_uint(doc, opts, "seed", o->seed);
+        if (o->has_frequency_penalty) yyjson_mut_obj_add_real(doc, opts, "frequency_penalty", o->frequency_penalty);
+        if (o->has_presence_penalty) yyjson_mut_obj_add_real(doc, opts, "presence_penalty", o->presence_penalty);
         if (o->stop_sequence_count > 0 && o->stop_sequences) {
             yyjson_mut_val *stops = yyjson_mut_arr(doc);
             for (size_t i = 0; i < o->stop_sequence_count; i++) {
@@ -211,6 +209,16 @@ static cm_status_t ol_encode_request(
             yyjson_mut_obj_add_val(doc, opts, "stop", stops);
         }
         yyjson_mut_obj_add_val(doc, root, "options", opts);
+    }
+
+    if (req->response_format_json.data && req->response_format_json.len > 0) {
+        bool is_json_mode = false;
+        yyjson_mut_val *schema = cm_extract_json_schema(req->response_format_json, doc, &alc, &is_json_mode);
+        if (schema != NULL) {
+            yyjson_mut_obj_add_val(doc, root, "format", schema);
+        } else if (is_json_mode) {
+            yyjson_mut_obj_add_strcpy(doc, root, "format", "json");
+        }
     }
 
     if (req->tool_count > 0 && req->tools) {

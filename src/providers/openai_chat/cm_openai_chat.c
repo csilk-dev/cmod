@@ -44,22 +44,48 @@ static cm_str_view_t yy_to_view(yyjson_val *node) {
     return (cm_str_view_t){ .data = val, .len = yyjson_get_len(node) };
 }
 
+static bool openai_is_reasoning_model(cm_str_view_t m) {
+    if (m.data == NULL || m.len == 0) return false;
+    static const char *const prefixes[] = { "o1", "o3", "o4", "gpt-5" };
+    for (size_t i = 0; i < sizeof(prefixes) / sizeof(prefixes[0]); i++) {
+        size_t plen = strlen(prefixes[i]);
+        if (m.len >= plen && memcmp(m.data, prefixes[i], plen) == 0 &&
+            (m.len == plen || m.data[plen] == '-' || m.data[plen] == '.')) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool openai_opts_has_key(cm_str_view_t opts_json, const char *key,
+                                const yyjson_alc *alc) {
+    yyjson_doc *d = cm_yy_read_view(opts_json, alc);
+    if (!d) return false;
+    yyjson_val *root = yyjson_doc_get_root(d);
+    yyjson_val *ns = yyjson_is_obj(root) ? yyjson_obj_get(root, "openai") : NULL;
+    bool found = (ns && yyjson_is_obj(ns) && yyjson_obj_get(ns, key) != NULL);
+    yyjson_doc_free(d);
+    return found;
+}
+
 static bool encode_message(yyjson_mut_doc *doc, yyjson_mut_val *arr,
                            const cm_message_t *msg, const cm_allocator_t *a) {
     yyjson_mut_val *obj = yyjson_mut_obj(doc);
     if (obj == NULL) return false;
     yyjson_mut_obj_add_strcpy(doc, obj, "role", cm_role_name(msg->role));
+    if (msg->name.data != NULL && msg->name.len > 0) {
+        cm_yy_add_view(doc, obj, "name", msg->name);
+    }
 
     if (msg->role == CM_ROLE_TOOL || msg->tool_call_id.data != NULL) {
         if (msg->tool_call_id.data != NULL && msg->tool_call_id.len > 0) {
             cm_yy_add_view(doc, obj, "tool_call_id", msg->tool_call_id);
         }
-        if (msg->part_count > 0 && msg->parts[0].type == CM_PART_TEXT &&
-            msg->parts[0].as.text.data != NULL) {
-            cm_yy_add_view(doc, obj, "content", msg->parts[0].as.text);
-        } else {
-            yyjson_mut_obj_add_strcpy(doc, obj, "content", "");
-        }
+        size_t tlen = 0;
+        char *tbuf = cm_msg_concat_text(a, msg, &tlen);
+        if (tbuf == NULL) return false;
+        yyjson_mut_obj_add_strncpy(doc, obj, "content", tbuf, tlen);
+        a->free_fn(a->ctx, tbuf);
     } else if (msg->part_count > 0) {
         bool all_text = true;
         for (size_t i = 0; i < msg->part_count; i++) {
@@ -70,20 +96,9 @@ static bool encode_message(yyjson_mut_doc *doc, yyjson_mut_val *arr,
                 cm_yy_add_view(doc, obj, "content", msg->parts[0].as.text);
             } else {
                 size_t total = 0;
-                for (size_t i = 0; i < msg->part_count; i++)
-                    total += msg->parts[i].as.text.len;
-                char *buf = a->malloc_fn(a->ctx, total + 1);
+                char *buf = cm_msg_concat_text(a, msg, &total);
                 if (buf == NULL) return false;
-                size_t off = 0;
-                for (size_t i = 0; i < msg->part_count; i++) {
-                    if (msg->parts[i].as.text.len > 0 && msg->parts[i].as.text.data != NULL) {
-                        memcpy(buf + off, msg->parts[i].as.text.data,
-                               msg->parts[i].as.text.len);
-                        off += msg->parts[i].as.text.len;
-                    }
-                }
-                buf[off] = '\0';
-                yyjson_mut_val *val = yyjson_mut_strncpy(doc, buf, off);
+                yyjson_mut_val *val = yyjson_mut_strncpy(doc, buf, total);
                 a->free_fn(a->ctx, buf);
                 if (val == NULL) return false;
                 yyjson_mut_obj_add(obj, yyjson_mut_str(doc, "content"), val);
@@ -111,26 +126,9 @@ static bool encode_message(yyjson_mut_doc *doc, yyjson_mut_val *arr,
                     yyjson_mut_arr_add_val(carr, item);
                 } else if (p->type == CM_PART_IMAGE_DATA &&
                            p->as.media_data.bytes.data != NULL) {
-                    size_t b64_len = 0;
-                    char *b64 = cm_base64_encode(a, p->as.media_data.bytes.data,
-                                                 p->as.media_data.bytes.len, &b64_len);
-                    if (b64 == NULL) return false;
-                    cm_str_view_t mime = p->as.media_data.mime_type.data &&
-                                         p->as.media_data.mime_type.len > 0
-                        ? p->as.media_data.mime_type
-                        : CM_STR_LIT("image/png");
-                    size_t uri_len = 5 + mime.len + 8 + b64_len;
-                    char *uri = a->malloc_fn(a->ctx, uri_len + 1);
-                    if (uri == NULL) {
-                        a->free_fn(a->ctx, b64);
-                        return false;
-                    }
-                    memcpy(uri, "data:", 5);
-                    memcpy(uri + 5, mime.data, mime.len);
-                    memcpy(uri + 5 + mime.len, ";base64,", 8);
-                    memcpy(uri + 5 + mime.len + 8, b64, b64_len);
-                    uri[uri_len] = '\0';
-                    a->free_fn(a->ctx, b64);
+                    size_t uri_len = 0;
+                    char *uri = cm_build_image_data_uri(a, &p->as.media_data, &uri_len);
+                    if (uri == NULL) return false;
 
                     yyjson_mut_val *item = yyjson_mut_obj(doc);
                     yyjson_mut_val *iu = yyjson_mut_obj(doc);
@@ -287,7 +285,15 @@ static cm_status_t openai_encode_request(
     const cm_generation_options_t *o = &req->options;
     if (o->has_temperature) yyjson_mut_obj_add_real(doc, root, "temperature", o->temperature);
     if (o->has_top_p) yyjson_mut_obj_add_real(doc, root, "top_p", o->top_p);
-    if (o->has_max_output_tokens) yyjson_mut_obj_add_int(doc, root, "max_tokens", o->max_output_tokens);
+    if (o->has_max_output_tokens) {
+        bool has_mct = openai_opts_has_key(req->provider_options_json, "max_completion_tokens", &alc) ||
+                       openai_opts_has_key(op->model_provider_options_json, "max_completion_tokens", &alc);
+        if (!has_mct) {
+            const char *key = openai_is_reasoning_model(op->remote_model)
+                ? "max_completion_tokens" : "max_tokens";
+            yyjson_mut_obj_add_int(doc, root, key, o->max_output_tokens);
+        }
+    }
     if (o->has_seed) yyjson_mut_obj_add_uint(doc, root, "seed", o->seed);
     if (o->has_frequency_penalty) yyjson_mut_obj_add_real(doc, root, "frequency_penalty", o->frequency_penalty);
     if (o->has_presence_penalty) yyjson_mut_obj_add_real(doc, root, "presence_penalty", o->presence_penalty);
@@ -583,6 +589,10 @@ static cm_status_t openai_decode_response(
             if (rc.data != NULL && rc.len > 0) {
                 out->thinking_text = cm_result_store_str(out, rc.data, rc.len);
             }
+            cm_str_view_t ref = yy_to_view(yyjson_obj_get(message, "refusal"));
+            if (ref.data != NULL && ref.len > 0) {
+                out->refusal_text = cm_result_store_str(out, ref.data, ref.len);
+            }
             yyjson_val *tcs = yyjson_obj_get(message, "tool_calls");
             if (yyjson_is_arr(tcs)) {
                 size_t n = yyjson_arr_size(tcs);
@@ -773,6 +783,17 @@ static cm_status_t openai_decode_stream_event(
                 ev.type = CM_EVENT_THINKING_DELTA;
                 ev.request_id = req_id_v;
                 ev.as.text = reasoning;
+                if (emit && emit(&ev, emit_ctx) == CM_STREAM_STOP) {
+                    yyjson_doc_free(doc);
+                    return CM_ERR_CANCELLED;
+                }
+            }
+            cm_str_view_t refusal = yy_to_view(yyjson_obj_get(delta, "refusal"));
+            if (refusal.data != NULL && refusal.len > 0) {
+                cm_event_t ev = {0};
+                ev.type = CM_EVENT_TEXT_DELTA;
+                ev.request_id = req_id_v;
+                ev.as.text = refusal;
                 if (emit && emit(&ev, emit_ctx) == CM_STREAM_STOP) {
                     yyjson_doc_free(doc);
                     return CM_ERR_CANCELLED;

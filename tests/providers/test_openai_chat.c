@@ -240,10 +240,74 @@ static int test_openai_stream_events(void) {
     return (ok && pctx.live == 0) ? 0 : 1;
 }
 
+static int test_openai_official_alignment(void) {
+    p_ctx_t pctx = {0};
+    cm_allocator_t alloc = { &pctx, p_malloc, p_realloc, p_free };
+    const cm_protocol_adapter_vtable_t *v = cm_adapter_lookup(CM_PROTOCOL_OPENAI_CHAT);
+
+    cm_content_part_t tp[2];
+    cm_content_part_init(&tp[0], CM_PART_TEXT);
+    tp[0].as.text = CM_STR_LIT("part1 ");
+    cm_content_part_init(&tp[1], CM_PART_TEXT);
+    tp[1].as.text = CM_STR_LIT("part2");
+
+    cm_message_t msgs[2];
+    cm_message_init(&msgs[0], CM_ROLE_USER);
+    msgs[0].name = CM_STR_LIT("alice");
+    msgs[0].parts = &tp[0]; msgs[0].part_count = 1;
+    cm_message_init(&msgs[1], CM_ROLE_TOOL);
+    msgs[1].tool_call_id = CM_STR_LIT("call_1");
+    msgs[1].parts = tp; msgs[1].part_count = 2;
+
+    cm_chat_request_t req;
+    cm_chat_request_init(&req);
+    req.messages = msgs; req.message_count = 2;
+    req.options.has_max_output_tokens = true;
+    req.options.max_output_tokens = 1024;
+
+    cm_operation_t op = {
+        .op_type = CM_OP_CHAT, .chat_request = &req,
+        .base_url = CM_STR_LIT("https://api.openai.com/v1"),
+        .remote_model = CM_STR_LIT("o3-mini"),
+        .allocator = &alloc,
+    };
+    cm_credential_t cred = { .raw_secret = "sk-o3", .raw_secret_len = 5 };
+    cm_http_request_t hreq;
+    cm_error_t err; cm_error_init(&err, &alloc);
+    if (v->encode_request(NULL, &op, &cred, &hreq, &err) != CM_OK) return 1;
+
+    int ok = 1;
+    yyjson_doc *doc = yyjson_read(hreq.body, hreq.body_len, 0);
+    ok = ok && doc != NULL;
+    if (doc) {
+        yyjson_val *root = yyjson_doc_get_root(doc);
+        ok = ok && yyjson_obj_get(root, "max_tokens") == NULL &&
+             yyjson_get_int(yyjson_obj_get(root, "max_completion_tokens")) == 1024;
+        yyjson_val *m0 = yyjson_arr_get(yyjson_obj_get(root, "messages"), 0);
+        yyjson_val *m1 = yyjson_arr_get(yyjson_obj_get(root, "messages"), 1);
+        ok = ok && strcmp(yyjson_get_str(yyjson_obj_get(m0, "name")), "alice") == 0 &&
+             strcmp(yyjson_get_str(yyjson_obj_get(m1, "content")), "part1 part2") == 0;
+        yyjson_doc_free(doc);
+    }
+    v->free_http_request(NULL, &hreq);
+
+    const char *rbody =
+        "{\"id\":\"chatcmpl-ref\",\"choices\":[{\"finish_reason\":\"stop\","
+        "\"message\":{\"role\":\"assistant\",\"content\":null,\"refusal\":\"cannot comply\"}}]}";
+    cm_http_response_t hresp = { .http_status = 200, .body = rbody, .body_len = strlen(rbody) };
+    cm_result_t res = {0};
+    if (v->decode_response(NULL, &hresp, &res, &alloc, &err) != CM_OK) return 1;
+    ok = ok && res.refusal_text.data && strcmp(res.refusal_text.data, "cannot comply") == 0;
+    cm_result_free(&res);
+    cm_error_cleanup(&err);
+    return (ok && pctx.live == 0) ? 0 : 1;
+}
+
 int main(void) {
     if (test_openai_encode_fixes() != 0) { fprintf(stderr, "openai_encode failed\n"); return 1; }
     if (test_openai_decode_and_error() != 0) { fprintf(stderr, "openai_decode failed\n"); return 1; }
     if (test_openai_stream_events() != 0) { fprintf(stderr, "openai_stream failed\n"); return 1; }
+    if (test_openai_official_alignment() != 0) { fprintf(stderr, "openai_alignment failed\n"); return 1; }
     printf("test_openai_chat: all checks passed\n");
     return 0;
 }

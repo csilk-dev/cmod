@@ -55,6 +55,48 @@ static cm_finish_reason_t map_ant_stop(const char *s) {
     return CM_FINISH_STOP;
 }
 
+static char *anthropic_build_url(const cm_allocator_t *a, cm_str_view_t base) {
+    size_t blen = base.data ? base.len : 0;
+    while (blen > 0 && base.data[blen - 1] == '/') blen--;
+    bool has_v1 = (blen >= 3 && memcmp(base.data + blen - 3, "/v1", 3) == 0);
+    cm_str_view_t trimmed = { .data = base.data, .len = blen };
+    return cm_url_join(a, trimmed, has_v1 ? "/messages" : CM_ANTHROPIC_PATH);
+}
+
+static bool encode_ant_image_block(yyjson_mut_doc *doc, yyjson_mut_val *arr,
+                                   const cm_content_part_t *p,
+                                   const cm_allocator_t *a) {
+    if (p->type == CM_PART_IMAGE_URL && p->as.media_url.url.data != NULL) {
+        yyjson_mut_val *b = yyjson_mut_obj(doc);
+        yyjson_mut_val *src = yyjson_mut_obj(doc);
+        yyjson_mut_obj_add_strcpy(doc, b, "type", "image");
+        yyjson_mut_obj_add_strcpy(doc, src, "type", "url");
+        cm_yy_add_view(doc, src, "url", p->as.media_url.url);
+        yyjson_mut_obj_add_val(doc, b, "source", src);
+        yyjson_mut_arr_add_val(arr, b);
+        return true;
+    }
+    if (p->type == CM_PART_IMAGE_DATA && p->as.media_data.bytes.data != NULL) {
+        size_t b64_len = 0;
+        char *b64 = cm_base64_encode(a, p->as.media_data.bytes.data,
+                                     p->as.media_data.bytes.len, &b64_len);
+        if (b64 == NULL) return false;
+        cm_str_view_t mime = (p->as.media_data.mime_type.data && p->as.media_data.mime_type.len > 0)
+            ? p->as.media_data.mime_type : CM_STR_LIT("image/png");
+        yyjson_mut_val *b = yyjson_mut_obj(doc);
+        yyjson_mut_val *src = yyjson_mut_obj(doc);
+        yyjson_mut_obj_add_strcpy(doc, b, "type", "image");
+        yyjson_mut_obj_add_strcpy(doc, src, "type", "base64");
+        cm_yy_add_view(doc, src, "media_type", mime);
+        yyjson_mut_obj_add_strncpy(doc, src, "data", b64, b64_len);
+        a->free_fn(a->ctx, b64);
+        yyjson_mut_obj_add_val(doc, b, "source", src);
+        yyjson_mut_arr_add_val(arr, b);
+        return true;
+    }
+    return true;
+}
+
 static bool encode_ant_user_or_asst_parts(
     yyjson_mut_doc *doc, yyjson_mut_val *carr,
     const cm_message_t *msg, const cm_allocator_t *a, const yyjson_alc *alc)
@@ -67,37 +109,23 @@ static bool encode_ant_user_or_asst_parts(
             cm_yy_add_view(doc, b, "text", p->as.text);
             yyjson_mut_arr_add_val(carr, b);
         } else if (p->type == CM_PART_THINKING) {
-            yyjson_mut_val *b = yyjson_mut_obj(doc);
-            yyjson_mut_obj_add_strcpy(doc, b, "type", "thinking");
-            cm_yy_add_view(doc, b, "thinking", p->as.thinking.text);
-            if (p->as.thinking.signature.data != NULL && p->as.thinking.signature.len > 0) {
-                cm_yy_add_view(doc, b, "signature", p->as.thinking.signature);
+            if (p->as.thinking.text.len == 0 && p->as.thinking.signature.data != NULL &&
+                p->as.thinking.signature.len > 0) {
+                yyjson_mut_val *b = yyjson_mut_obj(doc);
+                yyjson_mut_obj_add_strcpy(doc, b, "type", "redacted_thinking");
+                cm_yy_add_view(doc, b, "data", p->as.thinking.signature);
+                yyjson_mut_arr_add_val(carr, b);
+            } else {
+                yyjson_mut_val *b = yyjson_mut_obj(doc);
+                yyjson_mut_obj_add_strcpy(doc, b, "type", "thinking");
+                cm_yy_add_view(doc, b, "thinking", p->as.thinking.text);
+                if (p->as.thinking.signature.data != NULL && p->as.thinking.signature.len > 0) {
+                    cm_yy_add_view(doc, b, "signature", p->as.thinking.signature);
+                }
+                yyjson_mut_arr_add_val(carr, b);
             }
-            yyjson_mut_arr_add_val(carr, b);
-        } else if (p->type == CM_PART_IMAGE_URL && p->as.media_url.url.data != NULL) {
-            yyjson_mut_val *b = yyjson_mut_obj(doc);
-            yyjson_mut_val *src = yyjson_mut_obj(doc);
-            yyjson_mut_obj_add_strcpy(doc, b, "type", "image");
-            yyjson_mut_obj_add_strcpy(doc, src, "type", "url");
-            cm_yy_add_view(doc, src, "url", p->as.media_url.url);
-            yyjson_mut_obj_add_val(doc, b, "source", src);
-            yyjson_mut_arr_add_val(carr, b);
-        } else if (p->type == CM_PART_IMAGE_DATA && p->as.media_data.bytes.data != NULL) {
-            size_t b64_len = 0;
-            char *b64 = cm_base64_encode(a, p->as.media_data.bytes.data,
-                                         p->as.media_data.bytes.len, &b64_len);
-            if (b64 == NULL) return false;
-            cm_str_view_t mime = (p->as.media_data.mime_type.data && p->as.media_data.mime_type.len > 0)
-                ? p->as.media_data.mime_type : CM_STR_LIT("image/png");
-            yyjson_mut_val *b = yyjson_mut_obj(doc);
-            yyjson_mut_val *src = yyjson_mut_obj(doc);
-            yyjson_mut_obj_add_strcpy(doc, b, "type", "image");
-            yyjson_mut_obj_add_strcpy(doc, src, "type", "base64");
-            cm_yy_add_view(doc, src, "media_type", mime);
-            yyjson_mut_obj_add_strncpy(doc, src, "data", b64, b64_len);
-            a->free_fn(a->ctx, b64);
-            yyjson_mut_obj_add_val(doc, b, "source", src);
-            yyjson_mut_arr_add_val(carr, b);
+        } else if (p->type == CM_PART_IMAGE_URL || p->type == CM_PART_IMAGE_DATA) {
+            if (!encode_ant_image_block(doc, carr, p, a)) return false;
         }
     }
     if (msg->role == CM_ROLE_ASSISTANT && msg->tool_call_count > 0 && msg->tool_calls != NULL) {
@@ -138,7 +166,7 @@ static cm_status_t ant_encode_request(
     const cm_allocator_t *a = cm_resolve_allocator(op->allocator);
     yyjson_alc alc = cm_yyjson_alc_from(a);
 
-    out->url = cm_url_join(a, op->base_url, CM_ANTHROPIC_PATH);
+    out->url = anthropic_build_url(a, op->base_url);
     if (out->url == NULL) {
         if (error != NULL) error->code = CM_ERR_NO_MEMORY;
         return CM_ERR_NO_MEMORY;
@@ -184,17 +212,58 @@ static cm_status_t ant_encode_request(
         }
 
         if (m->role == CM_ROLE_TOOL) {
+            /* 官方 Messages API 要求同轮多个 tool_result 合并在同一个 user 消息中 */
             yyjson_mut_val *mobj = yyjson_mut_obj(doc);
             yyjson_mut_obj_add_strcpy(doc, mobj, "role", "user");
             yyjson_mut_val *carr = yyjson_mut_arr(doc);
-            yyjson_mut_val *tr = yyjson_mut_obj(doc);
-            yyjson_mut_obj_add_strcpy(doc, tr, "type", "tool_result");
-            cm_yy_add_view(doc, tr, "tool_use_id", m->tool_call_id);
-            if (m->part_count > 0 && m->parts[0].type == CM_PART_TEXT &&
-                m->parts[0].as.text.data != NULL) {
-                cm_yy_add_view(doc, tr, "content", m->parts[0].as.text);
+            while (i < req->message_count && req->messages[i].role == CM_ROLE_TOOL) {
+                const cm_message_t *tm = &req->messages[i];
+                yyjson_mut_val *tr = yyjson_mut_obj(doc);
+                yyjson_mut_obj_add_strcpy(doc, tr, "type", "tool_result");
+                cm_yy_add_view(doc, tr, "tool_use_id", tm->tool_call_id);
+                bool has_media = false;
+                for (size_t j = 0; j < tm->part_count; j++) {
+                    if (tm->parts[j].type == CM_PART_IMAGE_URL ||
+                        tm->parts[j].type == CM_PART_IMAGE_DATA) {
+                        has_media = true;
+                        break;
+                    }
+                }
+                if (has_media) {
+                    yyjson_mut_val *tarr = yyjson_mut_arr(doc);
+                    for (size_t j = 0; j < tm->part_count; j++) {
+                        const cm_content_part_t *tp = &tm->parts[j];
+                        if (tp->type == CM_PART_TEXT && tp->as.text.data != NULL) {
+                            yyjson_mut_val *tb = yyjson_mut_obj(doc);
+                            yyjson_mut_obj_add_strcpy(doc, tb, "type", "text");
+                            cm_yy_add_view(doc, tb, "text", tp->as.text);
+                            yyjson_mut_arr_add_val(tarr, tb);
+                        } else if (tp->type == CM_PART_IMAGE_URL || tp->type == CM_PART_IMAGE_DATA) {
+                            if (!encode_ant_image_block(doc, tarr, tp, a)) {
+                                yyjson_mut_doc_free(doc);
+                                cm_http_request_free_common(out);
+                                if (error != NULL) error->code = CM_ERR_NO_MEMORY;
+                                return CM_ERR_NO_MEMORY;
+                            }
+                        }
+                    }
+                    yyjson_mut_obj_add_val(doc, tr, "content", tarr);
+                } else {
+                    size_t tlen = 0;
+                    char *tbuf = cm_msg_concat_text(a, tm, &tlen);
+                    if (tbuf == NULL) {
+                        yyjson_mut_doc_free(doc);
+                        cm_http_request_free_common(out);
+                        if (error != NULL) error->code = CM_ERR_NO_MEMORY;
+                        return CM_ERR_NO_MEMORY;
+                    }
+                    yyjson_mut_obj_add_strncpy(doc, tr, "content", tbuf, tlen);
+                    a->free_fn(a->ctx, tbuf);
+                }
+                yyjson_mut_arr_add_val(carr, tr);
+                i++;
             }
-            yyjson_mut_arr_add_val(carr, tr);
+            i--; /* 外层 for 会自增 */
             yyjson_mut_obj_add_val(doc, mobj, "content", carr);
             yyjson_mut_arr_add_val(msgs, mobj);
             continue;
@@ -230,8 +299,7 @@ static cm_status_t ant_encode_request(
         yyjson_mut_obj_add_val(doc, root, "stop_sequences", stops);
     }
 
-    if (req->tool_count > 0 && req->tools != NULL &&
-        req->tool_choice.type != CM_TOOL_CHOICE_NONE) {
+    if (req->tool_count > 0 && req->tools != NULL) {
         yyjson_mut_val *tarr = yyjson_mut_arr(doc);
         for (size_t i = 0; i < req->tool_count; i++) {
             const cm_tool_t *t = &req->tools[i];
@@ -254,6 +322,9 @@ static cm_status_t ant_encode_request(
 
         yyjson_mut_val *tc = yyjson_mut_obj(doc);
         switch (req->tool_choice.type) {
+            case CM_TOOL_CHOICE_NONE:
+                yyjson_mut_obj_add_strcpy(doc, tc, "type", "none");
+                break;
             case CM_TOOL_CHOICE_REQUIRED:
                 yyjson_mut_obj_add_strcpy(doc, tc, "type", "any");
                 break;
@@ -267,6 +338,17 @@ static cm_status_t ant_encode_request(
                 break;
         }
         yyjson_mut_obj_add_val(doc, root, "tool_choice", tc);
+    }
+
+    bool is_json_mode = false;
+    yyjson_mut_val *schema = cm_extract_json_schema(req->response_format_json, doc, &alc, &is_json_mode);
+    if (schema != NULL) {
+        yyjson_mut_val *ocfg = yyjson_mut_obj(doc);
+        yyjson_mut_val *fmt = yyjson_mut_obj(doc);
+        yyjson_mut_obj_add_strcpy(doc, fmt, "type", "json_schema");
+        yyjson_mut_obj_add_val(doc, fmt, "schema", schema);
+        yyjson_mut_obj_add_val(doc, ocfg, "format", fmt);
+        yyjson_mut_obj_add_val(doc, root, "output_config", ocfg);
     }
 
     cm_yy_merge_provider_options(doc, root, req->provider_options_json, "anthropic", &alc);
@@ -429,6 +511,11 @@ static cm_status_t ant_decode_response(
                 cm_str_append_n(out->allocator, &think_buf, &think_len, th.data, th.len);
                 if (sig.data && sig.len > 0) {
                     out->thinking_signature = cm_result_store_str(out, sig.data, sig.len);
+                }
+            } else if (strcmp(bt, "redacted_thinking") == 0) {
+                cm_str_view_t rdata = yy_v(yyjson_obj_get(blk, "data"));
+                if (rdata.data && rdata.len > 0 && out->thinking_signature.data == NULL) {
+                    out->thinking_signature = cm_result_store_str(out, rdata.data, rdata.len);
                 }
             } else if (strcmp(bt, "tool_use") == 0) {
                 tc_cap++;
@@ -612,6 +699,15 @@ static cm_status_t ant_decode_stream_event(
                         yyjson_doc_free(doc); return CM_ERR_CANCELLED;
                     }
                 }
+            } else if (dt && strcmp(dt, "signature_delta") == 0) {
+                cm_str_view_t sig = yy_v(yyjson_obj_get(delta, "signature"));
+                if (sig.data && sig.len > 0) {
+                    cm_event_t ev = { .type = CM_EVENT_THINKING_SIGNATURE, .request_id = req_id_v };
+                    ev.as.text = sig;
+                    if (emit && emit(&ev, emit_ctx) == CM_STREAM_STOP) {
+                        yyjson_doc_free(doc); return CM_ERR_CANCELLED;
+                    }
+                }
             } else if (dt && strcmp(dt, "input_json_delta") == 0 && idx < st->block_count) {
                 cm_str_view_t pj = yy_v(yyjson_obj_get(delta, "partial_json"));
                 if (pj.data && pj.len > 0) {
@@ -647,8 +743,12 @@ static cm_status_t ant_decode_stream_event(
     } else if (ev_type && strcmp(ev_type, "message_delta") == 0) {
         yyjson_val *u = yyjson_obj_get(root, "usage");
         if (u) {
+            yyjson_val *it = yyjson_obj_get(u, "input_tokens");
             yyjson_val *ot = yyjson_obj_get(u, "output_tokens");
+            yyjson_val *cr = yyjson_obj_get(u, "cache_read_input_tokens");
+            if (it) st->usage.input_tokens = yyjson_get_uint(it);
             if (ot) st->usage.output_tokens = yyjson_get_uint(ot);
+            if (cr) st->usage.cached_tokens = yyjson_get_uint(cr);
             st->usage.total_tokens = st->usage.input_tokens + st->usage.output_tokens;
             st->usage.available = true;
             cm_event_t uev = { .type = CM_EVENT_USAGE, .request_id = req_id_v };

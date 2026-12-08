@@ -38,6 +38,7 @@ static void pfree(void *ctx, void *ptr) {
 typedef struct {
     char text[128];
     char thinking[128];
+    char signature[128];
     char tool_id[64];
     char tool_name[64];
     char tool_args[128];
@@ -53,6 +54,7 @@ static cm_stream_action_t on_ev(const cm_event_t *ev, void *ud) {
     switch (ev->type) {
         case CM_EVENT_TEXT_DELTA: strncat(a->text, ev->as.text.data, ev->as.text.len); break;
         case CM_EVENT_THINKING_DELTA: strncat(a->thinking, ev->as.text.data, ev->as.text.len); break;
+        case CM_EVENT_THINKING_SIGNATURE: strncat(a->signature, ev->as.text.data, ev->as.text.len); break;
         case CM_EVENT_TOOL_CALL_READY:
             a->got_ready = true;
             snprintf(a->tool_id, sizeof(a->tool_id), "%.*s",
@@ -179,6 +181,7 @@ static int test_anthropic(void) {
         "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_s1\",\"usage\":{\"input_tokens\":5}}}\n\n"
         "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\"}}\n\n"
         "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"t1\"}}\n\n"
+        "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"sig_stream_1\"}}\n\n"
         "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"tu_2\",\"name\":\"fn\"}}\n\n"
         "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"a\\\":2}\"}}\n\n"
         "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":1}\n\n"
@@ -188,7 +191,8 @@ static int test_anthropic(void) {
     cm_stream_framer_destroy(fr);
     v->stream_state_destroy(NULL, st);
 
-    ok = ok && strcmp(acc.thinking, "t1") == 0 && acc.got_ready &&
+    ok = ok && strcmp(acc.thinking, "t1") == 0 &&
+         strcmp(acc.signature, "sig_stream_1") == 0 && acc.got_ready &&
          strcmp(acc.tool_id, "tu_2") == 0 && strcmp(acc.tool_args, "{\"a\":2}") == 0 &&
          acc.got_usage && acc.usage.total_tokens == 13 &&
          acc.got_finish && acc.finish_reason == CM_FINISH_TOOL_CALL;
@@ -337,11 +341,195 @@ static int test_ollama(void) {
     return (ok && pctx.live == 0) ? 0 : 1;
 }
 
+int test_official_alignment_suite(void) {
+    p_ctx_t pctx = {0};
+    cm_allocator_t alloc = { &pctx, pmalloc, prealloc, pfree };
+    cm_error_t err; cm_error_init(&err, &alloc);
+    int ok = 1;
+
+    /* 1. Anthropic: /v1 dedup + coalesced tool_results + redacted_thinking + output_config */
+    {
+        const cm_protocol_adapter_vtable_t *va = cm_adapter_lookup(CM_PROTOCOL_ANTHROPIC);
+        cm_content_part_t red; cm_content_part_init(&red, CM_PART_THINKING);
+        red.as.thinking.signature = CM_STR_LIT("enc_redacted_blob");
+        cm_content_part_t t1; cm_content_part_init(&t1, CM_PART_TEXT); t1.as.text = CM_STR_LIT("r1");
+        cm_content_part_t t2; cm_content_part_init(&t2, CM_PART_TEXT); t2.as.text = CM_STR_LIT("r2");
+
+        cm_message_t msgs[3];
+        cm_message_init(&msgs[0], CM_ROLE_ASSISTANT);
+        msgs[0].parts = &red; msgs[0].part_count = 1;
+        cm_message_init(&msgs[1], CM_ROLE_TOOL);
+        msgs[1].tool_call_id = CM_STR_LIT("tu_1"); msgs[1].parts = &t1; msgs[1].part_count = 1;
+        cm_message_init(&msgs[2], CM_ROLE_TOOL);
+        msgs[2].tool_call_id = CM_STR_LIT("tu_2"); msgs[2].parts = &t2; msgs[2].part_count = 1;
+
+        cm_chat_request_t req; cm_chat_request_init(&req);
+        req.messages = msgs; req.message_count = 3;
+        req.response_format_json = CM_STR_LIT("{\"type\":\"json_schema\",\"json_schema\":{\"schema\":{\"type\":\"object\"}}}");
+        cm_operation_t op = {
+            .op_type = CM_OP_CHAT, .chat_request = &req,
+            .base_url = CM_STR_LIT("https://api.anthropic.com/v1"),
+            .remote_model = CM_STR_LIT("claude-sonnet-4-20250514"),
+            .allocator = &alloc,
+        };
+        cm_http_request_t hreq;
+        if (va->encode_request(NULL, &op, NULL, &hreq, &err) != CM_OK) return 1;
+        ok = ok && strcmp(hreq.url, "https://api.anthropic.com/v1/messages") == 0;
+        yyjson_doc *doc = yyjson_read(hreq.body, hreq.body_len, 0);
+        ok = ok && doc != NULL;
+        if (doc) {
+            yyjson_val *root = yyjson_doc_get_root(doc);
+            yyjson_val *arr = yyjson_obj_get(root, "messages");
+            ok = ok && yyjson_arr_size(arr) == 2;
+            yyjson_val *m0c0 = yyjson_arr_get(yyjson_obj_get(yyjson_arr_get(arr, 0), "content"), 0);
+            ok = ok && strcmp(yyjson_get_str(yyjson_obj_get(m0c0, "type")), "redacted_thinking") == 0 &&
+                 strcmp(yyjson_get_str(yyjson_obj_get(m0c0, "data")), "enc_redacted_blob") == 0;
+            yyjson_val *m1c = yyjson_obj_get(yyjson_arr_get(arr, 1), "content");
+            ok = ok && yyjson_arr_size(m1c) == 2;
+            ok = ok && yyjson_obj_get(yyjson_obj_get(root, "output_config"), "format") != NULL;
+            yyjson_doc_free(doc);
+        }
+        va->free_http_request(NULL, &hreq);
+    }
+
+    /* 2. Gemini: thoughtSignature on functionCall + coalesced functionResponse JSON + responseSchema */
+    {
+        const cm_protocol_adapter_vtable_t *vg = cm_adapter_lookup(CM_PROTOCOL_GEMINI);
+        const char *gbody =
+            "{\"candidates\":[{\"finishReason\":\"STOP\",\"content\":{\"parts\":["
+            "{\"functionCall\":{\"name\":\"f1\",\"args\":{\"x\":1}},\"thoughtSignature\":\"fc_sig_99\"}"
+            "]}}]}";
+        cm_http_response_t hresp = { .http_status = 200, .body = gbody, .body_len = strlen(gbody) };
+        cm_result_t res = {0};
+        if (vg->decode_response(NULL, &hresp, &res, &alloc, &err) != CM_OK) return 1;
+        ok = ok && res.thinking_signature.data && strcmp(res.thinking_signature.data, "fc_sig_99") == 0;
+        cm_result_free(&res);
+
+        cm_content_part_t th; cm_content_part_init(&th, CM_PART_THINKING);
+        th.as.thinking.signature = CM_STR_LIT("fc_sig_99");
+        cm_tool_call_t tc = { .id = CM_STR_LIT("gemini_call_0"), .name = CM_STR_LIT("f1"), .arguments_json = CM_STR_LIT("{\"x\":1}") };
+        cm_content_part_t tr1; cm_content_part_init(&tr1, CM_PART_TEXT); tr1.as.text = CM_STR_LIT("{\"temp\":25}");
+        cm_content_part_t tr2; cm_content_part_init(&tr2, CM_PART_TEXT); tr2.as.text = CM_STR_LIT("plain");
+
+        cm_message_t msgs[3];
+        cm_message_init(&msgs[0], CM_ROLE_ASSISTANT);
+        msgs[0].parts = &th; msgs[0].part_count = 1;
+        msgs[0].tool_calls = &tc; msgs[0].tool_call_count = 1;
+        cm_message_init(&msgs[1], CM_ROLE_TOOL);
+        msgs[1].name = CM_STR_LIT("f1"); msgs[1].parts = &tr1; msgs[1].part_count = 1;
+        cm_message_init(&msgs[2], CM_ROLE_TOOL);
+        msgs[2].name = CM_STR_LIT("f2"); msgs[2].parts = &tr2; msgs[2].part_count = 1;
+
+        cm_chat_request_t req; cm_chat_request_init(&req);
+        req.messages = msgs; req.message_count = 3;
+        req.response_format_json = CM_STR_LIT("{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"string\"}}}");
+        cm_operation_t op = {
+            .op_type = CM_OP_CHAT, .chat_request = &req,
+            .base_url = CM_STR_LIT("https://generativelanguage.googleapis.com"),
+            .remote_model = CM_STR_LIT("gemini-2.5-pro"),
+            .allocator = &alloc,
+        };
+        cm_http_request_t hreq;
+        if (vg->encode_request(NULL, &op, NULL, &hreq, &err) != CM_OK) return 1;
+        yyjson_doc *doc = yyjson_read(hreq.body, hreq.body_len, 0);
+        ok = ok && doc != NULL;
+        if (doc) {
+            yyjson_val *root = yyjson_doc_get_root(doc);
+            yyjson_val *contents = yyjson_obj_get(root, "contents");
+            ok = ok && yyjson_arr_size(contents) == 2;
+            yyjson_val *fc_part = yyjson_arr_get(yyjson_obj_get(yyjson_arr_get(contents, 0), "parts"), 0);
+            ok = ok && strcmp(yyjson_get_str(yyjson_obj_get(fc_part, "thoughtSignature")), "fc_sig_99") == 0;
+            yyjson_val *u_parts = yyjson_obj_get(yyjson_arr_get(contents, 1), "parts");
+            ok = ok && yyjson_arr_size(u_parts) == 2;
+            yyjson_val *fr0_resp = yyjson_obj_get(yyjson_obj_get(yyjson_arr_get(u_parts, 0), "functionResponse"), "response");
+            ok = ok && yyjson_get_int(yyjson_obj_get(fr0_resp, "temp")) == 25;
+            yyjson_val *gc = yyjson_obj_get(root, "generationConfig");
+            ok = ok && yyjson_obj_get(gc, "responseSchema") != NULL;
+            yyjson_doc_free(doc);
+        }
+        vg->free_http_request(NULL, &hreq);
+    }
+
+    /* 3. DashScope: multimodal endpoint + tool_choice + response_format + array content decode */
+    {
+        const cm_protocol_adapter_vtable_t *vd = cm_adapter_lookup(CM_PROTOCOL_DASHSCOPE);
+        cm_content_part_t parts[2];
+        cm_content_part_init(&parts[0], CM_PART_TEXT); parts[0].as.text = CM_STR_LIT("look");
+        cm_content_part_init(&parts[1], CM_PART_IMAGE_URL); parts[1].as.media_url.url = CM_STR_LIT("https://img.test/1.png");
+        cm_message_t msg; cm_message_init(&msg, CM_ROLE_USER);
+        msg.parts = parts; msg.part_count = 2;
+        cm_tool_t tool; cm_tool_init(&tool); tool.name = CM_STR_LIT("fn1");
+        cm_chat_request_t req; cm_chat_request_init(&req);
+        req.messages = &msg; req.message_count = 1;
+        req.tools = &tool; req.tool_count = 1;
+        req.tool_choice.type = CM_TOOL_CHOICE_NAMED; req.tool_choice.function_name = CM_STR_LIT("fn1");
+        req.response_format_json = CM_STR_LIT("{\"type\":\"json_object\"}");
+        cm_operation_t op = {
+            .op_type = CM_OP_CHAT, .chat_request = &req,
+            .base_url = CM_STR_LIT("https://dashscope.aliyuncs.com"),
+            .remote_model = CM_STR_LIT("qwen-vl-max"),
+            .allocator = &alloc,
+        };
+        cm_http_request_t hreq;
+        if (vd->encode_request(NULL, &op, NULL, &hreq, &err) != CM_OK) return 1;
+        ok = ok && strstr(hreq.url, "/multimodal-generation/generation") != NULL;
+        yyjson_doc *doc = yyjson_read(hreq.body, hreq.body_len, 0);
+        ok = ok && doc != NULL;
+        if (doc) {
+            yyjson_val *root = yyjson_doc_get_root(doc);
+            yyjson_val *params = yyjson_obj_get(root, "parameters");
+            ok = ok && yyjson_obj_get(params, "tool_choice") != NULL &&
+                 yyjson_obj_get(params, "response_format") != NULL;
+            yyjson_doc_free(doc);
+        }
+        vd->free_http_request(NULL, &hreq);
+
+        const char *mm_resp = "{\"output\":{\"choices\":[{\"finish_reason\":\"stop\",\"message\":{\"content\":[{\"text\":\"a cat\"}]}}]}}";
+        cm_http_response_t hr = { .http_status = 200, .body = mm_resp, .body_len = strlen(mm_resp) };
+        cm_result_t res = {0};
+        if (vd->decode_response(NULL, &hr, &res, &alloc, &err) != CM_OK) return 1;
+        ok = ok && res.message_text.data && strcmp(res.message_text.data, "a cat") == 0;
+        cm_result_free(&res);
+    }
+
+    /* 4. Ollama: format schema + penalties */
+    {
+        const cm_protocol_adapter_vtable_t *vo = cm_adapter_lookup(CM_PROTOCOL_OLLAMA);
+        cm_content_part_t up; cm_content_part_init(&up, CM_PART_TEXT); up.as.text = CM_STR_LIT("hi");
+        cm_message_t msg; cm_message_init(&msg, CM_ROLE_USER); msg.parts = &up; msg.part_count = 1;
+        cm_chat_request_t req; cm_chat_request_init(&req);
+        req.messages = &msg; req.message_count = 1;
+        req.options.has_frequency_penalty = true; req.options.frequency_penalty = 0.5;
+        req.response_format_json = CM_STR_LIT("{\"type\":\"json_object\"}");
+        cm_operation_t op = {
+            .op_type = CM_OP_CHAT, .chat_request = &req,
+            .base_url = CM_STR_LIT("http://127.0.0.1:11434"),
+            .remote_model = CM_STR_LIT("llama3.1"),
+            .allocator = &alloc,
+        };
+        cm_http_request_t hreq;
+        if (vo->encode_request(NULL, &op, NULL, &hreq, &err) != CM_OK) return 1;
+        yyjson_doc *doc = yyjson_read(hreq.body, hreq.body_len, 0);
+        ok = ok && doc != NULL;
+        if (doc) {
+            yyjson_val *root = yyjson_doc_get_root(doc);
+            ok = ok && strcmp(yyjson_get_str(yyjson_obj_get(root, "format")), "json") == 0 &&
+                 yyjson_obj_get(yyjson_obj_get(root, "options"), "frequency_penalty") != NULL;
+            yyjson_doc_free(doc);
+        }
+        vo->free_http_request(NULL, &hreq);
+    }
+
+    cm_error_cleanup(&err);
+    return (ok && pctx.live == 0) ? 0 : 1;
+}
+
 int main(void) {
     if (test_anthropic() != 0) { fprintf(stderr, "anthropic test failed\n"); return 1; }
     if (test_gemini() != 0) { fprintf(stderr, "gemini test failed\n"); return 1; }
     if (test_dashscope() != 0) { fprintf(stderr, "dashscope test failed\n"); return 1; }
     if (test_ollama() != 0) { fprintf(stderr, "ollama test failed\n"); return 1; }
-    printf("test_all_providers: all 4 protocol suites passed\n");
+    if (test_official_alignment_suite() != 0) { fprintf(stderr, "official alignment suite failed\n"); return 1; }
+    printf("test_all_providers: all 5 protocol suites passed\n");
     return 0;
 }

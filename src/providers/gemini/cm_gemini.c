@@ -47,6 +47,25 @@ static char *gemini_build_url(const cm_allocator_t *a, cm_str_view_t base,
     return url;
 }
 
+static cm_str_view_t infer_gemini_mime(cm_str_view_t url, cm_str_view_t detail) {
+    if (detail.data && detail.len > 0 && memchr(detail.data, '/', detail.len) != NULL) {
+        return detail;
+    }
+    if (url.data && url.len > 0) {
+        size_t len = url.len;
+        const char *q = memchr(url.data, '?', len);
+        if (q) len = (size_t)(q - url.data);
+        if (len >= 4 && memcmp(url.data + len - 4, ".png", 4) == 0) return CM_STR_LIT("image/png");
+        if (len >= 5 && memcmp(url.data + len - 5, ".webp", 5) == 0) return CM_STR_LIT("image/webp");
+        if (len >= 4 && memcmp(url.data + len - 4, ".gif", 4) == 0) return CM_STR_LIT("image/gif");
+        if (len >= 4 && memcmp(url.data + len - 4, ".pdf", 4) == 0) return CM_STR_LIT("application/pdf");
+    }
+    return CM_STR_LIT("image/jpeg");
+}
+
+static bool is_synth_gemini_id(cm_str_view_t id) {
+    return id.data && id.len >= 12 && memcmp(id.data, "gemini_call_", 12) == 0;
+}
 static cm_finish_reason_t map_gem_finish(const char *s, bool has_tools) {
     if (has_tools) return CM_FINISH_TOOL_CALL;
     if (!s) return CM_FINISH_STOP;
@@ -189,22 +208,43 @@ static cm_status_t gem_encode_request(
         }
 
         if (m->role == CM_ROLE_TOOL) {
+            /* 同轮并行工具结果合并进同一条 user content 的 parts 数组 */
             yyjson_mut_val *c = yyjson_mut_obj(doc);
             yyjson_mut_obj_add_strcpy(doc, c, "role", "user");
             yyjson_mut_val *parts = yyjson_mut_arr(doc);
-            yyjson_mut_val *po = yyjson_mut_obj(doc);
-            yyjson_mut_val *fr = yyjson_mut_obj(doc);
-            cm_str_view_t fn_name = (m->name.data && m->name.len > 0) ? m->name : m->tool_call_id;
-            cm_yy_add_view(doc, fr, "name", fn_name);
-            yyjson_mut_val *resp_obj = yyjson_mut_obj(doc);
-            if (m->part_count > 0 && m->parts[0].type == CM_PART_TEXT && m->parts[0].as.text.data) {
-                cm_yy_add_view(doc, resp_obj, "result", m->parts[0].as.text);
-            } else {
-                yyjson_mut_obj_add_strcpy(doc, resp_obj, "result", "");
+            while (i < req->message_count && req->messages[i].role == CM_ROLE_TOOL) {
+                const cm_message_t *tm = &req->messages[i];
+                yyjson_mut_val *po = yyjson_mut_obj(doc);
+                yyjson_mut_val *fr = yyjson_mut_obj(doc);
+                cm_str_view_t fn_name = (tm->name.data && tm->name.len > 0) ? tm->name : tm->tool_call_id;
+                cm_yy_add_view(doc, fr, "name", fn_name);
+                if (tm->name.data && tm->name.len > 0 &&
+                    tm->tool_call_id.data && tm->tool_call_id.len > 0 &&
+                    !is_synth_gemini_id(tm->tool_call_id)) {
+                    cm_yy_add_view(doc, fr, "id", tm->tool_call_id);
+                }
+
+                size_t tlen = 0;
+                char *tbuf = cm_msg_concat_text(a, tm, &tlen);
+                yyjson_mut_val *resp_obj = NULL;
+                if (tbuf != NULL && tlen > 0) {
+                    yyjson_doc *rdoc = cm_yy_read_view((cm_str_view_t){ .data = tbuf, .len = tlen }, &alc);
+                    if (rdoc && yyjson_is_obj(yyjson_doc_get_root(rdoc))) {
+                        resp_obj = yyjson_val_mut_copy(doc, yyjson_doc_get_root(rdoc));
+                    }
+                    if (rdoc) yyjson_doc_free(rdoc);
+                }
+                if (resp_obj == NULL) {
+                    resp_obj = yyjson_mut_obj(doc);
+                    yyjson_mut_obj_add_strncpy(doc, resp_obj, "result", tbuf ? tbuf : "", tbuf ? tlen : 0);
+                }
+                if (tbuf) a->free_fn(a->ctx, tbuf);
+                yyjson_mut_obj_add_val(doc, fr, "response", resp_obj);
+                yyjson_mut_obj_add_val(doc, po, "functionResponse", fr);
+                yyjson_mut_arr_add_val(parts, po);
+                i++;
             }
-            yyjson_mut_obj_add_val(doc, fr, "response", resp_obj);
-            yyjson_mut_obj_add_val(doc, po, "functionResponse", fr);
-            yyjson_mut_arr_add_val(parts, po);
+            i--;
             yyjson_mut_obj_add_val(doc, c, "parts", parts);
             yyjson_mut_arr_add_val(contents, c);
             continue;
@@ -214,6 +254,7 @@ static cm_status_t gem_encode_request(
         yyjson_mut_obj_add_strcpy(doc, c, "role",
                                   m->role == CM_ROLE_ASSISTANT ? "model" : "user");
         yyjson_mut_val *parts = yyjson_mut_arr(doc);
+        cm_str_view_t fc_sig = {0};
 
         for (size_t j = 0; j < m->part_count; j++) {
             const cm_content_part_t *p = &m->parts[j];
@@ -222,6 +263,12 @@ static cm_status_t gem_encode_request(
                 cm_yy_add_view(doc, po, "text", p->as.text);
                 yyjson_mut_arr_add_val(parts, po);
             } else if (p->type == CM_PART_THINKING) {
+                if (p->as.thinking.text.len == 0 && p->as.thinking.signature.data &&
+                    p->as.thinking.signature.len > 0 && m->role == CM_ROLE_ASSISTANT &&
+                    m->tool_call_count > 0) {
+                    fc_sig = p->as.thinking.signature;
+                    continue;
+                }
                 yyjson_mut_val *po = yyjson_mut_obj(doc);
                 yyjson_mut_obj_add_bool(doc, po, "thought", true);
                 cm_yy_add_view(doc, po, "text", p->as.thinking.text);
@@ -249,9 +296,10 @@ static cm_status_t gem_encode_request(
                 yyjson_mut_obj_add_val(doc, po, "inlineData", inl);
                 yyjson_mut_arr_add_val(parts, po);
             } else if (p->type == CM_PART_IMAGE_URL && p->as.media_url.url.data) {
+                cm_str_view_t mime = infer_gemini_mime(p->as.media_url.url, p->as.media_url.detail);
                 yyjson_mut_val *po = yyjson_mut_obj(doc);
                 yyjson_mut_val *fd = yyjson_mut_obj(doc);
-                yyjson_mut_obj_add_strcpy(doc, fd, "mimeType", "image/jpeg");
+                cm_yy_add_view(doc, fd, "mimeType", mime);
                 cm_yy_add_view(doc, fd, "fileUri", p->as.media_url.url);
                 yyjson_mut_obj_add_val(doc, po, "fileData", fd);
                 yyjson_mut_arr_add_val(parts, po);
@@ -262,6 +310,9 @@ static cm_status_t gem_encode_request(
                 const cm_tool_call_t *tc = &m->tool_calls[j];
                 yyjson_mut_val *po = yyjson_mut_obj(doc);
                 yyjson_mut_val *fc = yyjson_mut_obj(doc);
+                if (tc->id.data && tc->id.len > 0 && !is_synth_gemini_id(tc->id)) {
+                    cm_yy_add_view(doc, fc, "id", tc->id);
+                }
                 cm_yy_add_view(doc, fc, "name", tc->name);
                 yyjson_doc *adoc = cm_yy_read_view(tc->arguments_json, &alc);
                 yyjson_mut_val *args = adoc ? yyjson_val_mut_copy(doc, yyjson_doc_get_root(adoc)) : NULL;
@@ -269,6 +320,9 @@ static cm_status_t gem_encode_request(
                 if (!args) args = yyjson_mut_obj(doc);
                 yyjson_mut_obj_add_val(doc, fc, "args", args);
                 yyjson_mut_obj_add_val(doc, po, "functionCall", fc);
+                if (j == 0 && fc_sig.data && fc_sig.len > 0) {
+                    cm_yy_add_view(doc, po, "thoughtSignature", fc_sig);
+                }
                 yyjson_mut_arr_add_val(parts, po);
             }
         }
@@ -301,7 +355,12 @@ static cm_status_t gem_encode_request(
             yyjson_mut_obj_add_val(doc, gc, "stopSequences", stops);
         }
         if (req->response_format_json.data && req->response_format_json.len > 0) {
+            bool is_json_mode = false;
+            yyjson_mut_val *schema = cm_extract_json_schema(req->response_format_json, doc, &alc, &is_json_mode);
             yyjson_mut_obj_add_strcpy(doc, gc, "responseMimeType", "application/json");
+            if (schema != NULL) {
+                yyjson_mut_obj_add_val(doc, gc, "responseSchema", schema);
+            }
         }
         yyjson_mut_obj_add_val(doc, root, "generationConfig", gc);
     }
@@ -544,6 +603,10 @@ static cm_status_t gem_decode_response(
 
             for (size_t i = 0; i < n; i++) {
                 yyjson_val *p = yyjson_arr_get(parts, i);
+                cm_str_view_t sig = gy_v(yyjson_obj_get(p, "thoughtSignature"));
+                if (sig.data && sig.len > 0) {
+                    out->thinking_signature = cm_result_store_str(out, sig.data, sig.len);
+                }
                 yyjson_val *fc = yyjson_obj_get(p, "functionCall");
                 if (fc && yyjson_is_obj(fc)) {
                     tc_count++;
@@ -551,12 +614,8 @@ static cm_status_t gem_decode_response(
                 }
                 bool is_thought = yyjson_get_bool(yyjson_obj_get(p, "thought"));
                 cm_str_view_t tv = gy_v(yyjson_obj_get(p, "text"));
-                cm_str_view_t sig = gy_v(yyjson_obj_get(p, "thoughtSignature"));
                 if (is_thought) {
                     cm_str_append_n(out->allocator, &think_buf, &think_len, tv.data, tv.len);
-                    if (sig.data && sig.len > 0) {
-                        out->thinking_signature = cm_result_store_str(out, sig.data, sig.len);
-                    }
                 } else if (tv.data && tv.len > 0) {
                     cm_str_append_n(out->allocator, &out->text_buf, &text_len, tv.data, tv.len);
                 }
@@ -675,6 +734,14 @@ static cm_status_t gem_decode_stream_event(
             size_t n = yyjson_arr_size(parts);
             for (size_t i = 0; i < n; i++) {
                 yyjson_val *p = yyjson_arr_get(parts, i);
+                cm_str_view_t sig = gy_v(yyjson_obj_get(p, "thoughtSignature"));
+                if (sig.data && sig.len > 0) {
+                    cm_event_t sev = { .type = CM_EVENT_THINKING_SIGNATURE, .request_id = req_id_v };
+                    sev.as.text = sig;
+                    if (emit && emit(&sev, emit_ctx) == CM_STREAM_STOP) {
+                        yyjson_doc_free(doc); return CM_ERR_CANCELLED;
+                    }
+                }
                 yyjson_val *fc = yyjson_obj_get(p, "functionCall");
                 if (fc && yyjson_is_obj(fc)) {
                     st->emitted_tool = true;

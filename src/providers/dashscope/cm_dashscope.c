@@ -13,6 +13,7 @@
 #include <stdio.h>
 
 #define CM_DASHSCOPE_CHAT_PATH "/api/v1/services/aigc/text-generation/generation"
+#define CM_DASHSCOPE_MM_PATH   "/api/v1/services/aigc/multimodal-generation/generation"
 #define CM_DS_MAX_PARALLEL_TOOLS 16
 
 typedef struct {
@@ -45,8 +46,20 @@ static cm_finish_reason_t map_ds_finish(const char *f) {
     return CM_FINISH_STOP;
 }
 
+static bool ds_req_has_images(const cm_chat_request_t *req) {
+    if (!req || !req->messages) return false;
+    for (size_t i = 0; i < req->message_count; i++) {
+        for (size_t j = 0; j < req->messages[i].part_count; j++) {
+            cm_part_type_t tp = req->messages[i].parts[j].type;
+            if (tp == CM_PART_IMAGE_URL || tp == CM_PART_IMAGE_DATA) return true;
+        }
+    }
+    return false;
+}
+
 static bool encode_ds_message(yyjson_mut_doc *doc, yyjson_mut_val *arr,
-                              const cm_message_t *m, const cm_allocator_t *a) {
+                              const cm_message_t *m, const cm_allocator_t *a,
+                              bool multimodal) {
     yyjson_mut_val *obj = yyjson_mut_obj(doc);
     if (!obj) return false;
     const char *role = cm_role_name(m->role);
@@ -55,27 +68,39 @@ static bool encode_ds_message(yyjson_mut_doc *doc, yyjson_mut_val *arr,
 
     if (m->role == CM_ROLE_TOOL || (m->tool_call_id.data && m->tool_call_id.len > 0)) {
         cm_yy_add_view(doc, obj, "tool_call_id", m->tool_call_id);
-        if (m->part_count > 0 && m->parts[0].type == CM_PART_TEXT && m->parts[0].as.text.data) {
-            cm_yy_add_view(doc, obj, "content", m->parts[0].as.text);
-        } else {
-            yyjson_mut_obj_add_strcpy(doc, obj, "content", "");
-        }
-    } else if (m->part_count > 0) {
-        size_t total = 0;
+        size_t tlen = 0;
+        char *tbuf = cm_msg_concat_text(a, m, &tlen);
+        if (!tbuf) return false;
+        yyjson_mut_obj_add_strncpy(doc, obj, "content", tbuf, tlen);
+        a->free_fn(a->ctx, tbuf);
+    } else if (multimodal && m->part_count > 0) {
+        yyjson_mut_val *carr = yyjson_mut_arr(doc);
         for (size_t i = 0; i < m->part_count; i++) {
-            if (m->parts[i].type == CM_PART_TEXT) total += m->parts[i].as.text.len;
-        }
-        char *buf = a->malloc_fn(a->ctx, total + 1);
-        if (!buf) return false;
-        size_t off = 0;
-        for (size_t i = 0; i < m->part_count; i++) {
-            if (m->parts[i].type == CM_PART_TEXT && m->parts[i].as.text.data && m->parts[i].as.text.len > 0) {
-                memcpy(buf + off, m->parts[i].as.text.data, m->parts[i].as.text.len);
-                off += m->parts[i].as.text.len;
+            const cm_content_part_t *p = &m->parts[i];
+            if (p->type == CM_PART_TEXT && p->as.text.data) {
+                yyjson_mut_val *item = yyjson_mut_obj(doc);
+                cm_yy_add_view(doc, item, "text", p->as.text);
+                yyjson_mut_arr_add_val(carr, item);
+            } else if (p->type == CM_PART_IMAGE_URL && p->as.media_url.url.data) {
+                yyjson_mut_val *item = yyjson_mut_obj(doc);
+                cm_yy_add_view(doc, item, "image", p->as.media_url.url);
+                yyjson_mut_arr_add_val(carr, item);
+            } else if (p->type == CM_PART_IMAGE_DATA && p->as.media_data.bytes.data) {
+                size_t uri_len = 0;
+                char *uri = cm_build_image_data_uri(a, &p->as.media_data, &uri_len);
+                if (!uri) return false;
+                yyjson_mut_val *item = yyjson_mut_obj(doc);
+                yyjson_mut_obj_add_strncpy(doc, item, "image", uri, uri_len);
+                a->free_fn(a->ctx, uri);
+                yyjson_mut_arr_add_val(carr, item);
             }
         }
-        buf[off] = '\0';
-        yyjson_mut_obj_add_strncpy(doc, obj, "content", buf, off);
+        yyjson_mut_obj_add_val(doc, obj, "content", carr);
+    } else if (m->part_count > 0) {
+        size_t total = 0;
+        char *buf = cm_msg_concat_text(a, m, &total);
+        if (!buf) return false;
+        yyjson_mut_obj_add_strncpy(doc, obj, "content", buf, total);
         a->free_fn(a->ctx, buf);
     }
 
@@ -196,7 +221,9 @@ static cm_status_t ds_encode_request(
         }
         return CM_ERR_UNSUPPORTED;
     }
-    out->url = cm_url_join(a, op->base_url, CM_DASHSCOPE_CHAT_PATH);
+    bool multimodal = ds_req_has_images(op->chat_request);
+    out->url = cm_url_join(a, op->base_url,
+                           multimodal ? CM_DASHSCOPE_MM_PATH : CM_DASHSCOPE_CHAT_PATH);
     if (!out->url) {
         if (error) error->code = CM_ERR_NO_MEMORY;
         return CM_ERR_NO_MEMORY;
@@ -221,7 +248,7 @@ static cm_status_t ds_encode_request(
     yyjson_mut_val *input = yyjson_mut_obj(doc);
     yyjson_mut_val *msgs = yyjson_mut_arr(doc);
     for (size_t i = 0; i < req->message_count; i++) {
-        if (!encode_ds_message(doc, msgs, &req->messages[i], a)) {
+        if (!encode_ds_message(doc, msgs, &req->messages[i], a, multimodal)) {
             yyjson_mut_doc_free(doc);
             cm_http_request_free_common(out);
             if (error) error->code = CM_ERR_NO_MEMORY;
@@ -267,6 +294,36 @@ static cm_status_t ds_encode_request(
             yyjson_mut_arr_add_val(tarr, tobj);
         }
         yyjson_mut_obj_add_val(doc, params, "tools", tarr);
+
+        switch (req->tool_choice.type) {
+            case CM_TOOL_CHOICE_NONE:
+                yyjson_mut_obj_add_strcpy(doc, params, "tool_choice", "none");
+                break;
+            case CM_TOOL_CHOICE_REQUIRED:
+                yyjson_mut_obj_add_strcpy(doc, params, "tool_choice", "required");
+                break;
+            case CM_TOOL_CHOICE_NAMED:
+                if (req->tool_choice.function_name.data && req->tool_choice.function_name.len > 0) {
+                    yyjson_mut_val *tc = yyjson_mut_obj(doc);
+                    yyjson_mut_val *fn = yyjson_mut_obj(doc);
+                    yyjson_mut_obj_add_strcpy(doc, tc, "type", "function");
+                    cm_yy_add_view(doc, fn, "name", req->tool_choice.function_name);
+                    yyjson_mut_obj_add_val(doc, tc, "function", fn);
+                    yyjson_mut_obj_add_val(doc, params, "tool_choice", tc);
+                }
+                break;
+            case CM_TOOL_CHOICE_AUTO:
+            default:
+                yyjson_mut_obj_add_strcpy(doc, params, "tool_choice", "auto");
+                break;
+        }
+    }
+
+    if (req->response_format_json.data && req->response_format_json.len > 0) {
+        yyjson_doc *rfdoc = cm_yy_read_view(req->response_format_json, &alc);
+        yyjson_mut_val *rf = rfdoc ? yyjson_val_mut_copy(doc, yyjson_doc_get_root(rfdoc)) : NULL;
+        if (rfdoc) yyjson_doc_free(rfdoc);
+        if (rf) yyjson_mut_obj_add_val(doc, params, "response_format", rf);
     }
 
     cm_yy_merge_provider_options(doc, params, req->provider_options_json, "dashscope", &alc);
@@ -456,11 +513,27 @@ static cm_status_t ds_decode_response(
         out->finish_reason = map_ds_finish(yyjson_get_str(yyjson_obj_get(c0, "finish_reason")));
         yyjson_val *msg = yyjson_obj_get(c0, "message");
         if (msg && yyjson_is_obj(msg)) {
-            cm_str_view_t content = ds_v(yyjson_obj_get(msg, "content"));
-            if (content.data && content.len > 0) {
-                out->text_buf = cm_str_dup_n(out->allocator, content.data, content.len);
+            yyjson_val *cv = yyjson_obj_get(msg, "content");
+            if (cv && yyjson_is_str(cv)) {
+                cm_str_view_t content = ds_v(cv);
+                if (content.data && content.len > 0) {
+                    out->text_buf = cm_str_dup_n(out->allocator, content.data, content.len);
+                    if (out->text_buf) {
+                        out->message_text = (cm_str_view_t){ .data = out->text_buf, .len = content.len };
+                    }
+                }
+            } else if (cv && yyjson_is_arr(cv)) {
+                size_t tlen = 0;
+                size_t cn = yyjson_arr_size(cv);
+                for (size_t ci = 0; ci < cn; ci++) {
+                    yyjson_val *el = yyjson_arr_get(cv, ci);
+                    cm_str_view_t tv = el && yyjson_is_obj(el) ? ds_v(yyjson_obj_get(el, "text")) : (cm_str_view_t){0};
+                    if (tv.data && tv.len > 0) {
+                        cm_str_append_n(out->allocator, &out->text_buf, &tlen, tv.data, tv.len);
+                    }
+                }
                 if (out->text_buf) {
-                    out->message_text = (cm_str_view_t){ .data = out->text_buf, .len = content.len };
+                    out->message_text = (cm_str_view_t){ .data = out->text_buf, .len = tlen };
                 }
             }
             cm_str_view_t rc = ds_v(yyjson_obj_get(msg, "reasoning_content"));
@@ -576,12 +649,28 @@ static cm_status_t ds_decode_stream_event(
         yyjson_val *c0 = yyjson_arr_get(choices, 0);
         yyjson_val *msg = yyjson_obj_get(c0, "message");
         if (msg && yyjson_is_obj(msg)) {
-            cm_str_view_t content = ds_v(yyjson_obj_get(msg, "content"));
-            if (content.data && content.len > 0) {
-                cm_event_t ev = { .type = CM_EVENT_TEXT_DELTA, .request_id = req_id_v };
-                ev.as.text = content;
-                if (emit && emit(&ev, emit_ctx) == CM_STREAM_STOP) {
-                    yyjson_doc_free(doc); return CM_ERR_CANCELLED;
+            yyjson_val *cv = yyjson_obj_get(msg, "content");
+            if (cv && yyjson_is_str(cv)) {
+                cm_str_view_t content = ds_v(cv);
+                if (content.data && content.len > 0) {
+                    cm_event_t ev = { .type = CM_EVENT_TEXT_DELTA, .request_id = req_id_v };
+                    ev.as.text = content;
+                    if (emit && emit(&ev, emit_ctx) == CM_STREAM_STOP) {
+                        yyjson_doc_free(doc); return CM_ERR_CANCELLED;
+                    }
+                }
+            } else if (cv && yyjson_is_arr(cv)) {
+                size_t cn = yyjson_arr_size(cv);
+                for (size_t ci = 0; ci < cn; ci++) {
+                    yyjson_val *el = yyjson_arr_get(cv, ci);
+                    cm_str_view_t tv = el && yyjson_is_obj(el) ? ds_v(yyjson_obj_get(el, "text")) : (cm_str_view_t){0};
+                    if (tv.data && tv.len > 0) {
+                        cm_event_t ev = { .type = CM_EVENT_TEXT_DELTA, .request_id = req_id_v };
+                        ev.as.text = tv;
+                        if (emit && emit(&ev, emit_ctx) == CM_STREAM_STOP) {
+                            yyjson_doc_free(doc); return CM_ERR_CANCELLED;
+                        }
+                    }
                 }
             }
             cm_str_view_t rc = ds_v(yyjson_obj_get(msg, "reasoning_content"));
