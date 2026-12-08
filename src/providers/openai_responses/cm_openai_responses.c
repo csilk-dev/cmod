@@ -25,7 +25,9 @@ typedef struct {
     yyjson_alc alc;                  /**< yyjson allocator bridged from @c allocator. */
     char req_id[256];                /**< Response ID captured from @c response.created / @c in_progress. */
     size_t req_id_len;               /**< Byte length of @c req_id. */
+    bool saw_event;                  /**< True once at least one non-error SSE JSON frame has been decoded. */
     bool usage_emitted;              /**< Guards against duplicate @c CM_EVENT_USAGE emission. */
+    bool finish_emitted;             /**< Guards against duplicate @c CM_EVENT_FINISH emission. */
     bool emitted_tool;               /**< True if any @c function_call output item was observed. */
 
     /** Parallel tool-call slots keyed by Responses output @c item_id. */
@@ -796,6 +798,7 @@ static cm_status_t resp_decode_stream_event(
         yyjson_doc_free(doc);
         return CM_ERR_PROVIDER;
     }
+    st->saw_event = true;
 
     if (ev_type && (strcmp(ev_type, "response.created") == 0 || strcmp(ev_type, "response.in_progress") == 0)) {
         yyjson_val *resp = yyjson_obj_get(root, "response");
@@ -897,10 +900,13 @@ static cm_status_t resp_decode_stream_event(
                 yyjson_doc_free(doc); return CM_ERR_CANCELLED;
             }
         }
-        cm_event_t fev = { .type = CM_EVENT_FINISH, .request_id = req_id_v };
-        fev.as.finish_reason = map_resp_finish(resp, st->emitted_tool);
-        if (emit && emit(&fev, emit_ctx) == CM_STREAM_STOP) {
-            yyjson_doc_free(doc); return CM_ERR_CANCELLED;
+        if (!st->finish_emitted) {
+            st->finish_emitted = true;
+            cm_event_t fev = { .type = CM_EVENT_FINISH, .request_id = req_id_v };
+            fev.as.finish_reason = map_resp_finish(resp, st->emitted_tool);
+            if (emit && emit(&fev, emit_ctx) == CM_STREAM_STOP) {
+                yyjson_doc_free(doc); return CM_ERR_CANCELLED;
+            }
         }
     }
 
@@ -909,11 +915,15 @@ static cm_status_t resp_decode_stream_event(
 }
 
 /**
- * @brief Flush @c CM_EVENT_TOOL_CALL_READY for any tool slots without a @c .done event.
+ * @brief Flush pending @c CM_EVENT_TOOL_CALL_READY events and emit fallback @c CM_EVENT_FINISH.
+ *
+ * Emits @c CM_EVENT_TOOL_CALL_READY for any tool slots without a @c .done event,
+ * and emits a fallback @c CM_EVENT_FINISH if the stream closed without
+ * @c response.completed or @c response.incomplete.
  *
  * @param adapter_ctx  Unused adapter context.
  * @param stream_state Per-stream state.
- * @param emit         Callback receiving final tool-ready events.
+ * @param emit         Callback receiving final tool-ready and finish events.
  * @param emit_ctx     Opaque context forwarded to @p emit.
  * @param error        Unused error sink.
  * @return @c CM_OK or @c CM_ERR_CANCELLED if @p emit returns @c CM_STREAM_STOP.
@@ -938,6 +948,12 @@ static cm_status_t resp_stream_state_finish(
                 : CM_STR_LIT("{}");
             if (emit && emit(&rev, emit_ctx) == CM_STREAM_STOP) return CM_ERR_CANCELLED;
         }
+    }
+    if (st->saw_event && !st->finish_emitted) {
+        st->finish_emitted = true;
+        cm_event_t fev = { .type = CM_EVENT_FINISH, .request_id = req_id_v };
+        fev.as.finish_reason = st->emitted_tool ? CM_FINISH_TOOL_CALL : CM_FINISH_STOP;
+        if (emit && emit(&fev, emit_ctx) == CM_STREAM_STOP) return CM_ERR_CANCELLED;
     }
     return CM_OK;
 }

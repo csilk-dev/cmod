@@ -85,6 +85,12 @@ static cm_status_t on_frame(const cm_sse_event_t *f, void *ud) {
     return b->v->decode_stream_event(NULL, b->st, f, on_ev, b->acc, b->err);
 }
 
+static cm_stream_action_t on_ev_stop_on_finish(const cm_event_t *ev, void *ud) {
+    cm_stream_action_t act = on_ev(ev, ud);
+    if (ev->type == CM_EVENT_FINISH) return CM_STREAM_STOP;
+    return act;
+}
+
 static int test_anthropic(void) {
     p_ctx_t pctx = {0};
     cm_allocator_t alloc = { &pctx, pmalloc, prealloc, pfree };
@@ -827,6 +833,100 @@ static int test_openai_responses(void) {
     cm_embedding_request_t ereq; cm_embedding_request_init(&ereq);
     cm_operation_t eop = { .op_type = CM_OP_EMBEDDING, .embedding_request = &ereq, .allocator = &alloc };
     ok = ok && v->encode_request(NULL, &eop, &cred, &hreq, &err) == CM_ERR_UNSUPPORTED;
+
+    /* stream SSE tests (normal completion, omitted response.completed, tool fallback, empty, stop) */
+    cm_stream_framer_config_t fc; cm_stream_framer_config_init(&fc);
+    fc.framing = v->stream_framing; fc.allocator = &alloc;
+
+    /* 1. Normal stream with response.completed: no duplicate finish on stream_state_finish */
+    {
+        void *st = NULL;
+        if (v->stream_state_create(NULL, &alloc, &st, &err) != CM_OK) return 1;
+        acc_t acc = {0};
+        bridge_t br = { v, st, &acc, &err };
+        cm_stream_framer_t *fr = cm_stream_framer_create(&fc, &err);
+        const char *sse =
+            "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_s1\"}}\n\n"
+            "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"hi\"}\n\n"
+            "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_s1\",\"status\":\"completed\",\"usage\":{\"input_tokens\":4,\"output_tokens\":2,\"total_tokens\":6}}}\n\n";
+        if (cm_stream_framer_feed(fr, sse, strlen(sse), on_frame, &br) != CM_OK) return 1;
+        cm_stream_framer_flush(fr, on_frame, &br);
+        if (v->stream_state_finish(NULL, st, on_ev, &acc, &err) != CM_OK) return 1;
+        cm_stream_framer_destroy(fr);
+        v->stream_state_destroy(NULL, st);
+        ok = ok && strcmp(acc.text, "hi") == 0 &&
+             acc.got_usage && acc.usage_count == 1 && acc.usage.total_tokens == 6 &&
+             acc.got_finish && acc.finish_count == 1 && acc.finish_reason == CM_FINISH_STOP;
+    }
+
+    /* 2. Text stream omitting response.completed: fallback CM_EVENT_FINISH emitted once */
+    {
+        void *st = NULL;
+        if (v->stream_state_create(NULL, &alloc, &st, &err) != CM_OK) return 1;
+        acc_t acc = {0};
+        bridge_t br = { v, st, &acc, &err };
+        cm_stream_framer_t *fr = cm_stream_framer_create(&fc, &err);
+        const char *sse =
+            "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_s2\"}}\n\n"
+            "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"1, 2, 3\"}\n\n"
+            "event: response.output_text.done\ndata: {\"type\":\"response.output_text.done\",\"text\":\"1, 2, 3\"}\n\n";
+        if (cm_stream_framer_feed(fr, sse, strlen(sse), on_frame, &br) != CM_OK) return 1;
+        cm_stream_framer_flush(fr, on_frame, &br);
+        if (v->stream_state_finish(NULL, st, on_ev, &acc, &err) != CM_OK) return 1;
+        cm_stream_framer_destroy(fr);
+        v->stream_state_destroy(NULL, st);
+        ok = ok && strcmp(acc.text, "1, 2, 3") == 0 &&
+             acc.got_finish && acc.finish_count == 1 && acc.finish_reason == CM_FINISH_STOP;
+    }
+
+    /* 3. Tool-call stream omitting response.completed and .done: flush tool_ready + CM_FINISH_TOOL_CALL */
+    {
+        void *st = NULL;
+        if (v->stream_state_create(NULL, &alloc, &st, &err) != CM_OK) return 1;
+        acc_t acc = {0};
+        bridge_t br = { v, st, &acc, &err };
+        cm_stream_framer_t *fr = cm_stream_framer_create(&fc, &err);
+        const char *sse =
+            "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_s3\"}}\n\n"
+            "event: response.output_item.added\ndata: {\"type\":\"response.output_item.added\",\"item\":{\"id\":\"fc_1\",\"type\":\"function_call\",\"call_id\":\"call_t1\",\"name\":\"get_weather\"}}\n\n"
+            "event: response.function_call_arguments.delta\ndata: {\"type\":\"response.function_call_arguments.delta\",\"item_id\":\"fc_1\",\"delta\":\"{\\\"city\\\":\\\"Tokyo\\\"}\"}\n\n";
+        if (cm_stream_framer_feed(fr, sse, strlen(sse), on_frame, &br) != CM_OK) return 1;
+        cm_stream_framer_flush(fr, on_frame, &br);
+        if (v->stream_state_finish(NULL, st, on_ev, &acc, &err) != CM_OK) return 1;
+        cm_stream_framer_destroy(fr);
+        v->stream_state_destroy(NULL, st);
+        ok = ok && acc.got_ready && strcmp(acc.tool_id, "call_t1") == 0 &&
+             strcmp(acc.tool_name, "get_weather") == 0 &&
+             strcmp(acc.tool_args, "{\"city\":\"Tokyo\"}") == 0 &&
+             acc.got_finish && acc.finish_count == 1 && acc.finish_reason == CM_FINISH_TOOL_CALL;
+    }
+
+    /* 4. Empty stream: stream_state_finish emits no finish event */
+    {
+        void *st = NULL;
+        if (v->stream_state_create(NULL, &alloc, &st, &err) != CM_OK) return 1;
+        acc_t acc = {0};
+        if (v->stream_state_finish(NULL, st, on_ev, &acc, &err) != CM_OK) return 1;
+        v->stream_state_destroy(NULL, st);
+        ok = ok && !acc.got_finish && acc.finish_count == 0;
+    }
+
+    /* 5. Stop on fallback finish: stream_state_finish returns CM_ERR_CANCELLED */
+    {
+        void *st = NULL;
+        if (v->stream_state_create(NULL, &alloc, &st, &err) != CM_OK) return 1;
+        acc_t acc = {0};
+        bridge_t br = { v, st, &acc, &err };
+        cm_stream_framer_t *fr = cm_stream_framer_create(&fc, &err);
+        const char *sse =
+            "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"x\"}\n\n";
+        if (cm_stream_framer_feed(fr, sse, strlen(sse), on_frame, &br) != CM_OK) return 1;
+        cm_stream_framer_flush(fr, on_frame, &br);
+        cm_status_t frc = v->stream_state_finish(NULL, st, on_ev_stop_on_finish, &acc, &err);
+        cm_stream_framer_destroy(fr);
+        v->stream_state_destroy(NULL, st);
+        ok = ok && frc == CM_ERR_CANCELLED && acc.finish_count == 1;
+    }
 
     cm_error_cleanup(&err);
     return (ok && pctx.live == 0) ? 0 : 1;
