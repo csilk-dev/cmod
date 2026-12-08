@@ -1,7 +1,7 @@
 # cmodel 架构完善设计文档
 
-> **文档状态**：Architecture Design（面向 Phase 2~5 演进）  
-> **适用基线**：RFC-0001 v1.1（commit `c2dde2b`，branch `cow-cmodel-v3-nb5qzhx1`）  
+> **文档状态**：Implemented / Archived（Phase 1.5~5 主体已随 commit `5d8f95a` ~ `f780ee2` 落地实施，本文档保留作为架构决策与演进追溯记录；当前能力矩阵与接入说明请参见根目录 [README.md](../../README.md)）  
+> **初始基线**：RFC-0001 v1.1（commit `c2dde2b`，branch `cow-cmodel-v3-nb5qzhx1`）  
 > **范围说明**：本文档聚焦系统架构、模块边界、依赖方向、关键 ADR 决策、非功能约束与分期演进路径；具体公共/内部函数签名、结构体字段明细与错误码映射表留待下游 `feature-design` 阶段定义。
 
 ---
