@@ -150,6 +150,19 @@ static int t_sse_crlf_comments(void) {
     cm_sse_parser_feed(p, ": ping\r\ndata: crlf\r\n\r\n", 22, ev_cb, &sink);
     int ok = sink.n == 1 && strcmp(sink.data[0], "crlf") == 0;
     cm_sse_parser_destroy(p);
+    if (!ok) return 1;
+
+    /* 回归："\r\n" 恰好在 TCP 分包边界被拆开时，不得误判为两个换行（伪事件边界） */
+    p = cm_sse_parser_create(NULL, NULL);
+    if (p == NULL) return 1;
+    memset(&sink, 0, sizeof(sink));
+    const char *p1 = "data: line1\r";
+    const char *p2 = "\ndata: line2\r\n\r\n";
+    cm_sse_parser_feed(p, p1, strlen(p1), ev_cb, &sink);
+    ok = sink.n == 0;
+    cm_sse_parser_feed(p, p2, strlen(p2), ev_cb, &sink);
+    ok = ok && sink.n == 1 && strcmp(sink.data[0], "line1\nline2") == 0;
+    cm_sse_parser_destroy(p);
     return ok ? 0 : 1;
 }
 

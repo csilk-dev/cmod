@@ -22,20 +22,27 @@ struct cm_curl_pool {
 
 /* 进程级 curl 全局引用计数：curl_global_init/cleanup 是模块级 API，
  * 多客户端并存时不能在第一个客户端销毁时 cleanup */
-static _Atomic int s_curl_global_refs = 0;
+static int s_curl_global_refs = 0;
+static pthread_mutex_t s_curl_global_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static void cm_curl_pool_ref_acquire(void) {
-    int old = atomic_fetch_add(&s_curl_global_refs, 1);
-    if (old == 0) {
+    pthread_mutex_lock(&s_curl_global_lock);
+    if (s_curl_global_refs == 0) {
         curl_global_init(CURL_GLOBAL_DEFAULT);
     }
+    s_curl_global_refs++;
+    pthread_mutex_unlock(&s_curl_global_lock);
 }
 
 static void cm_curl_pool_ref_release(void) {
-    int old = atomic_fetch_sub(&s_curl_global_refs, 1);
-    if (old == 1) {
-        curl_global_cleanup();
+    pthread_mutex_lock(&s_curl_global_lock);
+    if (s_curl_global_refs > 0) {
+        s_curl_global_refs--;
+        if (s_curl_global_refs == 0) {
+            curl_global_cleanup();
+        }
     }
+    pthread_mutex_unlock(&s_curl_global_lock);
 }
 
 static void curl_share_lock_cb(CURL *handle, curl_lock_data data,

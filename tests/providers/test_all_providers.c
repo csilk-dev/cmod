@@ -547,6 +547,15 @@ static int test_provider_edge_cases(void) {
         cm_sse_event_t ev = { .event = (char *)"content_block_start",
                               .data = (char *)"{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"redacted_thinking\",\"data\":\"red_sig_1\"}}" };
         ok = ok && on_frame(&ev, &br) == CM_OK && strcmp(acc.signature, "red_sig_1") == 0;
+
+        /* tool_use with inline non-empty input in content_block_start */
+        cm_sse_event_t ev_t1 = { .event = (char *)"content_block_start",
+                                 .data = (char *)"{\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"tu_inline\",\"name\":\"sum\",\"input\":{\"x\":5}}}" };
+        cm_sse_event_t ev_t2 = { .event = (char *)"content_block_stop",
+                                 .data = (char *)"{\"type\":\"content_block_stop\",\"index\":1}" };
+        ok = ok && on_frame(&ev_t1, &br) == CM_OK && on_frame(&ev_t2, &br) == CM_OK &&
+             acc.got_ready && strcmp(acc.tool_id, "tu_inline") == 0 &&
+             strcmp(acc.tool_args, "{\"x\":5}") == 0;
         va->stream_state_destroy(NULL, st);
     }
 
@@ -601,6 +610,11 @@ static int test_provider_edge_cases(void) {
         ok = ok && on_frame(&ev1, &br) == CM_OK && on_frame(&ev2, &br) == CM_OK;
         ok = ok && vg->stream_state_finish(NULL, st, on_ev, &acc, &err) == CM_OK;
         ok = ok && acc.got_usage && acc.usage.total_tokens == 8 && strcmp(acc.text, "hi") == 0;
+
+        cm_sse_event_t eev = { .data = (char *)"{\"error\":{\"status\":\"RESOURCE_EXHAUSTED\",\"message\":\"quota\"}}" };
+        cm_error_reset(&err);
+        ok = ok && on_frame(&eev, &br) == CM_ERR_PROVIDER &&
+             err.provider_code.data && strcmp(err.provider_code.data, "RESOURCE_EXHAUSTED") == 0;
         vg->stream_state_destroy(NULL, st);
     }
 

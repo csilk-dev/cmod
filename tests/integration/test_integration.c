@@ -248,6 +248,23 @@ static void on_async_stream_done(cm_request_t *req, cm_status_t status,
     on_async_chat_done(req, status, resp, err, &p->done);
 }
 
+typedef struct {
+    cm_client_t *client;
+    int done_count;
+    cm_status_t status;
+    cm_status_t detach_rc;
+} reentrant_detach_ctx_t;
+
+static void on_reentrant_detach_done(cm_request_t *req, cm_status_t status,
+                                     const cm_chat_response_t *resp,
+                                     const cm_error_t *err, void *ud) {
+    (void)req; (void)resp; (void)err;
+    reentrant_detach_ctx_t *r = (reentrant_detach_ctx_t *)ud;
+    r->done_count++;
+    r->status = status;
+    r->detach_rc = cm_uv_detach(r->client, NULL);
+}
+
 static int test_async_libuv(cm_mock_server_t *srv, cm_client_t *c) {
     cm_mock_server_reset_counts(srv);
     uv_loop_t loop;
@@ -395,6 +412,26 @@ static int test_async_libuv(cm_mock_server_t *srv, cm_client_t *c) {
         ok = 0;
     }
     uv_run(&loop, UV_RUN_DEFAULT);
+
+    /* 在 done 回调中重入调用 cm_uv_detach，验证无 UAF */
+    if (ok && cm_uv_attach(c, &loop, &err) == CM_OK) {
+        cm_content_part_t p; cm_content_part_init(&p, CM_PART_TEXT);
+        p.as.text = CM_STR_LIT("reentrant detach");
+        cm_message_t m; cm_message_init(&m, CM_ROLE_USER);
+        m.parts = &p; m.part_count = 1;
+        cm_chat_request_t req; cm_chat_request_init(&req);
+        req.model_id = CM_STR_LIT("gpt-ok");
+        req.messages = &m; req.message_count = 1;
+        reentrant_detach_ctx_t rdc = { .client = c, .detach_rc = CM_ERR_INTERNAL };
+        if (cm_chat_async(c, &req, on_reentrant_detach_done, &rdc, NULL, &err) != CM_OK) {
+            ok = 0;
+        }
+        uv_run(&loop, UV_RUN_DEFAULT);
+        ok = ok && rdc.done_count == 1 && rdc.status == CM_OK && rdc.detach_rc == CM_OK;
+    } else {
+        ok = 0;
+    }
+
     int lrc = uv_loop_close(&loop);
     if (lrc != 0) {
         fprintf(stderr, "uv_loop_close failed: %d (%s)\n", lrc, uv_strerror(lrc));

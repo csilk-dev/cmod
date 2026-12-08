@@ -212,6 +212,7 @@ static bool clone_chat_request(cm_request_t *dst, const cm_chat_request_t *src) 
                             break;
                         case CM_PART_IMAGE_DATA:
                         case CM_PART_AUDIO_DATA:
+                        case CM_PART_VIDEO_FRAME:
                         case CM_PART_FILE_DATA:
                             if (!async_dup_view(dst, &ps[j].as.media_data.mime_type, ms->parts[j].as.media_data.mime_type) ||
                                 !async_dup_bytes(dst, &ps[j].as.media_data.bytes, ms->parts[j].as.media_data.bytes)) {

@@ -737,6 +737,22 @@ static cm_status_t gem_decode_stream_event(
     yyjson_val *root = yyjson_doc_get_root(doc);
     if (!yyjson_is_obj(root)) { yyjson_doc_free(doc); return CM_OK; }
 
+    yyjson_val *err_obj = yyjson_obj_get(root, "error");
+    if (err_obj != NULL && !yyjson_is_null(err_obj)) {
+        cm_str_view_t msg = {0}, pcode = {0};
+        if (yyjson_is_obj(err_obj)) {
+            pcode = gy_v(yyjson_obj_get(err_obj, "status"));
+            msg = gy_v(yyjson_obj_get(err_obj, "message"));
+        }
+        if (error != NULL) {
+            error->code = CM_ERR_PROVIDER;
+            if (pcode.data && pcode.len > 0) cm_error_set_provider_code_n(error, pcode.data, pcode.len);
+            if (msg.data && msg.len > 0) cm_error_set_message_n(error, msg.data, msg.len);
+        }
+        yyjson_doc_free(doc);
+        return CM_ERR_PROVIDER;
+    }
+
     if (st->req_id_len == 0) {
         cm_str_view_t rid = gy_v(yyjson_obj_get(root, "responseId"));
         if (rid.data && rid.len > 0) {

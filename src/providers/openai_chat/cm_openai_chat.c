@@ -748,6 +748,25 @@ static cm_status_t openai_decode_stream_event(
         return CM_OK;
     }
 
+    yyjson_val *err_obj = yyjson_obj_get(root, "error");
+    if (err_obj != NULL && !yyjson_is_null(err_obj)) {
+        cm_str_view_t msg = {0}, pcode = {0};
+        if (yyjson_is_obj(err_obj)) {
+            msg = yy_to_view(yyjson_obj_get(err_obj, "message"));
+            pcode = yy_to_view(yyjson_obj_get(err_obj, "code"));
+            if (!pcode.data || pcode.len == 0) {
+                pcode = yy_to_view(yyjson_obj_get(err_obj, "type"));
+            }
+        }
+        if (error != NULL) {
+            error->code = CM_ERR_PROVIDER;
+            if (pcode.data && pcode.len > 0) cm_error_set_provider_code_n(error, pcode.data, pcode.len);
+            if (msg.data && msg.len > 0) cm_error_set_message_n(error, msg.data, msg.len);
+        }
+        yyjson_doc_free(doc);
+        return CM_ERR_PROVIDER;
+    }
+
     if (st->req_id_len == 0) {
         cm_str_view_t id = yy_to_view(yyjson_obj_get(root, "id"));
         if (id.data != NULL && id.len > 0) {

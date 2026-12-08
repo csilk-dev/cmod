@@ -199,17 +199,21 @@ static cm_status_t sse_dispatch(cm_sse_parser_t *p,
     return rc;
 }
 
-/* 在 buf 中查找下一行：返回 line 长度（不含尾）与行尾长度 */
-static bool sse_scan_line(const char *buf, size_t buf_len,
+/* 在 buf 中查找下一行：返回 line 长度（不含尾）与行尾长度。
+ * 若 at_eof 为 false 且 '\r' 位于缓冲末尾，等待下一字节以防止拆分 "\r\n" 产生伪空行。 */
+static bool sse_scan_line(const char *buf, size_t buf_len, bool at_eof,
                           size_t *line_len, size_t *term_len) {
     for (size_t i = 0; i < buf_len; i++) {
         if (buf[i] == '\n') {
             *line_len = i; *term_len = 1; return true;
         }
         if (buf[i] == '\r') {
-            if (i + 1 < buf_len && buf[i + 1] == '\n') {
-                *line_len = i; *term_len = 2; return true;
+            if (i + 1 < buf_len) {
+                *line_len = i;
+                *term_len = (buf[i + 1] == '\n') ? 2 : 1;
+                return true;
             }
+            if (!at_eof) return false;
             *line_len = i; *term_len = 1; return true;
         }
     }
@@ -261,7 +265,7 @@ cm_status_t cm_sse_parser_feed(cm_sse_parser_t *parser,
     while (parser->buf_read < parser->buf_len) {
         size_t line_len = 0, term_len = 0;
         if (!sse_scan_line(parser->buf + parser->buf_read,
-                           parser->buf_len - parser->buf_read,
+                           parser->buf_len - parser->buf_read, false,
                            &line_len, &term_len)) {
             break; /* 尾部不完整行，等待更多数据 */
         }
@@ -300,10 +304,15 @@ cm_status_t cm_sse_parser_flush(cm_sse_parser_t *parser,
     while (parser->buf_read < parser->buf_len) {
         size_t line_len = 0, term_len = 0;
         if (sse_scan_line(parser->buf + parser->buf_read,
-                          parser->buf_len - parser->buf_read,
+                          parser->buf_len - parser->buf_read, true,
                           &line_len, &term_len)) {
-            bool ok = (line_len == 0) ||
-                sse_consume_line(parser, parser->buf + parser->buf_read, line_len);
+            if (line_len == 0) {
+                cm_status_t drc = sse_dispatch(parser, callback, userdata);
+                parser->buf_read += line_len + term_len;
+                if (drc != CM_OK) return drc;
+                continue;
+            }
+            bool ok = sse_consume_line(parser, parser->buf + parser->buf_read, line_len);
             parser->buf_read += line_len + term_len;
             if (!ok) {
                 parser->buf_read = 0;

@@ -378,6 +378,13 @@ static int test_openai_edge_cases(void) {
     cm_sse_event_t ev = { .data = (char *)"{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"i1\",\"function\":{\"name\":\"fn\"}}]}}]}" };
     ok = ok && v->decode_stream_event(NULL, st, &ev, stop_on_ready, NULL, &err) == CM_OK;
     ok = ok && v->stream_state_finish(NULL, st, stop_on_ready, NULL, &err) == CM_ERR_CANCELLED;
+
+    /* 5. mid-stream error object in SSE chunk */
+    cm_sse_event_t eev = { .data = (char *)"{\"error\":{\"message\":\"overloaded\",\"code\":\"server_error\"}}" };
+    cm_error_reset(&err);
+    ok = ok && v->decode_stream_event(NULL, st, &eev, stop_on_ready, NULL, &err) == CM_ERR_PROVIDER;
+    ok = ok && err.provider_code.data && strcmp(err.provider_code.data, "server_error") == 0;
+    ok = ok && err.message.data && strcmp(err.message.data, "overloaded") == 0;
     v->stream_state_destroy(NULL, st);
 
     cm_error_cleanup(&err);

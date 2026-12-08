@@ -64,6 +64,9 @@ struct cm_multi_engine {
 
     pthread_mutex_t cancel_lock;
     cm_multi_xfer_t *cancel_head;
+
+    int in_dispatch;
+    bool pending_destroy;
 };
 
 static const cm_allocator_t *me_alloc(const cm_allocator_t *a) {
@@ -260,6 +263,10 @@ cm_multi_engine_t *cm_multi_engine_create(
 
 void cm_multi_engine_destroy(cm_multi_engine_t *engine) {
     if (!engine) return;
+    if (engine->in_dispatch > 0) {
+        engine->pending_destroy = true;
+        return;
+    }
     if (engine->multi) curl_multi_cleanup(engine->multi);
     pthread_mutex_destroy(&engine->cancel_lock);
     engine->allocator->free_fn(engine->allocator->ctx, engine);
@@ -315,7 +322,8 @@ static void complete_xfer(cm_multi_engine_t *e, cm_multi_xfer_t *x,
 static void drain_multi_messages(cm_multi_engine_t *e) {
     int msgs_left = 0;
     CURLMsg *msg;
-    while ((msg = curl_multi_info_read(e->multi, &msgs_left)) != NULL) {
+    while (!e->pending_destroy &&
+           (msg = curl_multi_info_read(e->multi, &msgs_left)) != NULL) {
         if (msg->msg != CURLMSG_DONE) continue;
         CURL *easy = msg->easy_handle;
         CURLcode rc = msg->data.result;
@@ -578,21 +586,32 @@ void cm_multi_xfer_free(cm_multi_engine_t *engine, cm_multi_xfer_t *xfer) {
 
 void cm_multi_engine_socket_action(cm_multi_engine_t *engine,
                                    curl_socket_t s, int ev_bitmask) {
-    if (!engine || !engine->multi) return;
+    if (!engine || !engine->multi || engine->pending_destroy) return;
+    engine->in_dispatch++;
     int running = 0;
     curl_multi_socket_action(engine->multi, s, ev_bitmask, &running);
     drain_multi_messages(engine);
+    engine->in_dispatch--;
+    if (engine->in_dispatch == 0 && engine->pending_destroy) {
+        cm_multi_engine_destroy(engine);
+    }
 }
 
 void cm_multi_engine_timeout(cm_multi_engine_t *engine) {
-    if (!engine || !engine->multi) return;
+    if (!engine || !engine->multi || engine->pending_destroy) return;
+    engine->in_dispatch++;
     int running = 0;
     curl_multi_socket_action(engine->multi, CURL_SOCKET_TIMEOUT, 0, &running);
     drain_multi_messages(engine);
+    engine->in_dispatch--;
+    if (engine->in_dispatch == 0 && engine->pending_destroy) {
+        cm_multi_engine_destroy(engine);
+    }
 }
 
 void cm_multi_engine_process_wakeups(cm_multi_engine_t *engine) {
-    if (!engine) return;
+    if (!engine || engine->pending_destroy) return;
+    engine->in_dispatch++;
     pthread_mutex_lock(&engine->cancel_lock);
     cm_multi_xfer_t *list = engine->cancel_head;
     engine->cancel_head = NULL;
@@ -602,6 +621,8 @@ void cm_multi_engine_process_wakeups(cm_multi_engine_t *engine) {
         cm_multi_xfer_t *x = list;
         list = x->cancel_next;
         x->cancel_next = NULL;
+
+        if (engine->pending_destroy) continue;
 
         /* 仅处理当前仍活跃的 xfer */
         bool active = false;
@@ -616,5 +637,9 @@ void cm_multi_engine_process_wakeups(cm_multi_engine_t *engine) {
         }
         detach_and_return_easy(engine, x);
         complete_xfer(engine, x, CM_ERR_CANCELLED, 0, 0, false, NULL);
+    }
+    engine->in_dispatch--;
+    if (engine->in_dispatch == 0 && engine->pending_destroy) {
+        cm_multi_engine_destroy(engine);
     }
 }

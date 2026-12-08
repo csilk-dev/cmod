@@ -109,16 +109,20 @@ static bool ndjson_compact_and_grow(cm_stream_framer_t *f, size_t add_len) {
     return true;
 }
 
-static bool ndjson_scan_line(const char *buf, size_t len,
+static bool ndjson_scan_line(const char *buf, size_t len, bool at_eof,
                              size_t *line_len, size_t *term_len) {
     for (size_t i = 0; i < len; i++) {
         if (buf[i] == '\n') {
             *line_len = i; *term_len = 1; return true;
         }
         if (buf[i] == '\r') {
-            *line_len = i;
-            *term_len = (i + 1 < len && buf[i + 1] == '\n') ? 2 : 1;
-            return true;
+            if (i + 1 < len) {
+                *line_len = i;
+                *term_len = (buf[i + 1] == '\n') ? 2 : 1;
+                return true;
+            }
+            if (!at_eof) return false;
+            *line_len = i; *term_len = 1; return true;
         }
     }
     return false;
@@ -174,7 +178,7 @@ cm_status_t cm_stream_framer_feed(
     while (framer->buf_read < framer->buf_len) {
         size_t line_len = 0, term_len = 0;
         if (!ndjson_scan_line(framer->buf + framer->buf_read,
-                              framer->buf_len - framer->buf_read,
+                              framer->buf_len - framer->buf_read, false,
                               &line_len, &term_len)) {
             break;
         }
@@ -206,7 +210,7 @@ cm_status_t cm_stream_framer_flush(
     while (framer->buf_read < framer->buf_len) {
         size_t line_len = 0, term_len = 0;
         if (ndjson_scan_line(framer->buf + framer->buf_read,
-                             framer->buf_len - framer->buf_read,
+                             framer->buf_len - framer->buf_read, true,
                              &line_len, &term_len)) {
             cm_status_t rc = ndjson_emit_line(framer,
                                               framer->buf + framer->buf_read,

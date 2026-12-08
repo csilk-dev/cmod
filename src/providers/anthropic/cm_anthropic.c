@@ -664,6 +664,15 @@ static cm_status_t ant_decode_stream_event(
                 cm_str_view_t nm = yy_v(yyjson_obj_get(cb, "name"));
                 st->blocks[idx].id = cm_str_dup_n(st->allocator, id.data, id.len);
                 st->blocks[idx].name = cm_str_dup_n(st->allocator, nm.data, nm.len);
+                yyjson_val *init_inp = yyjson_obj_get(cb, "input");
+                if (init_inp && yyjson_is_obj(init_inp) && yyjson_obj_size(init_inp) > 0) {
+                    size_t jlen = 0;
+                    char *j = yyjson_val_write_opts(init_inp, 0, &st->alc, &jlen, NULL);
+                    if (j) {
+                        st->blocks[idx].args = j;
+                        st->blocks[idx].args_len = jlen;
+                    }
+                }
                 cm_event_t ev = {0};
                 ev.type = CM_EVENT_TOOL_CALL_START;
                 ev.request_id = req_id_v;

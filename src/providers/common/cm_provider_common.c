@@ -314,7 +314,9 @@ char *cm_msg_concat_text(const cm_allocator_t *a, const cm_message_t *m, size_t 
     size_t total = 0;
     if (m != NULL && m->parts != NULL) {
         for (size_t i = 0; i < m->part_count; i++) {
-            if (m->parts[i].type == CM_PART_TEXT && m->parts[i].as.text.data != NULL) {
+            cm_part_type_t tp = m->parts[i].type;
+            if ((tp == CM_PART_TEXT || tp == CM_PART_JSON) &&
+                m->parts[i].as.text.data != NULL) {
                 total += m->parts[i].as.text.len;
             }
         }
@@ -324,7 +326,8 @@ char *cm_msg_concat_text(const cm_allocator_t *a, const cm_message_t *m, size_t 
     size_t off = 0;
     if (m != NULL && m->parts != NULL) {
         for (size_t i = 0; i < m->part_count; i++) {
-            if (m->parts[i].type == CM_PART_TEXT &&
+            cm_part_type_t tp = m->parts[i].type;
+            if ((tp == CM_PART_TEXT || tp == CM_PART_JSON) &&
                 m->parts[i].as.text.data != NULL && m->parts[i].as.text.len > 0) {
                 memcpy(buf + off, m->parts[i].as.text.data, m->parts[i].as.text.len);
                 off += m->parts[i].as.text.len;
