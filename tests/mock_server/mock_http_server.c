@@ -5,7 +5,7 @@
 #include <sys/socket.h>
 #include <unistd.h>
 #include <poll.h>
-#include <threads.h>
+#include <pthread.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -15,7 +15,7 @@
 struct cm_mock_server {
     int listen_fd;
     uint16_t port;
-    thrd_t thread;
+    pthread_t thread;
     _Atomic bool stop;
     _Atomic int req_count;
     _Atomic int retry_seq;
@@ -144,15 +144,15 @@ typedef struct {
     int cfd;
 } conn_arg_t;
 
-static int conn_worker(void *arg) {
+static void *conn_worker(void *arg) {
     conn_arg_t *ca = (conn_arg_t *)arg;
     handle_client(ca->srv, ca->cfd);
     atomic_fetch_sub(&ca->srv->active_workers, 1);
     free(ca);
-    return 0;
+    return NULL;
 }
 
-static int server_main(void *arg) {
+static void *server_main(void *arg) {
     cm_mock_server_t *srv = (cm_mock_server_t *)arg;
     while (!atomic_load(&srv->stop)) {
         struct pollfd pfd = { .fd = srv->listen_fd, .events = POLLIN };
@@ -165,9 +165,9 @@ static int server_main(void *arg) {
                 ca->srv = srv;
                 ca->cfd = cfd;
                 atomic_fetch_add(&srv->active_workers, 1);
-                thrd_t wt;
-                if (thrd_create(&wt, conn_worker, ca) == thrd_success) {
-                    thrd_detach(wt);
+                pthread_t wt;
+                if (pthread_create(&wt, NULL, conn_worker, ca) == 0) {
+                    pthread_detach(wt);
                 } else {
                     atomic_fetch_sub(&srv->active_workers, 1);
                     close(cfd);
@@ -176,7 +176,7 @@ static int server_main(void *arg) {
             }
         }
     }
-    return 0;
+    return NULL;
 }
 
 cm_mock_server_t *cm_mock_server_start(void) {
@@ -204,7 +204,8 @@ cm_mock_server_t *cm_mock_server_start(void) {
     atomic_init(&srv->stop, false);
     atomic_init(&srv->req_count, 0);
     atomic_init(&srv->retry_seq, 0);
-    thrd_create(&srv->thread, server_main, srv);
+    atomic_init(&srv->active_workers, 0);
+    pthread_create(&srv->thread, NULL, server_main, srv);
     return srv;
 }
 
@@ -220,7 +221,7 @@ void cm_mock_server_reset_counts(cm_mock_server_t *srv) {
 void cm_mock_server_stop(cm_mock_server_t *srv) {
     if (!srv) return;
     atomic_store(&srv->stop, true);
-    thrd_join(srv->thread, NULL);
+    pthread_join(srv->thread, NULL);
     while (atomic_load(&srv->active_workers) > 0) {
         struct timespec ts = { .tv_sec = 0, .tv_nsec = 10000000L };
         nanosleep(&ts, NULL);

@@ -7,7 +7,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
-#include <threads.h>
+#include <pthread.h>
 #include <time.h>
 #include <math.h>
 
@@ -190,12 +190,12 @@ typedef struct {
     cm_request_t *req;
 } cancel_arg_t;
 
-static int cancel_thread_fn(void *arg) {
+static void *cancel_thread_fn(void *arg) {
     cancel_arg_t *ca = (cancel_arg_t *)arg;
     struct timespec ts = { .tv_sec = 0, .tv_nsec = 80000000L };
     nanosleep(&ts, NULL);
     cm_request_cancel(ca->req);
-    return 0;
+    return NULL;
 }
 
 typedef struct {
@@ -265,12 +265,12 @@ static int test_async_libuv(cm_mock_server_t *srv, cm_client_t *c) {
                                  &r_cancel, &h_cancel, &err) != CM_OK) return 1;
     }
 
-    thrd_t cth;
+    pthread_t cth;
     cancel_arg_t carg = { .req = h_cancel };
-    thrd_create(&cth, cancel_thread_fn, &carg);
+    pthread_create(&cth, NULL, cancel_thread_fn, &carg);
 
     uv_run(&loop, UV_RUN_DEFAULT);
-    thrd_join(cth, NULL);
+    pthread_join(cth, NULL);
 
     int ok = r_ok.done_count == 1 && r_ok.status == CM_OK &&
              strcmp(r_ok.text, "hello ok") == 0 &&

@@ -1,3 +1,4 @@
+#define _POSIX_C_SOURCE 200809L
 /*
  * 线程安全的 curl easy handle 池（配合带锁 CURLSH 共享 DNS 与 SSL session）。
  * 每个并发请求从池中独占借出一个 handle，归还前执行 curl_easy_reset()，
@@ -5,18 +6,18 @@
  */
 #include "cm_curl_pool.h"
 #include <string.h>
-#include <threads.h>
+#include <pthread.h>
 #include <stdatomic.h>
 
 struct cm_curl_pool {
     const cm_allocator_t *allocator;
     size_t max_idle;
     CURLSH *share;
-    mtx_t share_locks[CURL_LOCK_DATA_LAST];
+    pthread_mutex_t share_locks[CURL_LOCK_DATA_LAST];
     CURL **idle;          /* 空闲 handle 数组 */
     size_t idle_count;
     size_t idle_cap;
-    mtx_t lock;
+    pthread_mutex_t lock;
 };
 
 /* 进程级 curl 全局引用计数：curl_global_init/cleanup 是模块级 API，
@@ -43,7 +44,7 @@ static void curl_share_lock_cb(CURL *handle, curl_lock_data data,
     (void)access;
     cm_curl_pool_t *p = (cm_curl_pool_t *)userptr;
     if (p != NULL && data >= 0 && data < CURL_LOCK_DATA_LAST) {
-        mtx_lock(&p->share_locks[data]);
+        pthread_mutex_lock(&p->share_locks[data]);
     }
 }
 
@@ -52,7 +53,7 @@ static void curl_share_unlock_cb(CURL *handle, curl_lock_data data,
     (void)handle;
     cm_curl_pool_t *p = (cm_curl_pool_t *)userptr;
     if (p != NULL && data >= 0 && data < CURL_LOCK_DATA_LAST) {
-        mtx_unlock(&p->share_locks[data]);
+        pthread_mutex_unlock(&p->share_locks[data]);
     }
 }
 
@@ -88,9 +89,9 @@ cm_curl_pool_t *cm_curl_pool_create(const cm_allocator_t *allocator,
         if (error != NULL) error->code = CM_ERR_NO_MEMORY;
         return NULL;
     }
-    mtx_init(&p->lock, mtx_plain);
+    pthread_mutex_init(&p->lock, NULL);
     for (int i = 0; i < CURL_LOCK_DATA_LAST; i++) {
-        mtx_init(&p->share_locks[i], mtx_plain);
+        pthread_mutex_init(&p->share_locks[i], NULL);
     }
 
     cm_curl_pool_ref_acquire();
@@ -115,12 +116,12 @@ CURL *cm_curl_pool_borrow(cm_curl_pool_t *pool, cm_error_t *error) {
         return NULL;
     }
 
-    mtx_lock(&pool->lock);
+    pthread_mutex_lock(&pool->lock);
     CURL *h = NULL;
     if (pool->idle_count > 0) {
         h = pool->idle[--pool->idle_count];
     }
-    mtx_unlock(&pool->lock);
+    pthread_mutex_unlock(&pool->lock);
 
     if (h == NULL) {
         h = curl_easy_init();
@@ -143,12 +144,12 @@ void cm_curl_pool_return(cm_curl_pool_t *pool, CURL *handle) {
 
     curl_easy_reset(handle); /* 清空上一请求的所有 option，连接仍可复用 */
 
-    mtx_lock(&pool->lock);
+    pthread_mutex_lock(&pool->lock);
     if (pool->idle_count < pool->max_idle) {
         pool->idle[pool->idle_count++] = handle;
-        mtx_unlock(&pool->lock);
+        pthread_mutex_unlock(&pool->lock);
     } else {
-        mtx_unlock(&pool->lock);
+        pthread_mutex_unlock(&pool->lock);
         curl_easy_cleanup(handle);
     }
 }
@@ -157,17 +158,17 @@ void cm_curl_pool_destroy(cm_curl_pool_t *pool) {
     if (pool == NULL) return;
     const cm_allocator_t *a = pool->allocator;
 
-    mtx_lock(&pool->lock);
+    pthread_mutex_lock(&pool->lock);
     for (size_t i = 0; i < pool->idle_count; i++) {
         curl_easy_cleanup(pool->idle[i]);
     }
     pool->idle_count = 0;
-    mtx_unlock(&pool->lock);
-    mtx_destroy(&pool->lock);
+    pthread_mutex_unlock(&pool->lock);
+    pthread_mutex_destroy(&pool->lock);
 
     if (pool->share != NULL) curl_share_cleanup(pool->share);
     for (int i = 0; i < CURL_LOCK_DATA_LAST; i++) {
-        mtx_destroy(&pool->share_locks[i]);
+        pthread_mutex_destroy(&pool->share_locks[i]);
     }
     a->free_fn(a->ctx, pool->idle);
     a->free_fn(a->ctx, pool);

@@ -1,8 +1,9 @@
+#define _POSIX_C_SOURCE 200809L
 #include "cm_multi_engine.h"
 #include "cm_error.h"
 #include <string.h>
 #include <stdlib.h>
-#include <threads.h>
+#include <pthread.h>
 #include <stdatomic.h>
 
 #define CM_MULTI_DEFAULT_MAX_RESP   (16u * 1024u * 1024u)
@@ -60,7 +61,7 @@ struct cm_multi_engine {
     cm_multi_xfer_t *xfers;
     size_t active_count;
 
-    mtx_t cancel_lock;
+    pthread_mutex_t cancel_lock;
     cm_multi_xfer_t *cancel_head;
 };
 
@@ -235,11 +236,11 @@ cm_multi_engine_t *cm_multi_engine_create(
     e->pool = pool;
     e->allocator = a;
     e->driver = *driver;
-    mtx_init(&e->cancel_lock, mtx_plain);
+    pthread_mutex_init(&e->cancel_lock, NULL);
 
     e->multi = curl_multi_init();
     if (!e->multi) {
-        mtx_destroy(&e->cancel_lock);
+        pthread_mutex_destroy(&e->cancel_lock);
         a->free_fn(a->ctx, e);
         if (error) error->code = CM_ERR_NO_MEMORY;
         return NULL;
@@ -256,7 +257,7 @@ cm_multi_engine_t *cm_multi_engine_create(
 void cm_multi_engine_destroy(cm_multi_engine_t *engine) {
     if (!engine) return;
     if (engine->multi) curl_multi_cleanup(engine->multi);
-    mtx_destroy(&engine->cancel_lock);
+    pthread_mutex_destroy(&engine->cancel_lock);
     engine->allocator->free_fn(engine->allocator->ctx, engine);
 }
 
@@ -528,7 +529,7 @@ cm_status_t cm_multi_xfer_schedule_retry(
 void cm_multi_xfer_cancel(cm_multi_engine_t *engine, cm_multi_xfer_t *xfer) {
     if (!engine || !xfer) return;
     atomic_store(&xfer->cancelled, true);
-    mtx_lock(&engine->cancel_lock);
+    pthread_mutex_lock(&engine->cancel_lock);
     bool queued = false;
     for (cm_multi_xfer_t *p = engine->cancel_head; p != NULL; p = p->cancel_next) {
         if (p == xfer) { queued = true; break; }
@@ -537,7 +538,7 @@ void cm_multi_xfer_cancel(cm_multi_engine_t *engine, cm_multi_xfer_t *xfer) {
         xfer->cancel_next = engine->cancel_head;
         engine->cancel_head = xfer;
     }
-    mtx_unlock(&engine->cancel_lock);
+    pthread_mutex_unlock(&engine->cancel_lock);
     if (engine->driver.wake_loop) {
         engine->driver.wake_loop(engine->driver.driver_ctx);
     }
@@ -574,10 +575,10 @@ void cm_multi_engine_timeout(cm_multi_engine_t *engine) {
 
 void cm_multi_engine_process_wakeups(cm_multi_engine_t *engine) {
     if (!engine) return;
-    mtx_lock(&engine->cancel_lock);
+    pthread_mutex_lock(&engine->cancel_lock);
     cm_multi_xfer_t *list = engine->cancel_head;
     engine->cancel_head = NULL;
-    mtx_unlock(&engine->cancel_lock);
+    pthread_mutex_unlock(&engine->cancel_lock);
 
     while (list != NULL) {
         cm_multi_xfer_t *x = list;

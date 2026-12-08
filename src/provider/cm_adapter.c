@@ -1,7 +1,8 @@
+#define _POSIX_C_SOURCE 200809L
 #include "cm_adapter.h"
 #include <string.h>
 #include <stdlib.h>
-#include <threads.h>
+#include <pthread.h>
 
 #define CM_BUILTIN_ADAPTER_SLOTS 16
 #define CM_RESULT_CHUNK_DEFAULT  1024u
@@ -9,13 +10,8 @@
 static const cm_protocol_adapter_vtable_t *s_builtin_slots[CM_BUILTIN_ADAPTER_SLOTS];
 static int s_builtin_slot_count = 0;
 
-static once_flag s_builtin_once = ONCE_FLAG_INIT;
-static mtx_t s_registry_lock;
-static once_flag s_lock_once = ONCE_FLAG_INIT;
-
-static void init_registry_lock(void) {
-    mtx_init(&s_registry_lock, mtx_plain);
-}
+static pthread_once_t s_builtin_once = PTHREAD_ONCE_INIT;
+static pthread_mutex_t s_registry_lock = PTHREAD_MUTEX_INITIALIZER;
 
 /* 各 provider 提供的注册函数（仅当对应宏开启时链接） */
 #ifdef CMODEL_HAVE_OPENAI_CHAT
@@ -53,30 +49,28 @@ static void register_builtin_once(void) {
 }
 
 void cm_adapter_init_builtin(void) {
-    call_once(&s_lock_once, init_registry_lock);
-    call_once(&s_builtin_once, register_builtin_once);
+    pthread_once(&s_builtin_once, register_builtin_once);
 }
 
 void cm_adapter_register(const cm_protocol_adapter_vtable_t *vtable) {
     if (vtable == NULL) return;
-    call_once(&s_lock_once, init_registry_lock);
-    mtx_lock(&s_registry_lock);
+    pthread_mutex_lock(&s_registry_lock);
     for (int i = 0; i < s_builtin_slot_count; i++) {
         if (s_builtin_slots[i]->protocol == vtable->protocol) {
             s_builtin_slots[i] = vtable;
-            mtx_unlock(&s_registry_lock);
+            pthread_mutex_unlock(&s_registry_lock);
             return;
         }
     }
     if (s_builtin_slot_count < CM_BUILTIN_ADAPTER_SLOTS) {
         s_builtin_slots[s_builtin_slot_count++] = vtable;
     }
-    mtx_unlock(&s_registry_lock);
+    pthread_mutex_unlock(&s_registry_lock);
 }
 
 const cm_protocol_adapter_vtable_t *cm_adapter_lookup(cm_protocol_t protocol) {
     cm_adapter_init_builtin();
-    mtx_lock(&s_registry_lock);
+    pthread_mutex_lock(&s_registry_lock);
     const cm_protocol_adapter_vtable_t *found = NULL;
     for (int i = 0; i < s_builtin_slot_count; i++) {
         if (s_builtin_slots[i]->protocol == protocol) {
@@ -84,7 +78,7 @@ const cm_protocol_adapter_vtable_t *cm_adapter_lookup(cm_protocol_t protocol) {
             break;
         }
     }
-    mtx_unlock(&s_registry_lock);
+    pthread_mutex_unlock(&s_registry_lock);
     return found;
 }
 

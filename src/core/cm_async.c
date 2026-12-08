@@ -1,3 +1,4 @@
+#define _POSIX_C_SOURCE 200809L
 /*
  * Core 异步请求生命周期与非阻塞重试编排（Phase 5）
  *
@@ -14,7 +15,7 @@
 #include "cm_stream_framer.h"
 #include "cm_error_internal.h"
 #include <string.h>
-#include <threads.h>
+#include <pthread.h>
 #include <stdatomic.h>
 
 #define CM_ASYNC_SECRET_CAP 1024
@@ -48,7 +49,7 @@ struct cm_request {
     int attempt;
     int max_attempts;
 
-    mtx_t lock;
+    pthread_mutex_t lock;
     bool completed;
     _Atomic int ref_count;
 };
@@ -113,7 +114,7 @@ static void request_free_storage(cm_request_t *req) {
         a->free_fn(a->ctx, s);
         s = next;
     }
-    mtx_destroy(&req->lock);
+    pthread_mutex_destroy(&req->lock);
     a->free_fn(a->ctx, req);
 }
 
@@ -286,13 +287,13 @@ static cm_status_t async_framer_cb(const cm_sse_event_t *sse, void *ud) {
 static void finish_and_notify(cm_request_t *req, cm_status_t status,
                               const cm_chat_response_t *resp,
                               const cm_error_t *err) {
-    mtx_lock(&req->lock);
+    pthread_mutex_lock(&req->lock);
     req->completed = true;
     cm_multi_xfer_t *x = req->xfer;
     req->xfer = NULL;
     cm_multi_engine_t *eng = req->engine;
     req->engine = NULL;
-    mtx_unlock(&req->lock);
+    pthread_mutex_unlock(&req->lock);
 
     if (x && eng) cm_multi_xfer_free(eng, x);
 
@@ -439,7 +440,7 @@ static cm_status_t submit_async_common(
     req->userdata = userdata;
     req->attempt = 0;
     req->max_attempts = stream ? 1 : 3;
-    mtx_init(&req->lock, mtx_plain);
+    pthread_mutex_init(&req->lock, NULL);
     atomic_init(&req->ref_count, out_request ? 2 : 1);
 
     if (!clone_chat_request(req, request)) {
@@ -523,15 +524,15 @@ cm_status_t cm_chat_stream_async(
 
 cm_status_t cm_request_cancel(cm_request_t *request) {
     if (!request) return CM_ERR_INVALID_ARGUMENT;
-    mtx_lock(&request->lock);
+    pthread_mutex_lock(&request->lock);
     if (request->completed || !request->engine || !request->xfer) {
-        mtx_unlock(&request->lock);
+        pthread_mutex_unlock(&request->lock);
         return CM_OK; /* 已完成，幂等返回 */
     }
     cm_multi_engine_t *eng = request->engine;
     cm_multi_xfer_t *xfer = request->xfer;
     cm_multi_xfer_cancel(eng, xfer);
-    mtx_unlock(&request->lock);
+    pthread_mutex_unlock(&request->lock);
     return CM_OK;
 }
 

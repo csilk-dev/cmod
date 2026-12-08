@@ -2,7 +2,7 @@
 #include "mock_http_server.h"
 #include <stdio.h>
 #include <string.h>
-#include <threads.h>
+#include <pthread.h>
 
 static cm_status_t cred_fn(void *ud, cm_str_view_t ep,
                            char *buf, size_t cap, size_t *out_len) {
@@ -20,7 +20,7 @@ typedef struct {
     int failures;
 } worker_arg_t;
 
-static int worker_fn(void *arg) {
+static void *worker_fn(void *arg) {
     worker_arg_t *w = (worker_arg_t *)arg;
     cm_error_t err;
     cm_error_init(&err, NULL);
@@ -52,7 +52,7 @@ static int worker_fn(void *arg) {
     }
 
     cm_error_cleanup(&err);
-    return 0;
+    return NULL;
 }
 
 int main(void) {
@@ -77,15 +77,15 @@ int main(void) {
     cm_client_start(c, NULL);
 
     enum { NTH = 8 };
-    thrd_t threads[NTH];
+    pthread_t threads[NTH];
     worker_arg_t args[NTH];
     for (int i = 0; i < NTH; i++) {
         args[i] = (worker_arg_t){ .client = c, .iterations = 8, .failures = 0 };
-        thrd_create(&threads[i], worker_fn, &args[i]);
+        pthread_create(&threads[i], NULL, worker_fn, &args[i]);
     }
     int total_fail = 0;
     for (int i = 0; i < NTH; i++) {
-        thrd_join(threads[i], NULL);
+        pthread_join(threads[i], NULL);
         total_fail += args[i].failures;
     }
 
