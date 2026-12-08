@@ -32,11 +32,15 @@ struct cm_request {
     cm_multi_xfer_t *xfer;
     cm_resolved_target_t target;
 
+    cm_op_type_t op_type;
     cm_chat_request_t req_copy;
+    cm_embedding_request_t emb_copy;
+    cm_rerank_request_t rerank_copy;
     cm_async_str_node_t *owned_strs;
     cm_message_t *msgs_copy;
     cm_tool_t *tools_copy;
     cm_str_view_t *stops_copy;
+    const char **cstr_arr_copy;
 
     bool stream;
     cm_stream_framer_t *framer;
@@ -48,6 +52,8 @@ struct cm_request {
     bool has_stream_err;
 
     cm_async_callback_fn done_cb;
+    cm_embedding_async_callback_fn emb_done_cb;
+    cm_rerank_async_callback_fn rerank_done_cb;
     void *userdata;
     int attempt;
     int max_attempts;
@@ -114,6 +120,7 @@ static void request_free_storage(cm_request_t *req) {
     }
     if (req->tools_copy) a->free_fn(a->ctx, req->tools_copy);
     if (req->stops_copy) a->free_fn(a->ctx, req->stops_copy);
+    if (req->cstr_arr_copy) a->free_fn(a->ctx, (void *)req->cstr_arr_copy);
     cm_async_str_node_t *s = req->owned_strs;
     while (s) {
         cm_async_str_node_t *next = s->next;
@@ -259,8 +266,10 @@ static cm_status_t async_encode_current(cm_request_t *req, cm_http_request_t *ht
     }
     cm_credential_t cred = { .raw_secret = secret, .raw_secret_len = secret_len };
     cm_operation_t op = {
-        .op_type = CM_OP_CHAT,
-        .chat_request = &req->req_copy,
+        .op_type = req->op_type,
+        .chat_request = (req->op_type == CM_OP_CHAT) ? &req->req_copy : NULL,
+        .embedding_request = (req->op_type == CM_OP_EMBEDDING) ? &req->emb_copy : NULL,
+        .rerank_request = (req->op_type == CM_OP_RERANK) ? &req->rerank_copy : NULL,
         .base_url = req->target.endpoint->base_url,
         .remote_model = req->target.model->remote_model,
         .model_max_output_tokens = req->target.model->max_output_tokens,
@@ -297,7 +306,9 @@ static cm_status_t async_framer_cb(const cm_sse_event_t *sse, void *ud) {
 }
 
 static void finish_and_notify(cm_request_t *req, cm_status_t status,
-                              const cm_chat_response_t *resp,
+                              const cm_chat_response_t *chat_resp,
+                              const cm_embedding_response_t *emb_resp,
+                              const cm_rerank_response_t *rerank_resp,
                               const cm_error_t *err) {
     pthread_mutex_lock(&req->lock);
     req->completed = true;
@@ -309,8 +320,12 @@ static void finish_and_notify(cm_request_t *req, cm_status_t status,
 
     if (x && eng) cm_multi_xfer_free(eng, x);
 
-    if (req->done_cb) {
-        req->done_cb(req, status, resp, err, req->userdata);
+    if (req->op_type == CM_OP_EMBEDDING) {
+        if (req->emb_done_cb) req->emb_done_cb(req, status, emb_resp, err, req->userdata);
+    } else if (req->op_type == CM_OP_RERANK) {
+        if (req->rerank_done_cb) req->rerank_done_cb(req, status, rerank_resp, err, req->userdata);
+    } else if (req->done_cb) {
+        req->done_cb(req, status, chat_resp, err, req->userdata);
     }
     request_release(req);
 }
@@ -323,7 +338,7 @@ static void on_multi_retry(cm_multi_xfer_t *xfer, void *userdata) {
     cm_http_request_t http_req;
     cm_status_t rc = async_encode_current(req, &http_req, &err);
     if (rc != CM_OK) {
-        finish_and_notify(req, rc, NULL, &err);
+        finish_and_notify(req, rc, NULL, NULL, NULL, &err);
         cm_error_cleanup(&err);
         return;
     }
@@ -331,7 +346,7 @@ static void on_multi_retry(cm_multi_xfer_t *xfer, void *userdata) {
     rc = cm_multi_xfer_resubmit(req->engine, xfer, &http_req, req->target.endpoint, &err);
     req->target.adapter->free_http_request(NULL, &http_req);
     if (rc != CM_OK) {
-        finish_and_notify(req, rc, NULL, &err);
+        finish_and_notify(req, rc, NULL, NULL, NULL, &err);
     }
     cm_error_cleanup(&err);
 }
@@ -364,6 +379,8 @@ static void on_multi_done(cm_multi_xfer_t *xfer,
     cm_error_t err;
     cm_error_init(&err, req->allocator);
     cm_chat_response_t *chat_resp = NULL;
+    cm_embedding_response_t *emb_resp = NULL;
+    cm_rerank_response_t *rerank_resp = NULL;
 
     if (status == CM_OK) {
         if (req->stream) {
@@ -383,14 +400,22 @@ static void on_multi_done(cm_multi_xfer_t *xfer,
             status = req->target.adapter->decode_response(
                 NULL, http_resp, &res, req->allocator, &err);
             if (status == CM_OK) {
-                chat_resp = cm_chat_response_from_result(req->allocator, &res, &status);
+                if (req->op_type == CM_OP_EMBEDDING) {
+                    emb_resp = cm_embedding_response_from_result(req->allocator, &res, &status);
+                } else if (req->op_type == CM_OP_RERANK) {
+                    rerank_resp = cm_rerank_response_from_result(
+                        req->allocator, &res, req->rerank_copy.document_count, &status, &err);
+                } else {
+                    chat_resp = cm_chat_response_from_result(req->allocator, &res, &status);
+                }
+                if (status != CM_OK && err.code == CM_OK) err.code = status;
             }
             cm_result_free(&res);
         }
     } else if (req->stream && req->has_stream_err && !req->stream_stopped &&
                status != CM_ERR_CANCELLED) {
         if (req->stream_err.code == CM_OK) req->stream_err.code = status;
-        finish_and_notify(req, status, NULL, &req->stream_err);
+        finish_and_notify(req, status, NULL, NULL, NULL, &req->stream_err);
         cm_error_cleanup(&err);
         return;
     } else {
@@ -408,34 +433,55 @@ static void on_multi_done(cm_multi_xfer_t *xfer,
         }
     }
 
-    finish_and_notify(req, status, chat_resp, status == CM_OK ? NULL : &err);
+    finish_and_notify(req, status, chat_resp, emb_resp, rerank_resp,
+                      status == CM_OK ? NULL : &err);
     if (chat_resp) cm_chat_response_destroy(chat_resp);
+    if (emb_resp) cm_embedding_response_destroy(emb_resp);
+    if (rerank_resp) cm_rerank_response_destroy(rerank_resp);
     cm_error_cleanup(&err);
 }
 
-static cm_status_t submit_async_common(
+static bool clone_cstr_array(cm_request_t *dst, const char *const *src, size_t count,
+                             const char *const **out_arr) {
+    const cm_allocator_t *a = dst->allocator;
+    const char **arr = a->malloc_fn(a->ctx, sizeof(const char *) * count);
+    if (!arr) return false;
+    dst->cstr_arr_copy = arr;
+    for (size_t i = 0; i < count; i++) {
+        if (src[i] == NULL) {
+            arr[i] = NULL;
+            continue;
+        }
+        cm_str_view_t dup = {0};
+        if (!async_dup_view(dst, &dup, cm_str_from_cstr(src[i]))) return false;
+        arr[i] = dup.data;
+    }
+    *out_arr = arr;
+    return true;
+}
+
+static cm_status_t submit_req_common(
     cm_client_t *client,
-    const cm_chat_request_t *request,
+    cm_op_type_t op_type,
+    cm_str_view_t model_id,
+    cm_capability_bits_t caps,
+    const cm_chat_request_t *chat_req,
+    const cm_embedding_request_t *emb_req,
+    const cm_rerank_request_t *rerank_req,
     bool stream,
     cm_event_callback_fn stream_cb,
-    cm_async_callback_fn done_cb,
+    cm_async_callback_fn chat_done_cb,
+    cm_embedding_async_callback_fn emb_done_cb,
+    cm_rerank_async_callback_fn rerank_done_cb,
     void *userdata,
     cm_request_t **out_request,
     cm_error_t *error)
 {
     if (out_request) *out_request = NULL;
-    if (!cm_client_is_started(client) || request == NULL) {
+    if (!cm_client_is_started(client)) {
         if (error) {
             error->code = CM_ERR_INVALID_ARGUMENT;
-            cm_error_set_message(error, "client not started or request is NULL");
-        }
-        return CM_ERR_INVALID_ARGUMENT;
-    }
-    cm_multi_engine_t *eng = cm_client_get_multi_engine(client);
-    if (!eng) {
-        if (error) {
-            error->code = CM_ERR_INVALID_ARGUMENT;
-            cm_error_set_message(error, "client not attached to event loop (call cm_uv_attach first)");
+            cm_error_set_message(error, "client not started");
         }
         return CM_ERR_INVALID_ARGUMENT;
     }
@@ -448,11 +494,17 @@ static cm_status_t submit_async_common(
     }
 
     cm_resolved_target_t target;
-    cm_capability_bits_t caps = CM_CAP_CHAT | (stream ? CM_CAP_STREAM : 0);
-    cm_status_t rc = cm_client_resolve_target(client, request->model_id, caps, &target, error);
+    cm_status_t rc = cm_client_resolve_target(client, model_id, caps, &target, error);
     if (rc != CM_OK) return rc;
-    rc = cm_client_validate_chat_caps(&target.model->capabilities, request, error);
-    if (rc != CM_OK) return rc;
+    if (op_type == CM_OP_CHAT) {
+        rc = cm_client_validate_chat_caps(&target.model->capabilities, chat_req, error);
+        if (rc != CM_OK) return rc;
+    }
+
+    cm_multi_engine_t *eng = cm_client_get_or_create_poll_engine(client, error);
+    if (!eng) {
+        return error && error->code != CM_OK ? error->code : CM_ERR_NO_MEMORY;
+    }
 
     const cm_allocator_t *a = cm_client_allocator(client);
     cm_request_t *req = a->malloc_fn(a->ctx, sizeof(*req));
@@ -461,13 +513,16 @@ static cm_status_t submit_async_common(
         return CM_ERR_NO_MEMORY;
     }
     memset(req, 0, sizeof(*req));
+    req->op_type = op_type;
     req->allocator = a;
     req->client = client;
     req->engine = eng;
     req->target = target;
     req->stream = stream;
     req->stream_cb = stream_cb;
-    req->done_cb = done_cb;
+    req->done_cb = chat_done_cb;
+    req->emb_done_cb = emb_done_cb;
+    req->rerank_done_cb = rerank_done_cb;
     req->userdata = userdata;
     req->attempt = 0;
     req->retry_policy = cm_client_retry_policy(client);
@@ -475,11 +530,25 @@ static cm_status_t submit_async_common(
     req->start_ms = cm_monotonic_ms();
     pthread_mutex_init(&req->lock, NULL);
     atomic_init(&req->ref_count, out_request ? 2 : 1);
-    if (stream) {
-        cm_error_init(&req->stream_err, a);
-    }
+    if (stream) cm_error_init(&req->stream_err, a);
 
-    if (!clone_chat_request(req, request)) {
+    bool cloned = false;
+    if (op_type == CM_OP_CHAT) {
+        cloned = clone_chat_request(req, chat_req);
+    } else if (op_type == CM_OP_EMBEDDING) {
+        req->emb_copy = *emb_req;
+        req->emb_copy.inputs = NULL;
+        cloned = async_dup_view(req, &req->emb_copy.model_id, emb_req->model_id) &&
+                 clone_cstr_array(req, emb_req->inputs, emb_req->input_count, &req->emb_copy.inputs);
+    } else if (op_type == CM_OP_RERANK) {
+        req->rerank_copy = *rerank_req;
+        req->rerank_copy.documents = NULL;
+        cloned = async_dup_view(req, &req->rerank_copy.model_id, rerank_req->model_id) &&
+                 async_dup_view(req, &req->rerank_copy.query, rerank_req->query) &&
+                 clone_cstr_array(req, rerank_req->documents, rerank_req->document_count,
+                                  &req->rerank_copy.documents);
+    }
+    if (!cloned) {
         request_free_storage(req);
         if (error) error->code = CM_ERR_NO_MEMORY;
         return CM_ERR_NO_MEMORY;
@@ -551,8 +620,14 @@ cm_status_t cm_chat_async(
     cm_request_t **out_request,
     cm_error_t *error)
 {
-    return submit_async_common(client, request, false, NULL, callback,
-                               userdata, out_request, error);
+    if (request == NULL) {
+        if (out_request) *out_request = NULL;
+        if (error) { error->code = CM_ERR_INVALID_ARGUMENT; cm_error_set_message(error, "request is NULL"); }
+        return CM_ERR_INVALID_ARGUMENT;
+    }
+    return submit_req_common(client, CM_OP_CHAT, request->model_id, CM_CAP_CHAT,
+                             request, NULL, NULL, false, NULL,
+                             callback, NULL, NULL, userdata, out_request, error);
 }
 
 cm_status_t cm_chat_stream_async(
@@ -564,8 +639,57 @@ cm_status_t cm_chat_stream_async(
     cm_request_t **out_request,
     cm_error_t *error)
 {
-    return submit_async_common(client, request, true, stream_callback, done_callback,
-                               userdata, out_request, error);
+    if (request == NULL) {
+        if (out_request) *out_request = NULL;
+        if (error) { error->code = CM_ERR_INVALID_ARGUMENT; cm_error_set_message(error, "request is NULL"); }
+        return CM_ERR_INVALID_ARGUMENT;
+    }
+    return submit_req_common(client, CM_OP_CHAT, request->model_id, CM_CAP_CHAT | CM_CAP_STREAM,
+                             request, NULL, NULL, true, stream_callback,
+                             done_callback, NULL, NULL, userdata, out_request, error);
+}
+
+cm_status_t cm_embeddings_async(
+    cm_client_t *client,
+    const cm_embedding_request_t *request,
+    cm_embedding_async_callback_fn callback,
+    void *userdata,
+    cm_request_t **out_request,
+    cm_error_t *error)
+{
+    if (request == NULL || request->inputs == NULL || request->input_count == 0) {
+        if (out_request) *out_request = NULL;
+        if (error) {
+            error->code = CM_ERR_INVALID_ARGUMENT;
+            cm_error_set_message(error, "embedding request or inputs is NULL/empty");
+        }
+        return CM_ERR_INVALID_ARGUMENT;
+    }
+    return submit_req_common(client, CM_OP_EMBEDDING, request->model_id, CM_CAP_EMBEDDING,
+                             NULL, request, NULL, false, NULL,
+                             NULL, callback, NULL, userdata, out_request, error);
+}
+
+cm_status_t cm_rerank_async(
+    cm_client_t *client,
+    const cm_rerank_request_t *request,
+    cm_rerank_async_callback_fn callback,
+    void *userdata,
+    cm_request_t **out_request,
+    cm_error_t *error)
+{
+    if (request == NULL || request->documents == NULL || request->document_count == 0 ||
+        request->query.data == NULL || request->query.len == 0 || request->top_n < 0) {
+        if (out_request) *out_request = NULL;
+        if (error) {
+            error->code = CM_ERR_INVALID_ARGUMENT;
+            cm_error_set_message(error, "rerank request, query, documents, or top_n is invalid");
+        }
+        return CM_ERR_INVALID_ARGUMENT;
+    }
+    return submit_req_common(client, CM_OP_RERANK, request->model_id, CM_CAP_RERANK,
+                             NULL, NULL, request, false, NULL,
+                             NULL, NULL, callback, userdata, out_request, error);
 }
 
 cm_status_t cm_request_cancel(cm_request_t *request) {

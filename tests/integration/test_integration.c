@@ -405,8 +405,6 @@ static int test_sync_e2e(cm_mock_server_t *srv, cm_client_t *c) {
     return ok ? 0 : 1;
 }
 
-#if defined(CMOD_HAVE_LIBUV) && CMOD_HAVE_LIBUV
-
 typedef struct {
     int done_count;
     cm_status_t status;
@@ -458,6 +456,214 @@ static void on_async_stream_done(cm_request_t *req, cm_status_t status,
     on_async_chat_done(req, status, resp, err, &p->done);
 }
 
+#define E2E_MAGIC 0xABCD9876543210EFULL
+typedef struct { uint64_t magic; } e2e_hdr_t;
+typedef struct { size_t live; } e2e_pctx_t;
+
+static void *e2e_malloc(void *ctx, size_t sz) {
+    e2e_pctx_t *c = (e2e_pctx_t *)ctx;
+    e2e_hdr_t *h = (e2e_hdr_t *)malloc(sizeof(e2e_hdr_t) + (sz ? sz : 1));
+    if (!h) return NULL;
+    h->magic = E2E_MAGIC;
+    c->live++;
+    return (void *)(h + 1);
+}
+static void *e2e_realloc(void *ctx, void *ptr, size_t sz) {
+    if (!ptr) return e2e_malloc(ctx, sz);
+    e2e_hdr_t *old = ((e2e_hdr_t *)ptr) - 1;
+    if (old->magic != E2E_MAGIC) abort();
+    e2e_hdr_t *nh = (e2e_hdr_t *)realloc(old, sizeof(e2e_hdr_t) + (sz ? sz : 1));
+    return nh ? (void *)(nh + 1) : NULL;
+}
+static void e2e_free(void *ctx, void *ptr) {
+    if (!ptr) return;
+    e2e_pctx_t *c = (e2e_pctx_t *)ctx;
+    e2e_hdr_t *h = ((e2e_hdr_t *)ptr) - 1;
+    if (h->magic != E2E_MAGIC) abort();
+    h->magic = 0;
+    c->live--;
+    free(h);
+}
+
+typedef struct {
+    int done_count;
+    cm_status_t status;
+    size_t count;
+    size_t dim;
+    double v0;
+    double v1;
+} emb_async_res_t;
+
+static void on_async_emb_done(cm_request_t *req, cm_status_t status,
+                              const cm_embedding_response_t *resp,
+                              const cm_error_t *err, void *ud) {
+    (void)req; (void)err;
+    emb_async_res_t *r = (emb_async_res_t *)ud;
+    r->done_count++;
+    r->status = status;
+    if (status == CM_OK && resp) {
+        r->count = cm_embedding_response_get_count(resp);
+        r->dim = cm_embedding_response_get_dimension(resp);
+        const double *v = cm_embedding_response_get_vector(resp, 0);
+        if (v && r->dim >= 2) {
+            r->v0 = v[0];
+            r->v1 = v[1];
+        }
+    }
+}
+
+typedef struct {
+    int done_count;
+    cm_status_t status;
+    size_t count;
+    size_t doc_idx;
+    double score;
+} rerank_async_res_t;
+
+static void on_async_rerank_done(cm_request_t *req, cm_status_t status,
+                                 const cm_rerank_response_t *resp,
+                                 const cm_error_t *err, void *ud) {
+    (void)req; (void)err;
+    rerank_async_res_t *r = (rerank_async_res_t *)ud;
+    r->done_count++;
+    r->status = status;
+    if (status == CM_OK && resp) {
+        r->count = cm_rerank_response_get_count(resp);
+        const cm_rerank_result_t *r0 = cm_rerank_response_get_result(resp, 0);
+        if (r0) {
+            r->doc_idx = r0->document_index;
+            r->score = r0->relevance_score;
+        }
+    }
+}
+
+static int test_standalone_poll(cm_mock_server_t *srv) {
+    cm_mock_server_reset_counts(srv);
+    e2e_pctx_t pctx = {0};
+    cm_allocator_t alloc = { &pctx, e2e_malloc, e2e_realloc, e2e_free };
+    cm_error_t err; cm_error_init(&err, &alloc);
+
+    cm_client_config_t cfg; cm_client_config_init(&cfg);
+    cfg.allocator = alloc;
+    cm_client_t *c = cm_client_create(&cfg, &err);
+    if (!c) return 1;
+
+    uint16_t port = cm_mock_server_port(srv);
+    char url_v1[128], url_ds[128];
+    snprintf(url_v1, sizeof(url_v1), "http://127.0.0.1:%u/v1", port);
+    snprintf(url_ds, sizeof(url_ds), "http://127.0.0.1:%u", port);
+
+    cm_endpoint_config_t ep_oa; cm_endpoint_config_init(&ep_oa);
+    ep_oa.id = CM_STR_LIT("oa"); ep_oa.protocol = CM_PROTOCOL_OPENAI_CHAT;
+    ep_oa.base_url = cm_str_from_cstr(url_v1); ep_oa.credential_provider = cred_provider;
+    cm_client_add_endpoint(c, &ep_oa, &err);
+
+    cm_endpoint_config_t ep_ds; cm_endpoint_config_init(&ep_ds);
+    ep_ds.id = CM_STR_LIT("ds"); ep_ds.protocol = CM_PROTOCOL_DASHSCOPE;
+    ep_ds.base_url = cm_str_from_cstr(url_ds); ep_ds.credential_provider = cred_provider;
+    cm_client_add_endpoint(c, &ep_ds, &err);
+
+    struct { const char *id; const char *ep; cm_capability_bits_t caps; } mods[] = {
+        { "gpt-ok", "oa", CM_CAP_CHAT | CM_CAP_STREAM },
+        { "retry-429", "oa", CM_CAP_CHAT },
+        { "stream-slow", "oa", CM_CAP_CHAT | CM_CAP_STREAM },
+        { "emb", "oa", CM_CAP_EMBEDDING },
+        { "rerank", "ds", CM_CAP_RERANK },
+    };
+    for (size_t i = 0; i < sizeof(mods) / sizeof(mods[0]); i++) {
+        cm_model_config_t m; cm_model_config_init(&m);
+        m.id = cm_str_from_cstr(mods[i].id);
+        m.endpoint_id = cm_str_from_cstr(mods[i].ep);
+        m.remote_model = m.id;
+        m.capabilities.known = mods[i].caps;
+        m.capabilities.supported = mods[i].caps;
+        cm_client_add_model(c, &m, &err);
+    }
+    cm_client_start(c, &err);
+
+    async_res_t r_ok = {0}, r_retry = {0};
+    stream_async_pair_t r_stream = {0}, r_cancel = {0};
+    emb_async_res_t r_emb = {0};
+    rerank_async_res_t r_rerank = {0}, r_roob = {0};
+    cm_request_t *h_cancel = NULL;
+
+    {
+        char txt[] = "poll async";
+        cm_content_part_t p; cm_content_part_init(&p, CM_PART_TEXT);
+        p.as.text = cm_str_from_cstr(txt);
+        cm_message_t m; cm_message_init(&m, CM_ROLE_USER);
+        m.parts = &p; m.part_count = 1;
+        cm_chat_request_t req; cm_chat_request_init(&req);
+        req.messages = &m; req.message_count = 1;
+
+        req.model_id = CM_STR_LIT("gpt-ok");
+        if (cm_chat_async(c, &req, on_async_chat_done, &r_ok, NULL, &err) != CM_OK) return 1;
+        req.model_id = CM_STR_LIT("retry-429");
+        if (cm_chat_async(c, &req, on_async_chat_done, &r_retry, NULL, &err) != CM_OK) return 1;
+        req.model_id = CM_STR_LIT("gpt-ok");
+        if (cm_chat_stream_async(c, &req, on_async_stream_ev, on_async_stream_done,
+                                 &r_stream, NULL, &err) != CM_OK) return 1;
+        req.model_id = CM_STR_LIT("stream-slow");
+        if (cm_chat_stream_async(c, &req, on_async_stream_ev, on_async_stream_done,
+                                 &r_cancel, &h_cancel, &err) != CM_OK) return 1;
+        memset(txt, 'Z', sizeof(txt) - 1);
+
+        const char *ein[] = { "hello" };
+        cm_embedding_request_t ereq; cm_embedding_request_init(&ereq);
+        ereq.model_id = CM_STR_LIT("emb"); ereq.inputs = ein; ereq.input_count = 1;
+        if (cm_embeddings_async(c, &ereq, on_async_emb_done, &r_emb, NULL, &err) != CM_OK) return 1;
+
+        const char *docs[] = { "d0", "d1" };
+        cm_rerank_request_t rreq; cm_rerank_request_init(&rreq);
+        rreq.model_id = CM_STR_LIT("rerank"); rreq.query = CM_STR_LIT("q");
+        rreq.documents = docs; rreq.document_count = 2;
+        if (cm_rerank_async(c, &rreq, on_async_rerank_done, &r_rerank, NULL, &err) != CM_OK) return 1;
+
+        rreq.query = CM_STR_LIT("oob");
+        if (cm_rerank_async(c, &rreq, on_async_rerank_done, &r_roob, NULL, &err) != CM_OK) return 1;
+    }
+
+    pthread_t cth;
+    cancel_arg_t carg = { .req = h_cancel };
+    pthread_create(&cth, NULL, cancel_thread_fn, &carg);
+
+    int ok = 1, active = 0;
+    do {
+        if (cm_client_poll(c, -1, &active, &err) != CM_OK) { ok = 0; break; }
+    } while (active > 0);
+    pthread_join(cth, NULL);
+    cm_request_destroy(h_cancel);
+
+    ok = ok &&
+         r_ok.done_count == 1 && r_ok.status == CM_OK && strcmp(r_ok.text, "hello ok") == 0 &&
+         r_retry.done_count == 1 && r_retry.status == CM_OK && strcmp(r_retry.text, "recovered") == 0 &&
+         r_stream.done.done_count == 1 && r_stream.done.status == CM_OK &&
+         strcmp(r_stream.stream.text, "hi sse") == 0 && r_stream.stream.got_finish &&
+         r_cancel.done.done_count == 1 && r_cancel.done.status == CM_ERR_CANCELLED &&
+         r_emb.done_count == 1 && r_emb.status == CM_OK && r_emb.count == 1 && r_emb.dim == 2 &&
+         fabs(r_emb.v0 - 0.25) < 1e-9 && fabs(r_emb.v1 - 0.75) < 1e-9 &&
+         r_rerank.done_count == 1 && r_rerank.status == CM_OK && r_rerank.count == 1 &&
+         r_rerank.doc_idx == 1 && fabs(r_rerank.score - 0.88) < 1e-9 &&
+         r_roob.done_count == 1 && r_roob.status == CM_ERR_PROTOCOL;
+
+    if (!ok) {
+        fprintf(stderr, "standalone poll failed: ok=(%d,%d) retry=(%d,%d) emb=(%d,%d) rerank=(%d,%d) oob=%d cancel=%d\n",
+                r_ok.done_count, r_ok.status, r_retry.done_count, r_retry.status,
+                r_emb.done_count, r_emb.status, r_rerank.done_count, r_rerank.status,
+                r_roob.status, r_cancel.done.status);
+    }
+
+    cm_client_destroy(c);
+    cm_error_cleanup(&err);
+    if (pctx.live != 0) {
+        fprintf(stderr, "standalone poll leaked %zu allocations!\n", pctx.live);
+        ok = 0;
+    }
+    return ok ? 0 : 1;
+}
+
+#if defined(CMOD_HAVE_LIBUV) && CMOD_HAVE_LIBUV
+
 typedef struct {
     cm_client_t *client;
     int done_count;
@@ -482,6 +688,8 @@ static int test_async_libuv(cm_mock_server_t *srv, cm_client_t *c) {
     cm_error_t err; cm_error_init(&err, NULL);
 
     if (cm_uv_attach(c, &loop, &err) != CM_OK) return 1;
+    /* 绑定外部 libuv 循环时禁止再调用 cm_client_poll */
+    if (cm_client_poll(c, 0, NULL, &err) != CM_ERR_INVALID_ARGUMENT) return 1;
 
     /* 栈上构造请求，提交后立即覆写栈缓冲，验证 cm_chat_async 深拷贝 */
     async_res_t r_ok = {0}, r_retry = {0};
@@ -680,35 +888,6 @@ static int test_async_libuv(cm_mock_server_t *srv, cm_client_t *c) {
     return ok ? 0 : 1;
 }
 
-#define E2E_MAGIC 0xABCD9876543210EFULL
-typedef struct { uint64_t magic; } e2e_hdr_t;
-typedef struct { size_t live; } e2e_pctx_t;
-
-static void *e2e_malloc(void *ctx, size_t sz) {
-    e2e_pctx_t *c = (e2e_pctx_t *)ctx;
-    e2e_hdr_t *h = (e2e_hdr_t *)malloc(sizeof(e2e_hdr_t) + (sz ? sz : 1));
-    if (!h) return NULL;
-    h->magic = E2E_MAGIC;
-    c->live++;
-    return (void *)(h + 1);
-}
-static void *e2e_realloc(void *ctx, void *ptr, size_t sz) {
-    if (!ptr) return e2e_malloc(ctx, sz);
-    e2e_hdr_t *old = ((e2e_hdr_t *)ptr) - 1;
-    if (old->magic != E2E_MAGIC) abort();
-    e2e_hdr_t *nh = (e2e_hdr_t *)realloc(old, sizeof(e2e_hdr_t) + (sz ? sz : 1));
-    return nh ? (void *)(nh + 1) : NULL;
-}
-static void e2e_free(void *ctx, void *ptr) {
-    if (!ptr) return;
-    e2e_pctx_t *c = (e2e_pctx_t *)ctx;
-    e2e_hdr_t *h = ((e2e_hdr_t *)ptr) - 1;
-    if (h->magic != E2E_MAGIC) abort();
-    h->magic = 0;
-    c->live--;
-    free(h);
-}
-
 static int test_poison_client_e2e(cm_mock_server_t *srv) {
     e2e_pctx_t pctx = {0};
     cm_allocator_t alloc = { &pctx, e2e_malloc, e2e_realloc, e2e_free };
@@ -808,6 +987,7 @@ int main(void) {
     if (!c) { cm_mock_server_stop(srv); return 1; }
 
     int rc = test_sync_e2e(srv, c);
+    if (rc == 0) rc = test_standalone_poll(srv);
 #if defined(CMOD_HAVE_LIBUV) && CMOD_HAVE_LIBUV
     if (rc == 0) rc = test_async_libuv(srv, c);
     if (rc == 0) rc = test_poison_client_e2e(srv);

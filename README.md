@@ -84,8 +84,10 @@ cc app.c $(pkg-config --cflags --libs cmodel-uv) -o app
 1. **客户端生命周期与并发模型**：
    - `cm_client_add_endpoint` / `cm_client_add_model` 必须在 `cm_client_start()` 之前完成；`start()` 后配置表只读冻结。
    - **同步接口**（`cm_chat`、`cm_chat_stream`、`cm_embeddings`、`cm_rerank`）支持多线程对同一已启动 `cm_client_t` 并发调用（连接池内部 `CURLSH` 受互斥锁回调保护）。
-   - **异步接口**（`cm_chat_async`、`cm_chat_stream_async`）需先调用 `cm_uv_attach` 绑定 `uv_loop_t`，并在该 loop 线程发起请求；`cm_request_cancel`、`cm_request_destroy` 与 `cm_cancel_token_cancel` 支持任意线程安全调用。
-   - 存在活跃异步请求时 `cm_uv_detach` 将返回 `CM_ERR_INVALID_ARGUMENT`。
+   - **异步接口**（`cm_chat_async`、`cm_chat_stream_async`、`cm_embeddings_async`、`cm_rerank_async`）支持两种驱动方式：
+     1) **无 `libuv` 内建轮询**：不调用 `cm_uv_attach` 时，在业务循环线程调用 `cm_client_poll(client, timeout_ms, &active, &err)` 推进所有异步请求（基于 `curl_multi_poll` + `curl_multi_wakeup`）；
+     2) **`libuv` 事件循环**：先调用 `cm_uv_attach` 绑定 `uv_loop_t`，并在该 loop 线程发起请求；存在活跃异步请求时 `cm_uv_detach` 返回 `CM_ERR_INVALID_ARGUMENT`。两种模式互斥。
+   - `cm_request_cancel`、`cm_request_destroy` 与 `cm_cancel_token_cancel` 支持任意线程安全调用（内建轮询模式与 `libuv` 模式均可立即唤醒）。
 2. **内存与视图所有权**：
    - `cm_str_view_t` / `cm_bytes_view_t` 不拥有内存，且不保证以 `'\0'` 结尾；传入视图在同步调用返回前必须保持有效（异步接口会深拷贝请求）。
    - `cm_chat_response_t`、`cm_embedding_response_t`、`cm_rerank_response_t` 均为不透明对象，只读访问器返回的指针/视图借用自响应对象，须在 `*_destroy()` 之前使用。

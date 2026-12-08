@@ -38,6 +38,21 @@ CM_API cm_status_t cm_embeddings(
     cm_embedding_response_t **response,
     cm_error_t *error);
 
+typedef void (*cm_embedding_async_callback_fn)(
+    cm_request_t *request,
+    cm_status_t status,
+    const cm_embedding_response_t *response,
+    const cm_error_t *error,
+    void *userdata);
+
+CM_API cm_status_t cm_embeddings_async(
+    cm_client_t *client,
+    const cm_embedding_request_t *request,
+    cm_embedding_async_callback_fn callback,
+    void *userdata,
+    cm_request_t **out_request,
+    cm_error_t *error);
+
 CM_API size_t cm_embedding_response_get_count(const cm_embedding_response_t *response);
 CM_API size_t cm_embedding_response_get_dimension(const cm_embedding_response_t *response);
 CM_API const double *cm_embedding_response_get_vector(
@@ -76,6 +91,21 @@ CM_API cm_status_t cm_rerank(
     const cm_rerank_request_t *request,
     cm_cancel_token_t *cancel_token,
     cm_rerank_response_t **response,
+    cm_error_t *error);
+
+typedef void (*cm_rerank_async_callback_fn)(
+    cm_request_t *request,
+    cm_status_t status,
+    const cm_rerank_response_t *response,
+    const cm_error_t *error,
+    void *userdata);
+
+CM_API cm_status_t cm_rerank_async(
+    cm_client_t *client,
+    const cm_rerank_request_t *request,
+    cm_rerank_async_callback_fn callback,
+    void *userdata,
+    cm_request_t **out_request,
     cm_error_t *error);
 
 CM_API size_t cm_rerank_response_get_count(const cm_rerank_response_t *response);

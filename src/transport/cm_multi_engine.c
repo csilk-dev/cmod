@@ -5,6 +5,8 @@
 #include <stdlib.h>
 #include <pthread.h>
 #include <stdatomic.h>
+#include <limits.h>
+#include <time.h>
 
 #define CM_MULTI_DEFAULT_MAX_RESP   (16u * 1024u * 1024u)
 #define CM_MULTI_DEFAULT_MAX_STREAM (256u * 1024u * 1024u)
@@ -53,11 +55,20 @@ struct cm_multi_xfer {
     struct cm_multi_xfer *cancel_next;
 };
 
+typedef struct cm_builtin_timer {
+    int64_t fire_at_ms;
+    void (*on_fire)(void *);
+    void *arg;
+    struct cm_builtin_timer *next;
+} cm_builtin_timer_t;
+
 struct cm_multi_engine {
     CURLM *multi;
     cm_curl_pool_t *pool;
     const cm_allocator_t *allocator;
     cm_loop_driver_vtable_t driver;
+    bool builtin_poll;
+    cm_builtin_timer_t *timers;
 
     cm_multi_xfer_t *xfers;
     size_t active_count;
@@ -68,6 +79,54 @@ struct cm_multi_engine {
     int in_dispatch;
     bool pending_destroy;
 };
+
+static int64_t me_monotonic_ms(void) {
+    struct timespec ts = {0};
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0) {
+        return (int64_t)ts.tv_sec * 1000LL + (int64_t)(ts.tv_nsec / 1000000L);
+    }
+    timespec_get(&ts, TIME_UTC);
+    return (int64_t)ts.tv_sec * 1000LL + (int64_t)(ts.tv_nsec / 1000000L);
+}
+
+static void builtin_wake_loop(void *driver_ctx) {
+    cm_multi_engine_t *e = (cm_multi_engine_t *)driver_ctx;
+    if (e && e->multi) {
+        curl_multi_wakeup(e->multi);
+    }
+}
+
+static int builtin_start_retry_timer(void *driver_ctx, int64_t delay_ms,
+                                     void (*on_fire)(void *), void *arg,
+                                     void **timer_handle) {
+    cm_multi_engine_t *e = (cm_multi_engine_t *)driver_ctx;
+    if (!e || !on_fire || !timer_handle) return -1;
+    const cm_allocator_t *a = e->allocator;
+    cm_builtin_timer_t *t = a->malloc_fn(a->ctx, sizeof(*t));
+    if (!t) return -1;
+    t->fire_at_ms = me_monotonic_ms() + (delay_ms > 0 ? delay_ms : 0);
+    t->on_fire = on_fire;
+    t->arg = arg;
+    t->next = e->timers;
+    e->timers = t;
+    *timer_handle = t;
+    return 0;
+}
+
+static void builtin_stop_retry_timer(void *driver_ctx, void *timer_handle) {
+    cm_multi_engine_t *e = (cm_multi_engine_t *)driver_ctx;
+    cm_builtin_timer_t *target = (cm_builtin_timer_t *)timer_handle;
+    if (!e || !target) return;
+    cm_builtin_timer_t **pp = &e->timers;
+    while (*pp) {
+        if (*pp == target) {
+            *pp = target->next;
+            break;
+        }
+        pp = &(*pp)->next;
+    }
+    e->allocator->free_fn(e->allocator->ctx, target);
+}
 
 static const cm_allocator_t *me_alloc(const cm_allocator_t *a) {
     return (a && a->malloc_fn && a->realloc_fn && a->free_fn)
@@ -261,11 +320,58 @@ cm_multi_engine_t *cm_multi_engine_create(
     return e;
 }
 
+cm_multi_engine_t *cm_multi_engine_create_builtin(
+    cm_curl_pool_t *pool,
+    const cm_allocator_t *allocator,
+    cm_error_t *error)
+{
+    const cm_allocator_t *a = me_alloc(allocator);
+    if (!pool) {
+        if (error) {
+            error->code = CM_ERR_INVALID_ARGUMENT;
+            cm_error_set_message(error, "pool is NULL");
+        }
+        return NULL;
+    }
+    cm_multi_engine_t *e = a->malloc_fn(a->ctx, sizeof(*e));
+    if (!e) {
+        if (error) error->code = CM_ERR_NO_MEMORY;
+        return NULL;
+    }
+    memset(e, 0, sizeof(*e));
+    e->pool = pool;
+    e->allocator = a;
+    e->builtin_poll = true;
+    e->driver.driver_ctx = e;
+    e->driver.wake_loop = builtin_wake_loop;
+    e->driver.start_retry_timer = builtin_start_retry_timer;
+    e->driver.stop_retry_timer = builtin_stop_retry_timer;
+    pthread_mutex_init(&e->cancel_lock, NULL);
+
+    e->multi = curl_multi_init();
+    if (!e->multi) {
+        pthread_mutex_destroy(&e->cancel_lock);
+        a->free_fn(a->ctx, e);
+        if (error) error->code = CM_ERR_NO_MEMORY;
+        return NULL;
+    }
+    return e;
+}
+
+bool cm_multi_engine_is_builtin(const cm_multi_engine_t *engine) {
+    return engine != NULL && engine->builtin_poll;
+}
+
 void cm_multi_engine_destroy(cm_multi_engine_t *engine) {
     if (!engine) return;
     if (engine->in_dispatch > 0) {
         engine->pending_destroy = true;
         return;
+    }
+    while (engine->timers) {
+        cm_builtin_timer_t *t = engine->timers;
+        engine->timers = t->next;
+        engine->allocator->free_fn(engine->allocator->ctx, t);
     }
     if (engine->multi) curl_multi_cleanup(engine->multi);
     pthread_mutex_destroy(&engine->cancel_lock);
@@ -642,4 +748,92 @@ void cm_multi_engine_process_wakeups(cm_multi_engine_t *engine) {
     if (engine->in_dispatch == 0 && engine->pending_destroy) {
         cm_multi_engine_destroy(engine);
     }
+}
+
+static void builtin_fire_due_timers(cm_multi_engine_t *e) {
+    while (!e->pending_destroy) {
+        int64_t now = me_monotonic_ms();
+        cm_builtin_timer_t **pp = &e->timers;
+        cm_builtin_timer_t *due = NULL;
+        while (*pp) {
+            if ((*pp)->fire_at_ms <= now) {
+                due = *pp;
+                *pp = due->next;
+                due->next = NULL;
+                break;
+            }
+            pp = &(*pp)->next;
+        }
+        if (!due) break;
+        void (*fn)(void *) = due->on_fire;
+        void *arg = due->arg;
+        fn(arg);
+    }
+}
+
+static int builtin_compute_wait_ms(cm_multi_engine_t *e, int timeout_ms) {
+    int wait_ms = (timeout_ms < 0) ? 1000 : timeout_ms;
+    int64_t now = me_monotonic_ms();
+    for (cm_builtin_timer_t *t = e->timers; t != NULL; t = t->next) {
+        int64_t rem = t->fire_at_ms - now;
+        if (rem <= 0) return 0;
+        if (rem < (int64_t)wait_ms) {
+            wait_ms = (rem > INT_MAX) ? INT_MAX : (int)rem;
+        }
+    }
+    return wait_ms;
+}
+
+cm_status_t cm_multi_engine_poll(
+    cm_multi_engine_t *engine,
+    int timeout_ms,
+    int *out_active,
+    cm_error_t *error)
+{
+    if (!engine || !engine->builtin_poll || !engine->multi || engine->pending_destroy) {
+        if (error) {
+            error->code = CM_ERR_INVALID_ARGUMENT;
+            cm_error_set_message(error, "client is not configured for builtin polling");
+        }
+        return CM_ERR_INVALID_ARGUMENT;
+    }
+
+    engine->in_dispatch++;
+    cm_multi_engine_process_wakeups(engine);
+    builtin_fire_due_timers(engine);
+
+    int running = 0;
+    CURLMcode mc = curl_multi_perform(engine->multi, &running);
+    drain_multi_messages(engine);
+
+    if (mc == CURLM_OK && !engine->pending_destroy &&
+        engine->active_count > 0 && timeout_ms != 0) {
+        int wait_ms = builtin_compute_wait_ms(engine, timeout_ms);
+        if (wait_ms > 0) {
+            mc = curl_multi_poll(engine->multi, NULL, 0, wait_ms, NULL);
+        }
+        if (mc == CURLM_OK && !engine->pending_destroy) {
+            cm_multi_engine_process_wakeups(engine);
+            builtin_fire_due_timers(engine);
+            mc = curl_multi_perform(engine->multi, &running);
+            drain_multi_messages(engine);
+        }
+    }
+
+    if (out_active != NULL) {
+        *out_active = (int)engine->active_count;
+    }
+    cm_status_t rc = (mc == CURLM_OK) ? CM_OK : CM_ERR_INTERNAL;
+    if (rc != CM_OK && error) {
+        error->code = rc;
+        cm_error_set_message(error, curl_multi_strerror(mc));
+    } else if (error) {
+        error->code = CM_OK;
+    }
+
+    engine->in_dispatch--;
+    if (engine->in_dispatch == 0 && engine->pending_destroy) {
+        cm_multi_engine_destroy(engine);
+    }
+    return rc;
 }

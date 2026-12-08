@@ -58,6 +58,20 @@ CM_API cm_multi_engine_t *cm_multi_engine_create(
     const cm_loop_driver_vtable_t *driver,
     cm_error_t *error);
 
+/* 创建内建 curl_multi_poll + curl_multi_wakeup 异步引擎（无需 libuv） */
+cm_multi_engine_t *cm_multi_engine_create_builtin(
+    cm_curl_pool_t *pool,
+    const cm_allocator_t *allocator,
+    cm_error_t *error);
+
+bool cm_multi_engine_is_builtin(const cm_multi_engine_t *engine);
+
+cm_status_t cm_multi_engine_poll(
+    cm_multi_engine_t *engine,
+    int timeout_ms,
+    int *out_active,
+    cm_error_t *error);
+
 CM_API void cm_multi_engine_destroy(cm_multi_engine_t *engine);
 
 CM_API size_t cm_multi_engine_active_count(const cm_multi_engine_t *engine);

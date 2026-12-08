@@ -205,6 +205,15 @@ CM_API cm_status_t cm_request_cancel(cm_request_t *request);
 
 CM_API void cm_request_destroy(cm_request_t *request);
 
+/* 轮询内建非 libuv 异步引擎：推进网络传输、重试定时器与跨线程取消。
+ * timeout_ms: 0 立即返回；< 0 等待至下一个事件或唤醒；> 0 最多等待 timeout_ms 毫秒。
+ * 与 cm_uv_attach 互斥（若已绑定 libuv 将返回 CM_ERR_INVALID_ARGUMENT）。 */
+CM_API cm_status_t cm_client_poll(
+    cm_client_t *client,
+    int timeout_ms,
+    int *out_active,
+    cm_error_t *error);
+
 #ifdef __cplusplus
 }
 #endif

@@ -2,6 +2,7 @@
 #define CM_CLIENT_INTERNAL_H
 
 #include "cm_client.h"
+#include "cm_embedding.h"
 #include "cm_adapter.h"
 #include "cm_curl_pool.h"
 #include "cm_multi_engine.h"
@@ -41,6 +42,7 @@ cm_status_t cm_client_fetch_credential(
     cm_error_t *error);
 
 CM_API cm_multi_engine_t *cm_client_get_multi_engine(const cm_client_t *client);
+cm_multi_engine_t *cm_client_get_or_create_poll_engine(cm_client_t *client, cm_error_t *error);
 CM_API void *cm_client_get_loop_ctx(const cm_client_t *client);
 CM_API void cm_client_set_loop_bridge(
     cm_client_t *client,
@@ -52,6 +54,18 @@ cm_chat_response_t *cm_chat_response_from_result(
     const cm_allocator_t *alloc,
     const cm_result_t *result,
     cm_status_t *out_rc);
+
+cm_embedding_response_t *cm_embedding_response_from_result(
+    const cm_allocator_t *alloc,
+    cm_result_t *result,
+    cm_status_t *out_rc);
+
+cm_rerank_response_t *cm_rerank_response_from_result(
+    const cm_allocator_t *alloc,
+    cm_result_t *result,
+    size_t document_count,
+    cm_status_t *out_rc,
+    cm_error_t *error);
 
 cm_status_t cm_client_exec_sync(
     cm_client_t *client,

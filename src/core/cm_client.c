@@ -605,6 +605,52 @@ cm_status_t cm_client_fetch_credential(
     return cm_credential_fetch(endpoint, buf, cap, out_len, error);
 }
 
+static void builtin_poll_cleanup(cm_client_t *client) {
+    if (client && client->multi_engine) {
+        cm_multi_engine_destroy(client->multi_engine);
+        client->multi_engine = NULL;
+    }
+}
+
+cm_multi_engine_t *cm_client_get_or_create_poll_engine(cm_client_t *client, cm_error_t *error) {
+    if (!client || !client->started) {
+        if (error) {
+            error->code = CM_ERR_INVALID_ARGUMENT;
+            cm_error_set_message(error, "client is NULL or not started");
+        }
+        return NULL;
+    }
+    if (client->multi_engine != NULL) {
+        return client->multi_engine;
+    }
+    cm_multi_engine_t *eng = cm_multi_engine_create_builtin(client->pool, client->allocator, error);
+    if (!eng) return NULL;
+    client->multi_engine = eng;
+    client->loop_cleanup_fn = builtin_poll_cleanup;
+    return eng;
+}
+
+cm_status_t cm_client_poll(
+    cm_client_t *client,
+    int timeout_ms,
+    int *out_active,
+    cm_error_t *error)
+{
+    if (out_active) *out_active = 0;
+    cm_multi_engine_t *eng = cm_client_get_or_create_poll_engine(client, error);
+    if (!eng) {
+        return error && error->code != CM_OK ? error->code : CM_ERR_INVALID_ARGUMENT;
+    }
+    if (!cm_multi_engine_is_builtin(eng)) {
+        if (error) {
+            error->code = CM_ERR_INVALID_ARGUMENT;
+            cm_error_set_message(error, "cannot call cm_client_poll while external event loop is attached");
+        }
+        return CM_ERR_INVALID_ARGUMENT;
+    }
+    return cm_multi_engine_poll(eng, timeout_ms, out_active, error);
+}
+
 cm_multi_engine_t *cm_client_get_multi_engine(const cm_client_t *client) {
     return client ? client->multi_engine : NULL;
 }

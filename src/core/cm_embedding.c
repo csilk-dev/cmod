@@ -27,6 +27,43 @@ struct cm_rerank_response {
     const cm_allocator_t *allocator;
 };
 
+static bool copy_request_id(const cm_allocator_t *a, cm_str_view_t src,
+                            char **out_buf, cm_str_view_t *out_view) {
+    if (!src.data || src.len == 0) return true;
+    char *buf = a->malloc_fn(a->ctx, src.len + 1);
+    if (!buf) return false;
+    memcpy(buf, src.data, src.len);
+    buf[src.len] = '\0';
+    *out_buf = buf;
+    *out_view = (cm_str_view_t){ .data = buf, .len = src.len };
+    return true;
+}
+
+cm_embedding_response_t *cm_embedding_response_from_result(
+    const cm_allocator_t *a, cm_result_t *result, cm_status_t *out_rc)
+{
+    struct cm_embedding_response *resp = a->malloc_fn(a->ctx, sizeof(*resp));
+    if (resp == NULL) {
+        *out_rc = CM_ERR_NO_MEMORY;
+        return NULL;
+    }
+    memset(resp, 0, sizeof(*resp));
+    resp->allocator = a;
+    resp->count = result->embedding_count;
+    resp->dimension = result->embedding_dimension;
+    resp->usage = result->usage;
+    resp->vectors = result->embeddings;
+    result->embeddings = NULL;
+
+    if (!copy_request_id(a, result->request_id, &resp->request_id_buf, &resp->request_id)) {
+        cm_embedding_response_destroy(resp);
+        *out_rc = CM_ERR_NO_MEMORY;
+        return NULL;
+    }
+    *out_rc = CM_OK;
+    return resp;
+}
+
 void cm_embedding_request_init(cm_embedding_request_t *req) {
     if (req == NULL) return;
     memset(req, 0, sizeof(*req));
@@ -64,38 +101,13 @@ cm_status_t cm_embeddings(
     }
 
     if (response != NULL) {
-        const cm_allocator_t *a = cm_client_allocator(client);
-        struct cm_embedding_response *resp = a->malloc_fn(a->ctx, sizeof(*resp));
-        if (resp == NULL) {
+        cm_status_t build_rc = CM_OK;
+        *response = cm_embedding_response_from_result(cm_client_allocator(client), &result, &build_rc);
+        if (build_rc != CM_OK) {
             cm_result_free(&result);
-            if (error) error->code = CM_ERR_NO_MEMORY;
-            return CM_ERR_NO_MEMORY;
+            if (error) error->code = build_rc;
+            return build_rc;
         }
-        memset(resp, 0, sizeof(*resp));
-        resp->allocator = a;
-        resp->count = result.embedding_count;
-        resp->dimension = result.embedding_dimension;
-        resp->usage = result.usage;
-
-        /* 零拷贝接管 result.embeddings 所有权 */
-        resp->vectors = result.embeddings;
-        result.embeddings = NULL;
-
-        if (result.request_id.data && result.request_id.len > 0) {
-            resp->request_id_buf = a->malloc_fn(a->ctx, result.request_id.len + 1);
-            if (resp->request_id_buf == NULL) {
-                cm_embedding_response_destroy(resp);
-                cm_result_free(&result);
-                if (error) error->code = CM_ERR_NO_MEMORY;
-                return CM_ERR_NO_MEMORY;
-            }
-            memcpy(resp->request_id_buf, result.request_id.data, result.request_id.len);
-            resp->request_id_buf[result.request_id.len] = '\0';
-            resp->request_id = (cm_str_view_t){
-                .data = resp->request_id_buf, .len = result.request_id.len
-            };
-        }
-        *response = resp;
     }
 
     cm_result_free(&result);
@@ -141,6 +153,43 @@ void cm_rerank_request_init(cm_rerank_request_t *req) {
     req->struct_size = (uint32_t)sizeof(cm_rerank_request_t);
 }
 
+cm_rerank_response_t *cm_rerank_response_from_result(
+    const cm_allocator_t *a, cm_result_t *result, size_t document_count,
+    cm_status_t *out_rc, cm_error_t *error)
+{
+    for (size_t i = 0; i < result->rerank_count; i++) {
+        if (result->rerank_results[i].document_index >= document_count) {
+            if (error != NULL) {
+                error->code = CM_ERR_PROTOCOL;
+                cm_error_set_message(error, "rerank result document_index out of range");
+            }
+            *out_rc = CM_ERR_PROTOCOL;
+            return NULL;
+        }
+    }
+    struct cm_rerank_response *resp = a->malloc_fn(a->ctx, sizeof(*resp));
+    if (resp == NULL) {
+        if (error != NULL) error->code = CM_ERR_NO_MEMORY;
+        *out_rc = CM_ERR_NO_MEMORY;
+        return NULL;
+    }
+    memset(resp, 0, sizeof(*resp));
+    resp->allocator = a;
+    resp->count = result->rerank_count;
+    resp->usage = result->usage;
+    resp->results = result->rerank_results;
+    result->rerank_results = NULL;
+
+    if (!copy_request_id(a, result->request_id, &resp->request_id_buf, &resp->request_id)) {
+        cm_rerank_response_destroy(resp);
+        if (error != NULL) error->code = CM_ERR_NO_MEMORY;
+        *out_rc = CM_ERR_NO_MEMORY;
+        return NULL;
+    }
+    *out_rc = CM_OK;
+    return resp;
+}
+
 cm_status_t cm_rerank(
     cm_client_t *client,
     const cm_rerank_request_t *request,
@@ -171,51 +220,19 @@ cm_status_t cm_rerank(
         cm_result_free(&result);
         return rc;
     }
-    for (size_t i = 0; i < result.rerank_count; i++) {
-        if (result.rerank_results[i].document_index >= request->document_count) {
-            cm_result_free(&result);
-            if (error != NULL) {
-                error->code = CM_ERR_PROTOCOL;
-                cm_error_set_message(error, "rerank result document_index out of range");
-            }
-            return CM_ERR_PROTOCOL;
-        }
-    }
 
-    if (response != NULL) {
-        const cm_allocator_t *a = cm_client_allocator(client);
-        struct cm_rerank_response *resp = a->malloc_fn(a->ctx, sizeof(*resp));
-        if (resp == NULL) {
-            cm_result_free(&result);
-            if (error) error->code = CM_ERR_NO_MEMORY;
-            return CM_ERR_NO_MEMORY;
-        }
-        memset(resp, 0, sizeof(*resp));
-        resp->allocator = a;
-        resp->count = result.rerank_count;
-        resp->usage = result.usage;
-
-        resp->results = result.rerank_results;
-        result.rerank_results = NULL;
-
-        if (result.request_id.data && result.request_id.len > 0) {
-            resp->request_id_buf = a->malloc_fn(a->ctx, result.request_id.len + 1);
-            if (resp->request_id_buf == NULL) {
-                cm_rerank_response_destroy(resp);
-                cm_result_free(&result);
-                if (error) error->code = CM_ERR_NO_MEMORY;
-                return CM_ERR_NO_MEMORY;
-            }
-            memcpy(resp->request_id_buf, result.request_id.data, result.request_id.len);
-            resp->request_id_buf[result.request_id.len] = '\0';
-            resp->request_id = (cm_str_view_t){
-                .data = resp->request_id_buf, .len = result.request_id.len
-            };
-        }
-        *response = resp;
-    }
-
+    cm_status_t build_rc = CM_OK;
+    cm_rerank_response_t *built = cm_rerank_response_from_result(
+        cm_client_allocator(client), &result, request->document_count, &build_rc, error);
     cm_result_free(&result);
+    if (build_rc != CM_OK) {
+        return build_rc;
+    }
+    if (response != NULL) {
+        *response = built;
+    } else {
+        cm_rerank_response_destroy(built);
+    }
     return CM_OK;
 }
 
