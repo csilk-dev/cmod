@@ -1,0 +1,106 @@
+name: CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  build-and-test:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: ubuntu-gcc-debug-libuv
+            os: ubuntu-latest
+            cc: gcc
+            cxx: g++
+            build_type: Debug
+            cmake_args: "-DCMODEL_WITH_LIBUV=ON -DCMODEL_BUILD_BENCHMARKS=ON"
+          - name: ubuntu-clang-release-libuv
+            os: ubuntu-latest
+            cc: clang
+            cxx: clang++
+            build_type: Release
+            cmake_args: "-DCMODEL_WITH_LIBUV=ON"
+          - name: ubuntu-gcc-asan-ubsan
+            os: ubuntu-latest
+            cc: gcc
+            cxx: g++
+            build_type: Debug
+            cmake_args: "-DCMODEL_WITH_LIBUV=ON -DCMODEL_ENABLE_ASAN=ON -DCMODEL_ENABLE_UBSAN=ON"
+          - name: ubuntu-clang-tsan
+            os: ubuntu-latest
+            cc: clang
+            cxx: clang++
+            build_type: Debug
+            cmake_args: "-DCMODEL_WITH_LIBUV=ON -DCMODEL_ENABLE_TSAN=ON"
+          - name: ubuntu-trimmed-no-providers
+            os: ubuntu-latest
+            cc: gcc
+            cxx: g++
+            build_type: Debug
+            cmake_args: "-DCMODEL_BUILD_OPENAI=OFF -DCMODEL_BUILD_ANTHROPIC=OFF -DCMODEL_BUILD_GEMINI=OFF -DCMODEL_BUILD_DASHSCOPE=OFF -DCMODEL_BUILD_OLLAMA=OFF -DCMODEL_WITH_LIBUV=OFF"
+          - name: ubuntu-static-only
+            os: ubuntu-latest
+            cc: gcc
+            cxx: g++
+            build_type: Release
+            cmake_args: "-DCMODEL_BUILD_SHARED=OFF -DCMODEL_BUILD_STATIC=ON -DCMODEL_WITH_LIBUV=ON"
+          - name: ubuntu-shared-only
+            os: ubuntu-latest
+            cc: gcc
+            cxx: g++
+            build_type: Release
+            cmake_args: "-DCMODEL_BUILD_SHARED=ON -DCMODEL_BUILD_STATIC=OFF -DCMODEL_WITH_LIBUV=ON"
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install dependencies (Ubuntu)
+        if: runner.os == 'Ubuntu'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build pkg-config libcurl4-openssl-dev libuv1-dev libyyjson-dev
+
+      - name: Configure
+        env:
+          CC: ${{ matrix.cc }}
+          CXX: ${{ matrix.cxx }}
+        run: |
+          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=${{ matrix.build_type }} ${{ matrix.cmake_args }}
+
+      - name: Build
+        run: cmake --build build -j
+
+      - name: Test
+        run: ctest --test-dir build --output-on-failure
+
+      - name: Install and verify downstream package
+        if: matrix.name == 'ubuntu-gcc-debug-libuv' || matrix.name == 'ubuntu-static-only'
+        run: |
+          cmake --install build --prefix /tmp/cmodel-install
+          PKG_CONFIG_PATH=/tmp/cmodel-install/lib/pkgconfig pkg-config --cflags --libs cmodel cmodel-uv
+          cat > /tmp/downstream_cmakelists.txt <<'EOF'
+          cmake_minimum_required(VERSION 3.16)
+          project(downstream LANGUAGES C)
+          find_package(cmodel REQUIRED)
+          add_executable(app main.c)
+          target_link_libraries(app PRIVATE cmodel::cmodel_uv)
+          EOF
+          mkdir -p /tmp/downstream-src
+          mv /tmp/downstream_cmakelists.txt /tmp/downstream-src/CMakeLists.txt
+          cat > /tmp/downstream-src/main.c <<'EOF'
+          #include <cmodel/cmodel.h>
+          int main(void) {
+              cm_error_t err;
+              cm_error_init(&err, NULL);
+              cm_error_cleanup(&err);
+              return 0;
+          }
+          EOF
+          cmake -S /tmp/downstream-src -B /tmp/downstream-build -DCMAKE_PREFIX_PATH=/tmp/cmodel-install
+          cmake --build /tmp/downstream-build
