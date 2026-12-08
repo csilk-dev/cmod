@@ -714,13 +714,48 @@ static int test_openai_responses(void) {
              yyjson_get_bool(yyjson_obj_get(root, "store")) == false;
         yyjson_val *inp = yyjson_obj_get(root, "input");
         ok = ok && yyjson_arr_size(inp) == 3;
-        ok = ok && strcmp(yyjson_get_str(yyjson_obj_get(yyjson_arr_get(inp, 1), "type")), "function_call") == 0;
+        yyjson_val *fc1 = yyjson_arr_get(inp, 1);
+        ok = ok && strcmp(yyjson_get_str(yyjson_obj_get(fc1, "type")), "function_call") == 0;
+        ok = ok && strcmp(yyjson_get_str(yyjson_obj_get(fc1, "id")), "fc_call_1") == 0;
+        ok = ok && strcmp(yyjson_get_str(yyjson_obj_get(fc1, "call_id")), "call_1") == 0;
         ok = ok && strcmp(yyjson_get_str(yyjson_obj_get(yyjson_arr_get(inp, 2), "type")), "function_call_output") == 0;
         yyjson_val *fmt = yyjson_obj_get(yyjson_obj_get(root, "text"), "format");
         ok = ok && fmt && strcmp(yyjson_get_str(yyjson_obj_get(fmt, "type")), "json_schema") == 0;
         yyjson_doc_free(doc);
     }
     v->free_http_request(NULL, &hreq);
+
+    /* verify pre-prefixed fc_ ID is preserved without double prefixing */
+    {
+        cm_tool_call_t fc_tc = {
+            .id = CM_STR_LIT("fc_existing"),
+            .name = CM_STR_LIT("fn1"),
+            .arguments_json = CM_STR_LIT("{}")
+        };
+        cm_message_t m_fc; cm_message_init(&m_fc, CM_ROLE_ASSISTANT);
+        m_fc.tool_calls = &fc_tc; m_fc.tool_call_count = 1;
+        cm_chat_request_t req_fc; cm_chat_request_init(&req_fc);
+        req_fc.messages = &m_fc; req_fc.message_count = 1;
+        cm_operation_t op_fc = {
+            .op_type = CM_OP_CHAT, .chat_request = &req_fc,
+            .base_url = CM_STR_LIT("https://api.openai.com/v1"),
+            .remote_model = CM_STR_LIT("gpt-4.1"),
+            .allocator = &alloc,
+        };
+        cm_http_request_t hreq_fc;
+        if (v->encode_request(NULL, &op_fc, &cred, &hreq_fc, &err) != CM_OK) return 1;
+        yyjson_doc *doc_fc = yyjson_read(hreq_fc.body, hreq_fc.body_len, 0);
+        ok = ok && doc_fc != NULL;
+        if (doc_fc) {
+            yyjson_val *inp_fc = yyjson_obj_get(yyjson_doc_get_root(doc_fc), "input");
+            yyjson_val *item0 = yyjson_arr_get(inp_fc, 0);
+            ok = ok && item0 != NULL &&
+                 strcmp(yyjson_get_str(yyjson_obj_get(item0, "id")), "fc_existing") == 0 &&
+                 strcmp(yyjson_get_str(yyjson_obj_get(item0, "call_id")), "fc_existing") == 0;
+            yyjson_doc_free(doc_fc);
+        }
+        v->free_http_request(NULL, &hreq_fc);
+    }
 
     /* incomplete + refusal + error decoding */
     const char *rbody =

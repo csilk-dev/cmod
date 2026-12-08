@@ -280,6 +280,24 @@ static cm_status_t resp_encode_request(
                 const cm_tool_call_t *tc = &m->tool_calls[j];
                 yyjson_mut_val *fc = yyjson_mut_obj(doc);
                 yyjson_mut_obj_add_strcpy(doc, fc, "type", "function_call");
+                if (tc->id.data && tc->id.len >= 3 && memcmp(tc->id.data, "fc_", 3) == 0) {
+                    size_t id_len = tc->id.len > 64 ? 64 : tc->id.len;
+                    yyjson_mut_obj_add_strncpy(doc, fc, "id", tc->id.data, id_len);
+                } else if (tc->id.data && tc->id.len > 0) {
+                    char fc_id[65];
+                    size_t copy_len = tc->id.len > 61 ? 61 : tc->id.len;
+                    memcpy(fc_id, "fc_", 3);
+                    memcpy(fc_id + 3, tc->id.data, copy_len);
+                    fc_id[3 + copy_len] = '\0';
+                    yyjson_mut_obj_add_strncpy(doc, fc, "id", fc_id, 3 + copy_len);
+                } else {
+                    char fc_id[64];
+                    int n = snprintf(fc_id, sizeof(fc_id), "fc_%zu_%zu", i, j);
+                    if (n > 0) {
+                        size_t len = (size_t)n < sizeof(fc_id) ? (size_t)n : sizeof(fc_id) - 1;
+                        yyjson_mut_obj_add_strncpy(doc, fc, "id", fc_id, len);
+                    }
+                }
                 cm_yy_add_view(doc, fc, "call_id", tc->id);
                 cm_yy_add_view(doc, fc, "name", tc->name);
                 if (tc->arguments_json.data && tc->arguments_json.len > 0) {
