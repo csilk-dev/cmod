@@ -78,7 +78,7 @@ cm_curl_pool_t *cm_curl_pool_create(const cm_allocator_t *allocator,
 {
     const cm_allocator_t *a =
         (allocator != NULL && allocator->malloc_fn != NULL &&
-         allocator->free_fn != NULL)
+         allocator->realloc_fn != NULL && allocator->free_fn != NULL)
             ? allocator : cm_default_allocator();
 
     cm_curl_pool_t *p = a->malloc_fn(a->ctx, sizeof(*p));

@@ -397,3 +397,42 @@ yyjson_mut_val *cm_extract_json_schema(cm_str_view_t response_format_json,
     yyjson_doc_free(doc);
     return schema;
 }
+
+cm_str_view_t cm_result_build_metadata_json(cm_result_t *out,
+                                            yyjson_val *root,
+                                            const char *const *keys,
+                                            size_t key_count,
+                                            const yyjson_alc *alc) {
+    if (out == NULL || root == NULL || !yyjson_is_obj(root) ||
+        keys == NULL || key_count == 0 || alc == NULL) {
+        return (cm_str_view_t){0};
+    }
+    yyjson_mut_doc *mdoc = yyjson_mut_doc_new(alc);
+    if (mdoc == NULL) return (cm_str_view_t){0};
+    yyjson_mut_val *mroot = yyjson_mut_obj(mdoc);
+    yyjson_mut_doc_set_root(mdoc, mroot);
+
+    size_t added = 0;
+    for (size_t i = 0; i < key_count; i++) {
+        if (keys[i] == NULL) continue;
+        yyjson_val *v = yyjson_obj_get(root, keys[i]);
+        if (v != NULL && !yyjson_is_null(v)) {
+            yyjson_mut_val *vc = yyjson_val_mut_copy(mdoc, v);
+            if (vc != NULL && yyjson_mut_obj_add(mroot, yyjson_mut_str(mdoc, keys[i]), vc)) {
+                added++;
+            }
+        }
+    }
+    cm_str_view_t view = {0};
+    if (added > 0) {
+        size_t jlen = 0;
+        char *j = yyjson_mut_write_opts(mdoc, 0, alc, &jlen, NULL);
+        if (j != NULL) {
+            view = cm_result_store_str(out, j, jlen);
+            const cm_allocator_t *a = cm_resolve_allocator(out->allocator);
+            a->free_fn(a->ctx, j);
+        }
+    }
+    yyjson_mut_doc_free(mdoc);
+    return view;
+}

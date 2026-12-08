@@ -364,12 +364,15 @@ static int test_openai_edge_cases(void) {
     v->free_http_request(NULL, &hreq);
 
     /* 3. decode_response array content */
-    const char *ab = "{\"id\":\"c_arr\",\"choices\":[{\"finish_reason\":\"stop\","
+    const char *ab = "{\"id\":\"c_arr\",\"model\":\"gpt-4o\",\"system_fingerprint\":\"fp_1\","
+                     "\"choices\":[{\"finish_reason\":\"stop\","
                      "\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"ab\"},{\"type\":\"text\",\"text\":\"cd\"}]}}]}";
     cm_http_response_t hr = { .http_status = 200, .body = ab, .body_len = strlen(ab) };
     cm_result_t res = {0};
     if (v->decode_response(NULL, &hr, &res, &alloc, &err) != CM_OK) return 1;
     ok = ok && res.message_text.data && strcmp(res.message_text.data, "abcd") == 0;
+    ok = ok && res.provider_metadata_json.data &&
+         strstr(res.provider_metadata_json.data, "\"fp_1\"") != NULL;
     cm_result_free(&res);
 
     /* 4. stream_state_finish propagates CM_STREAM_STOP */

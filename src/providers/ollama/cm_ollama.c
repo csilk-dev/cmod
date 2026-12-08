@@ -353,6 +353,12 @@ static cm_status_t ol_decode_response(
         out->usage.total_tokens = out->usage.input_tokens + out->usage.output_tokens;
         out->usage.available = true;
     }
+    static const char *const meta_keys[] = {
+        "model", "created_at", "done_reason",
+        "total_duration", "load_duration", "prompt_eval_duration", "eval_duration"
+    };
+    out->provider_metadata_json = cm_result_build_metadata_json(
+        out, root, meta_keys, sizeof(meta_keys) / sizeof(meta_keys[0]), &alc);
 
     yyjson_val *embs = yyjson_obj_get(root, "embeddings");
     if (embs && yyjson_is_arr(embs)) {

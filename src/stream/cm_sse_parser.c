@@ -59,7 +59,10 @@ static bool sse_grow_buf(cm_sse_parser_t *p, size_t add_len) {
 static cm_sse_parser_t *sse_new_storage(const cm_sse_parser_config_t *config,
                                         cm_error_t *error) {
     const cm_allocator_t *alloc =
-        (config && config->allocator != NULL && config->allocator->malloc_fn != NULL)
+        (config && config->allocator != NULL &&
+         config->allocator->malloc_fn != NULL &&
+         config->allocator->realloc_fn != NULL &&
+         config->allocator->free_fn != NULL)
             ? config->allocator : cm_default_allocator();
 
     cm_sse_parser_t *p = alloc->malloc_fn(alloc->ctx, sizeof(cm_sse_parser_t));

@@ -421,6 +421,9 @@ static cm_status_t resp_decode_response(
         out->request_id_buf[n] = '\0';
         out->request_id = (cm_str_view_t){ .data = out->request_id_buf, .len = n };
     }
+    static const char *const meta_keys[] = { "model", "status", "service_tier", "incomplete_details" };
+    out->provider_metadata_json = cm_result_build_metadata_json(
+        out, root, meta_keys, sizeof(meta_keys) / sizeof(meta_keys[0]), &alc);
 
     parse_resp_usage(yyjson_obj_get(root, "usage"), &out->usage);
 

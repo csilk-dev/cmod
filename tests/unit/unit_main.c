@@ -390,6 +390,18 @@ static int t_capability_checks(void) {
 
     cm_error_t err;
     cm_error_init(&err, NULL);
+    cm_endpoint_config_t bad_ep;
+    cm_endpoint_config_init(&bad_ep);
+    int ok = cm_client_add_endpoint(c, &bad_ep, &err) == CM_ERR_INVALID_ARGUMENT;
+
+    cm_model_config_t bad_m;
+    cm_model_config_init(&bad_m);
+    bad_m.id = CM_STR_LIT("bad-caps");
+    bad_m.endpoint_id = CM_STR_LIT("ep");
+    bad_m.capabilities.known = CM_CAP_CHAT;
+    bad_m.capabilities.supported = CM_CAP_CHAT | CM_CAP_VISION;
+    ok = ok && cm_client_add_model(c, &bad_m, &err) == CM_ERR_INVALID_ARGUMENT;
+
     cm_content_part_t tp; cm_content_part_init(&tp, CM_PART_TEXT);
     tp.as.text = CM_STR_LIT("hi");
     cm_message_t msg; cm_message_init(&msg, CM_ROLE_USER);
@@ -402,7 +414,7 @@ static int t_capability_checks(void) {
     req.tools = &tool; req.tool_count = 1;
 
     cm_chat_response_t *resp = NULL;
-    int ok = cm_chat(c, &req, NULL, &resp, &err) == CM_ERR_UNSUPPORTED && resp == NULL;
+    ok = ok && cm_chat(c, &req, NULL, &resp, &err) == CM_ERR_UNSUPPORTED && resp == NULL;
 
     cm_chat_request_init(&req);
     req.model_id = CM_STR_LIT("strict-chat");

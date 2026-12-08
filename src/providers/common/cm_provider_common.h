@@ -86,6 +86,13 @@ yyjson_mut_val *cm_extract_json_schema(cm_str_view_t response_format_json,
                                        const yyjson_alc *alc,
                                        bool *out_is_json_mode);
 
+/* 从响应根对象中提取指定白名单字段序列化为紧凑 JSON 并存入 cm_result_t 字符串池 */
+cm_str_view_t cm_result_build_metadata_json(cm_result_t *out,
+                                            yyjson_val *root,
+                                            const char *const *keys,
+                                            size_t key_count,
+                                            const yyjson_alc *alc);
+
 #ifdef __cplusplus
 }
 #endif

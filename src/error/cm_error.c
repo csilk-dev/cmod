@@ -53,7 +53,8 @@ static cm_str_view_t cm_error_store_str(
 void cm_error_init(cm_error_t *error, const cm_allocator_t *allocator) {
     if (error == NULL) return;
 
-    if (allocator == NULL || allocator->malloc_fn == NULL || allocator->free_fn == NULL) {
+    if (allocator == NULL || allocator->malloc_fn == NULL ||
+        allocator->realloc_fn == NULL || allocator->free_fn == NULL) {
         allocator = cm_default_allocator();
     }
 

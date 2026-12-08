@@ -522,6 +522,9 @@ static cm_status_t openai_decode_response(
         out->request_id_buf[n] = '\0';
         out->request_id = (cm_str_view_t){ .data = out->request_id_buf, .len = n };
     }
+    static const char *const meta_keys[] = { "model", "system_fingerprint", "service_tier", "created" };
+    out->provider_metadata_json = cm_result_build_metadata_json(
+        out, root, meta_keys, sizeof(meta_keys) / sizeof(meta_keys[0]), &alc);
 
     yyjson_val *usage = yyjson_obj_get(root, "usage");
     if (usage != NULL && yyjson_is_obj(usage)) {

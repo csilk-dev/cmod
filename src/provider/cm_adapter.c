@@ -90,7 +90,7 @@ const cm_protocol_adapter_vtable_t *cm_adapter_lookup(cm_protocol_t protocol) {
 
 static const cm_allocator_t *result_alloc(const cm_result_t *r) {
     return (r->allocator != NULL && r->allocator->malloc_fn != NULL &&
-            r->allocator->free_fn != NULL)
+            r->allocator->realloc_fn != NULL && r->allocator->free_fn != NULL)
         ? r->allocator : cm_default_allocator();
 }
 

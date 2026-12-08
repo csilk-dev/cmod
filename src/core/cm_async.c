@@ -360,10 +360,12 @@ static void on_multi_done(cm_multi_xfer_t *xfer,
                 status = req->target.adapter->stream_state_finish(
                     NULL, req->stream_state, async_emit_trampoline, req, &err);
             }
-            if (status == CM_OK && req->stream_stopped) {
+            if (req->stream_stopped && (status == CM_OK || status == CM_ERR_CANCELLED)) {
                 status = CM_ERR_CANCELLED;
                 err.code = CM_ERR_CANCELLED;
-                cm_error_set_message(&err, "stream stopped by callback");
+                if (err.message.data == NULL) {
+                    cm_error_set_message(&err, "stream stopped by callback");
+                }
             }
         } else {
             cm_result_t res = {0};

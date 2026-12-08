@@ -730,7 +730,9 @@ static int test_openai_responses(void) {
     cm_result_t res = {0};
     if (v->decode_response(NULL, &hr, &res, &alloc, &err) != CM_OK) return 1;
     ok = ok && res.finish_reason == CM_FINISH_LENGTH &&
-         res.refusal_text.data && strcmp(res.refusal_text.data, "no") == 0;
+         res.refusal_text.data && strcmp(res.refusal_text.data, "no") == 0 &&
+         res.provider_metadata_json.data &&
+         strstr(res.provider_metadata_json.data, "\"incomplete\"") != NULL;
     cm_result_free(&res);
 
     /* unsupported embedding */

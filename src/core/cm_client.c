@@ -151,6 +151,15 @@ cm_status_t cm_client_add_endpoint(
         }
         return CM_ERR_INVALID_ARGUMENT;
     }
+    if (config->id.data == NULL || config->id.len == 0 ||
+        config->base_url.data == NULL || config->base_url.len == 0 ||
+        config->protocol == CM_PROTOCOL_UNKNOWN) {
+        if (error != NULL) {
+            error->code = CM_ERR_INVALID_ARGUMENT;
+            cm_error_set_message(error, "endpoint id, base_url, or protocol is invalid");
+        }
+        return CM_ERR_INVALID_ARGUMENT;
+    }
     for (size_t i = 0; i < client->endpoint_count; i++) {
         if (client->endpoints[i].occupied &&
             cm_str_view_eq(client->endpoints[i].config.id, config->id)) {
@@ -204,6 +213,14 @@ cm_status_t cm_client_add_model(
         if (error != NULL) {
             error->code = CM_ERR_INVALID_ARGUMENT;
             cm_error_set_message(error, "client already started; models are frozen");
+        }
+        return CM_ERR_INVALID_ARGUMENT;
+    }
+    if (config->id.data == NULL || config->id.len == 0 ||
+        (config->capabilities.supported & ~config->capabilities.known) != 0) {
+        if (error != NULL) {
+            error->code = CM_ERR_INVALID_ARGUMENT;
+            cm_error_set_message(error, "model id is empty or capabilities.supported is not a subset of known");
         }
         return CM_ERR_INVALID_ARGUMENT;
     }
