@@ -47,6 +47,9 @@ struct cm_client {
 
     bool started;
     cm_curl_pool_t *pool;
+    cm_multi_engine_t *multi_engine;
+    void *loop_ctx;
+    void (*loop_cleanup_fn)(cm_client_t *);
 };
 
 static const cm_allocator_t *client_resolve_alloc(const cm_allocator_t *a) {
@@ -281,6 +284,9 @@ cm_status_t cm_client_start(cm_client_t *client, cm_error_t *error) {
 
 void cm_client_destroy(cm_client_t *client) {
     if (client == NULL) return;
+    if (client->loop_cleanup_fn != NULL) {
+        client->loop_cleanup_fn(client);
+    }
     const cm_allocator_t *allocator = client->allocator;
     if (client->pool != NULL) cm_curl_pool_destroy(client->pool);
     cm_client_str_node_t *s = client->owned_strs;
@@ -432,6 +438,10 @@ cm_status_t cm_client_resolve_target(
     return CM_OK;
 }
 
+bool cm_client_is_started(const cm_client_t *client) {
+    return client != NULL && client->started;
+}
+
 const cm_allocator_t *cm_client_allocator(const cm_client_t *client) {
     return client ? client->allocator : cm_default_allocator();
 }
@@ -442,6 +452,38 @@ cm_curl_pool_t *cm_client_pool(const cm_client_t *client) {
 
 size_t cm_client_max_response_bytes(const cm_client_t *client) {
     return client ? client->config.max_response_bytes : 0;
+}
+
+cm_status_t cm_client_fetch_credential(
+    const cm_endpoint_config_t *endpoint,
+    char *buf, size_t cap, size_t *out_len,
+    cm_error_t *error)
+{
+    if (endpoint == NULL || endpoint->credential_provider == NULL) {
+        *out_len = 0;
+        return CM_OK;
+    }
+    return cm_credential_fetch(endpoint, buf, cap, out_len, error);
+}
+
+cm_multi_engine_t *cm_client_get_multi_engine(const cm_client_t *client) {
+    return client ? client->multi_engine : NULL;
+}
+
+void *cm_client_get_loop_ctx(const cm_client_t *client) {
+    return client ? client->loop_ctx : NULL;
+}
+
+void cm_client_set_loop_bridge(
+    cm_client_t *client,
+    cm_multi_engine_t *engine,
+    void *loop_ctx,
+    void (*cleanup_fn)(cm_client_t *))
+{
+    if (!client) return;
+    client->multi_engine = engine;
+    client->loop_ctx = loop_ctx;
+    client->loop_cleanup_fn = cleanup_fn;
 }
 
 cm_chat_response_t *cm_chat_response_from_result(
@@ -752,27 +794,5 @@ cleanup_secret:
     return rc;
 }
 
-/* ========================================================================
- * 异步 API（Phase 5，桩）
- * ======================================================================== */
-
-cm_status_t cm_chat_async(
-    cm_client_t *client,
-    const cm_chat_request_t *request,
-    cm_async_callback_fn callback,
-    void *userdata,
-    cm_request_t **out_request,
-    cm_error_t *error)
-{
-    (void)client; (void)request; (void)callback; (void)userdata; (void)out_request;
-    if (error != NULL) {
-        error->code = CM_ERR_UNSUPPORTED;
-        cm_error_set_message(error, "cm_chat_async not yet implemented (Phase 5)");
-    }
-    return CM_ERR_UNSUPPORTED;
-}
-
-cm_status_t cm_request_cancel(cm_request_t *request) {
-    (void)request;
-    return CM_ERR_UNSUPPORTED;
-}
+/* 异步 API（cm_chat_async / cm_chat_stream_async / cm_request_cancel / cm_request_destroy）
+ * 实现在 src/core/cm_async.c */

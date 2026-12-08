@@ -188,7 +188,18 @@ cm_status_t cm_chat_async(
     cm_request_t **out_request,
     cm_error_t *error);
 
+cm_status_t cm_chat_stream_async(
+    cm_client_t *client,
+    const cm_chat_request_t *request,
+    cm_event_callback_fn stream_callback,
+    cm_async_callback_fn done_callback,
+    void *userdata,
+    cm_request_t **out_request,
+    cm_error_t *error);
+
 cm_status_t cm_request_cancel(cm_request_t *request);
+
+void cm_request_destroy(cm_request_t *request);
 
 #ifdef __cplusplus
 }

@@ -19,7 +19,7 @@
 #include "cm_client.h"
 #include "cm_embedding.h"
 
-#ifdef CMOD_HAVE_LIBUV
+#if defined(CMOD_HAVE_LIBUV) && CMOD_HAVE_LIBUV
 #   include "cm_uv.h"
 #endif
 

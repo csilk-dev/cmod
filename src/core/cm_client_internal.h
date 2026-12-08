@@ -4,6 +4,7 @@
 #include "cm_client.h"
 #include "cm_adapter.h"
 #include "cm_curl_pool.h"
+#include "cm_multi_engine.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -22,9 +23,23 @@ cm_status_t cm_client_resolve_target(
     cm_resolved_target_t *out,
     cm_error_t *error);
 
+bool cm_client_is_started(const cm_client_t *client);
 const cm_allocator_t *cm_client_allocator(const cm_client_t *client);
 cm_curl_pool_t *cm_client_pool(const cm_client_t *client);
 size_t cm_client_max_response_bytes(const cm_client_t *client);
+
+cm_status_t cm_client_fetch_credential(
+    const cm_endpoint_config_t *endpoint,
+    char *buf, size_t cap, size_t *out_len,
+    cm_error_t *error);
+
+cm_multi_engine_t *cm_client_get_multi_engine(const cm_client_t *client);
+void *cm_client_get_loop_ctx(const cm_client_t *client);
+void cm_client_set_loop_bridge(
+    cm_client_t *client,
+    cm_multi_engine_t *engine,
+    void *loop_ctx,
+    void (*cleanup_fn)(cm_client_t *));
 
 cm_chat_response_t *cm_chat_response_from_result(
     const cm_allocator_t *alloc,

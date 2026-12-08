@@ -91,6 +91,7 @@ configure_file(
 set(CMODEL_SOURCES
     src/core/cm_client.c
     src/core/cm_client_cfg.c
+    src/core/cm_async.c
     src/core/cm_orchestration.c
     src/core/cm_message.c
     src/core/cm_tools.c
@@ -104,6 +105,7 @@ set(CMODEL_SOURCES
     src/utils/cm_credential.c
     src/transport/cm_transport.c
     src/transport/cm_curl_pool.c
+    src/transport/cm_multi_engine.c
     src/stream/cm_sse_parser.c
     src/stream/cm_stream_framer.c
     src/provider/cm_adapter.c
@@ -200,6 +202,7 @@ if(CMODEL_BUILD_TESTS AND CMODEL_LIB_TARGET)
     add_subdirectory(tests/unit)
     add_subdirectory(tests/integration)
     add_subdirectory(tests/providers)
+    add_subdirectory(tests/concurrency)
 endif()
 
 if(CMODEL_BUILD_EXAMPLES AND CMODEL_LIB_TARGET)

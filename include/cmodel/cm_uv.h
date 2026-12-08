@@ -14,10 +14,8 @@ extern "C" {
  * detach 前必须确保活跃请求已停止或完成迁移。
  * ======================================================================== */
 
-#if defined(CMOD_HAVE_LIBUV) && CMOD_HAVE_LIBUV
-#   include <uv.h>
-#else
-/* 前向声明，避免在未启用 libuv 时依赖 uv.h */
+#if !defined(UV_H)
+/* 前向声明，避免在公共头中强行拉入 uv.h（支持先/后包含 <uv.h>） */
 struct uv_loop_s;
 typedef struct uv_loop_s uv_loop_t;
 #endif
