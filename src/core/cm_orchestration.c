@@ -3,6 +3,23 @@
 #include "cm_allocator.h"
 #include <math.h>
 #include <stdlib.h>
+#include <time.h>
+
+static uint64_t cm_thread_rand_u64(void) {
+    static thread_local uint64_t state = 0;
+    if (state == 0) {
+        struct timespec ts = {0};
+        timespec_get(&ts, TIME_UTC);
+        uintptr_t addr = (uintptr_t)&state;
+        state = ((uint64_t)ts.tv_nsec ^ ((uint64_t)ts.tv_sec << 32) ^ (uint64_t)addr) | 1ULL;
+    }
+    uint64_t x = state;
+    x ^= x >> 12;
+    x ^= x << 25;
+    x ^= x >> 27;
+    state = x;
+    return x * 0x2545F4914F6CDD1DULL;
+}
 
 /* ========================================================================
  * 重试策略编排（Core 层统一协调）
@@ -67,8 +84,8 @@ int64_t cm_retry_compute_delay_ms(int attempt, int64_t retry_after_ms,
         return retry_after_ms;
     }
 
-    /* 抖动：[0, exp] 范围内随机（简单实现，使用 rand） */
-    int64_t jitter = (int64_t)(rand() % (exp + 1));
+    /* 抖动：[0, exp] 范围内随机（线程局部 PRNG，无数据竞争） */
+    int64_t jitter = (int64_t)(cm_thread_rand_u64() % (uint64_t)(exp + 1));
     int64_t delay = exp + jitter;
     if (delay > policy->max_delay_ms) {
         delay = policy->max_delay_ms;

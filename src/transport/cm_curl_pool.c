@@ -1,5 +1,5 @@
 /*
- * 线程安全的 curl easy handle 池（配合 CURLSH 共享 DNS 与 SSL session）。
+ * 线程安全的 curl easy handle 池（配合带锁 CURLSH 共享 DNS 与 SSL session）。
  * 每个并发请求从池中独占借出一个 handle，归还前执行 curl_easy_reset()，
  * 杜绝多线程并发操作同一 handle，同时避免每次请求重新 TLS 握手。
  */
@@ -12,6 +12,7 @@ struct cm_curl_pool {
     const cm_allocator_t *allocator;
     size_t max_idle;
     CURLSH *share;
+    mtx_t share_locks[CURL_LOCK_DATA_LAST];
     CURL **idle;          /* 空闲 handle 数组 */
     size_t idle_count;
     size_t idle_cap;
@@ -36,8 +37,31 @@ static void cm_curl_pool_ref_release(void) {
     }
 }
 
+static void curl_share_lock_cb(CURL *handle, curl_lock_data data,
+                               curl_lock_access access, void *userptr) {
+    (void)handle;
+    (void)access;
+    cm_curl_pool_t *p = (cm_curl_pool_t *)userptr;
+    if (p != NULL && data >= 0 && data < CURL_LOCK_DATA_LAST) {
+        mtx_lock(&p->share_locks[data]);
+    }
+}
+
+static void curl_share_unlock_cb(CURL *handle, curl_lock_data data,
+                                 void *userptr) {
+    (void)handle;
+    cm_curl_pool_t *p = (cm_curl_pool_t *)userptr;
+    if (p != NULL && data >= 0 && data < CURL_LOCK_DATA_LAST) {
+        mtx_unlock(&p->share_locks[data]);
+    }
+}
+
 const cm_allocator_t *cm_curl_pool_allocator(cm_curl_pool_t *pool) {
     return pool != NULL ? pool->allocator : NULL;
+}
+
+CURLSH *cm_curl_pool_share(cm_curl_pool_t *pool) {
+    return pool != NULL ? pool->share : NULL;
 }
 
 cm_curl_pool_t *cm_curl_pool_create(const cm_allocator_t *allocator,
@@ -45,7 +69,8 @@ cm_curl_pool_t *cm_curl_pool_create(const cm_allocator_t *allocator,
                                     cm_error_t *error)
 {
     const cm_allocator_t *a =
-        (allocator != NULL && allocator->malloc_fn != NULL)
+        (allocator != NULL && allocator->malloc_fn != NULL &&
+         allocator->free_fn != NULL)
             ? allocator : cm_default_allocator();
 
     cm_curl_pool_t *p = a->malloc_fn(a->ctx, sizeof(*p));
@@ -64,11 +89,17 @@ cm_curl_pool_t *cm_curl_pool_create(const cm_allocator_t *allocator,
         return NULL;
     }
     mtx_init(&p->lock, mtx_plain);
+    for (int i = 0; i < CURL_LOCK_DATA_LAST; i++) {
+        mtx_init(&p->share_locks[i], mtx_plain);
+    }
 
     cm_curl_pool_ref_acquire();
 
     p->share = curl_share_init();
     if (p->share != NULL) {
+        curl_share_setopt(p->share, CURLSHOPT_USERDATA, p);
+        curl_share_setopt(p->share, CURLSHOPT_LOCKFUNC, curl_share_lock_cb);
+        curl_share_setopt(p->share, CURLSHOPT_UNLOCKFUNC, curl_share_unlock_cb);
         curl_share_setopt(p->share, CURLSHOPT_SHARE, CURL_LOCK_DATA_DNS);
         curl_share_setopt(p->share, CURLSHOPT_SHARE, CURL_LOCK_DATA_SSL_SESSION);
     }
@@ -96,6 +127,9 @@ CURL *cm_curl_pool_borrow(cm_curl_pool_t *pool, cm_error_t *error) {
         if (h != NULL && pool->share != NULL) {
             curl_easy_setopt(h, CURLOPT_SHARE, pool->share);
         }
+    } else if (pool->share != NULL) {
+        /* curl_easy_reset() 会清空 CURLOPT_SHARE，归还后重新借出须重新挂载 */
+        curl_easy_setopt(h, CURLOPT_SHARE, pool->share);
     }
     if (h == NULL && error != NULL) {
         error->code = CM_ERR_NO_MEMORY;
@@ -132,6 +166,9 @@ void cm_curl_pool_destroy(cm_curl_pool_t *pool) {
     mtx_destroy(&pool->lock);
 
     if (pool->share != NULL) curl_share_cleanup(pool->share);
+    for (int i = 0; i < CURL_LOCK_DATA_LAST; i++) {
+        mtx_destroy(&pool->share_locks[i]);
+    }
     a->free_fn(a->ctx, pool->idle);
     a->free_fn(a->ctx, pool);
 

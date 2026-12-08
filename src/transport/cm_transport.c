@@ -13,12 +13,14 @@
 
 #define CM_DEFAULT_MAX_RESPONSE (16u * 1024u * 1024u)
 #define CM_DEFAULT_MAX_STREAM   (256u * 1024u * 1024u)
+#define CM_STREAM_ERR_BODY_MAX  (64u * 1024u)
 
 /* ========================================================================
  * 每请求上下文
  * ======================================================================== */
 
 typedef struct {
+    CURL *handle;
     char *buf;
     size_t len;
     size_t cap;
@@ -27,10 +29,12 @@ typedef struct {
     bool aborted;
     bool aborted_by_size; /* 超限/OOM 中止（区别于取消） */
     /* 流式 */
-    cm_sse_parser_t *parser;
+    cm_stream_framer_t *framer;
     cm_sse_callback_fn sse_cb;
     void *sse_userdata;
     size_t total_fed;
+    bool stream_checked_http;
+    bool stream_is_error_body;
     /* 响应 header 捕获（HEADERFUNCTION 回调追加） */
     char **resp_hdrs;
     size_t resp_hdr_count;
@@ -39,6 +43,14 @@ typedef struct {
     char *proxy_dup;
     const cm_allocator_t *allocator;
 } xfer_ctx_t;
+
+static void xfer_clear_headers(xfer_ctx_t *c) {
+    if (c->resp_hdrs == NULL) return;
+    for (size_t i = 0; i < c->resp_hdr_count; i++) {
+        c->allocator->free_fn(c->allocator->ctx, c->resp_hdrs[i]);
+    }
+    c->resp_hdr_count = 0;
+}
 
 /* 追加一条响应 header 行到 ctx->resp_hdrs（OOM 时静默放弃，header 为 best-effort） */
 static bool xfer_append_header(xfer_ctx_t *c, const char *line, size_t len) {
@@ -58,31 +70,23 @@ static bool xfer_append_header(xfer_ctx_t *c, const char *line, size_t len) {
     return true;
 }
 
-/* 响应 header 捕获回调：逐行存入 ctx（跳过空行与 "HTTP/..." 状态行，
- * 含重定向链每一跳的状态行）。用 HEADERFUNCTION 而非
- * CURLINFO_RESPONSE_HEADERS（后两者在旧 curl 上不可用）。 */
-static size_t header_cb(const char *buffer, size_t size, size_t n_lines, void *ud) {
+/* libcurl HEADERFUNCTION：每次回调恰好交付一行 header，size * nmemb 为该行字节数
+ * （不保证 NUL 结尾）。遇到新的 "HTTP/" 状态行说明进入重定向后的新响应，清空旧头。 */
+static size_t header_cb(const char *buffer, size_t size, size_t nmemb, void *ud) {
     xfer_ctx_t *c = (xfer_ctx_t *)ud;
-    if (n_lines == 0) {
-        /* 尾块（无换行）：整体作为最后一行 */
-        size_t len = strlen(buffer);
-        while (len > 0 && (buffer[len - 1] == '\r' || buffer[len - 1] == '\n')) len--;
-        if (len > 0 && strncmp(buffer, "HTTP/", 5) != 0) {
-            xfer_append_header(c, buffer, len);
-        }
-        return size;
+    size_t total = size * nmemb;
+    size_t len = total;
+    while (len > 0 && (buffer[len - 1] == '\r' || buffer[len - 1] == '\n')) {
+        len--;
     }
-    const char *p = buffer;
-    for (size_t i = 0; i < n_lines; i++) {
-        size_t len = strlen(p);
-        /* 去掉行尾 \r\n */
-        while (len > 0 && (p[len - 1] == '\r' || p[len - 1] == '\n')) len--;
-        if (len > 0 && strncmp(p, "HTTP/", 5) != 0) {
-            xfer_append_header(c, p, len);
-        }
-        p += len + 1; /* 跳过换行 */
+    if (len >= 5 && memcmp(buffer, "HTTP/", 5) == 0) {
+        xfer_clear_headers(c);
+        return total;
     }
-    return size * n_lines;
+    if (len > 0) {
+        xfer_append_header(c, buffer, len);
+    }
+    return total;
 }
 
 static bool xfer_grow(xfer_ctx_t *c, size_t need) {
@@ -90,9 +94,10 @@ static bool xfer_grow(xfer_ctx_t *c, size_t need) {
     if (need > c->max_bytes) { c->aborted_by_size = true; return false; }
     size_t cap = c->cap ? c->cap : 4096;
     while (cap < need) {
+        if (cap > SIZE_MAX / 2) { cap = need; break; }
         cap *= 2;
-        if (cap > c->max_bytes) { cap = c->max_bytes; break; }
     }
+    if (cap > c->max_bytes) cap = c->max_bytes;
     if (cap < need) { c->aborted_by_size = true; return false; }
     const cm_allocator_t *a = c->allocator;
     char *nb = a->realloc_fn(a->ctx, c->buf, cap);
@@ -120,7 +125,7 @@ static size_t write_cb(char *ptr, size_t size, size_t nmemb, void *ud) {
     return total;
 }
 
-/* 流式 write callback：喂入 SSE parser */
+/* 流式 write callback：若 HTTP >= 400 则转入受限错误体缓冲，否则喂入 Stream Framer */
 static size_t write_stream_cb(char *ptr, size_t size, size_t nmemb, void *ud) {
     xfer_ctx_t *c = (xfer_ctx_t *)ud;
     size_t total = size * nmemb;
@@ -128,13 +133,47 @@ static size_t write_stream_cb(char *ptr, size_t size, size_t nmemb, void *ud) {
         c->aborted = true;
         return 0;
     }
+
+    if (!c->stream_checked_http) {
+        c->stream_checked_http = true;
+        long code = 0;
+        if (c->handle != NULL) {
+            curl_easy_getinfo(c->handle, CURLINFO_RESPONSE_CODE, &code);
+        }
+        if (code >= 400) {
+            c->stream_is_error_body = true;
+            c->max_bytes = CM_STREAM_ERR_BODY_MAX;
+        }
+    }
+
+    if (c->stream_is_error_body) {
+        if (c->len + total + 1 > c->max_bytes) {
+            /* 错误体超过上限则截断保留前 64KB，继续消费完网络数据以保持连接洁净 */
+            size_t avail = (c->len < c->max_bytes - 1) ? (c->max_bytes - 1 - c->len) : 0;
+            if (avail > 0 && xfer_grow(c, c->len + avail + 1)) {
+                memcpy(c->buf + c->len, ptr, avail);
+                c->len += avail;
+                c->buf[c->len] = '\0';
+            }
+            return total;
+        }
+        if (!xfer_grow(c, c->len + total + 1)) {
+            return total;
+        }
+        memcpy(c->buf + c->len, ptr, total);
+        c->len += total;
+        c->buf[c->len] = '\0';
+        return total;
+    }
+
     if (c->total_fed + total > c->max_bytes) {
         c->aborted = true;
         c->aborted_by_size = true;
         return 0;
     }
     c->total_fed += total;
-    cm_status_t rc = cm_sse_parser_feed(c->parser, ptr, total, c->sse_cb, c->sse_userdata);
+    cm_status_t rc = cm_stream_framer_feed(c->framer, ptr, total,
+                                           c->sse_cb, c->sse_userdata);
     if (rc != CM_OK) {
         c->aborted = true;
         return 0;
@@ -155,18 +194,18 @@ static int xferinfo_cb(void *ud, curl_off_t dltotal, curl_off_t dlnow,
 }
 
 /* ========================================================================
- * 公共 option 设置
+ * 公共 option 设置与共享辅助
  * ======================================================================== */
 
-static void apply_common_opts(CURL *h, const cm_endpoint_config_t *ep,
-                              xfer_ctx_t *c, bool stream) {
+void cm_transport_apply_endpoint_opts(CURL *h, const cm_endpoint_config_t *ep,
+                                      bool stream, const cm_allocator_t *a,
+                                      char **out_ca_dup, char **out_proxy_dup) {
+    if (ep == NULL) return;
     if (ep->connect_timeout_ms > 0)
         curl_easy_setopt(h, CURLOPT_CONNECTTIMEOUT_MS, (long)ep->connect_timeout_ms);
     if (!stream && ep->request_timeout_ms > 0)
         curl_easy_setopt(h, CURLOPT_TIMEOUT_MS, (long)ep->request_timeout_ms);
     if (stream && ep->stream_idle_timeout_ms > 0) {
-        /* 流空闲超时：低速检测（1 字节/秒阈值）。
-         * 注意 curl LOW_SPEED_TIME 为秒粒度，不足 1 秒时向上取整 */
         int64_t secs = ep->stream_idle_timeout_ms / 1000;
         if (secs < 1) secs = 1;
         curl_easy_setopt(h, CURLOPT_LOW_SPEED_LIMIT, 1L);
@@ -176,45 +215,67 @@ static void apply_common_opts(CURL *h, const cm_endpoint_config_t *ep,
         curl_easy_setopt(h, CURLOPT_SSL_VERIFYPEER, 0L);
         curl_easy_setopt(h, CURLOPT_SSL_VERIFYHOST, 0L);
     }
-    if (ep->ca_bundle_path.data != NULL && ep->ca_bundle_path.len > 0) {
-        const cm_allocator_t *a = c->allocator;
+    if (ep->ca_bundle_path.data != NULL && ep->ca_bundle_path.len > 0 && a != NULL) {
         size_t n = ep->ca_bundle_path.len;
         char *dup = a->malloc_fn(a->ctx, n + 1);
         if (dup != NULL) {
             memcpy(dup, ep->ca_bundle_path.data, n);
             dup[n] = '\0';
-            c->ca_path_dup = dup;
-            curl_easy_setopt(h, CURLOPT_CAINFO, c->ca_path_dup);
+            if (out_ca_dup) *out_ca_dup = dup;
+            curl_easy_setopt(h, CURLOPT_CAINFO, dup);
         }
     }
-    if (ep->proxy_url.data != NULL && ep->proxy_url.len > 0) {
-        const cm_allocator_t *a = c->allocator;
+    if (ep->proxy_url.data != NULL && ep->proxy_url.len > 0 && a != NULL) {
         size_t n = ep->proxy_url.len;
         char *dup = a->malloc_fn(a->ctx, n + 1);
         if (dup != NULL) {
             memcpy(dup, ep->proxy_url.data, n);
             dup[n] = '\0';
-            c->proxy_dup = dup;
-            curl_easy_setopt(h, CURLOPT_PROXY, c->proxy_dup);
+            if (out_proxy_dup) *out_proxy_dup = dup;
+            curl_easy_setopt(h, CURLOPT_PROXY, dup);
         }
     }
-    curl_easy_setopt(h, CURLOPT_XFERINFOFUNCTION, xferinfo_cb);
-    curl_easy_setopt(h, CURLOPT_XFERINFODATA, c);
-    curl_easy_setopt(h, CURLOPT_NOPROGRESS, 0L);
-    /* 跟随重定向，限制次数 */
     curl_easy_setopt(h, CURLOPT_FOLLOWLOCATION, 1L);
     curl_easy_setopt(h, CURLOPT_MAXREDIRS, 5L);
 }
 
-static struct curl_slist *build_headers(const cm_http_request_t *req,
-                                        const cm_endpoint_config_t *ep) {
-    struct curl_slist *list = NULL;
-    for (size_t i = 0; i < req->header_count; i++) {
-        list = curl_slist_append(list, req->headers[i]);
+static void apply_common_opts(CURL *h, const cm_endpoint_config_t *ep,
+                              xfer_ctx_t *c, bool stream) {
+    cm_transport_apply_endpoint_opts(h, ep, stream, c->allocator,
+                                     &c->ca_path_dup, &c->proxy_dup);
+    curl_easy_setopt(h, CURLOPT_XFERINFOFUNCTION, xferinfo_cb);
+    curl_easy_setopt(h, CURLOPT_XFERINFODATA, c);
+    curl_easy_setopt(h, CURLOPT_NOPROGRESS, 0L);
+}
+
+static void setup_request_method_and_url(CURL *h, const cm_http_request_t *req,
+                                         struct curl_slist *headers) {
+    curl_easy_setopt(h, CURLOPT_URL, req->url);
+    curl_easy_setopt(h, CURLOPT_HTTPHEADER, headers);
+    if (req->method != NULL && strcmp(req->method, "POST") == 0) {
+        curl_easy_setopt(h, CURLOPT_POST, 1L);
+        curl_easy_setopt(h, CURLOPT_POSTFIELDS, req->body ? req->body : "");
+        curl_easy_setopt(h, CURLOPT_POSTFIELDSIZE, (long)req->body_len);
+    } else if (req->method != NULL) {
+        curl_easy_setopt(h, CURLOPT_CUSTOMREQUEST, req->method);
+        if (req->body != NULL && req->body_len > 0) {
+            curl_easy_setopt(h, CURLOPT_POSTFIELDS, req->body);
+            curl_easy_setopt(h, CURLOPT_POSTFIELDSIZE, (long)req->body_len);
+        }
     }
-    /* endpoint 级附加 Header：{"key":"value",...} JSON（不含凭证，上层保证安全）。
-     * 注：追加串最终由 curl_slist_free_all 统一释放，故此处必须用原生 malloc，
-     * 不得混用用户自定义分配器 */
+}
+
+struct curl_slist *cm_transport_build_headers(const cm_http_request_t *req,
+                                              const cm_endpoint_config_t *ep) {
+    struct curl_slist *list = NULL;
+    if (req != NULL) {
+        for (size_t i = 0; i < req->header_count; i++) {
+            if (req->headers[i] != NULL) {
+                list = curl_slist_append(list, req->headers[i]);
+            }
+        }
+    }
+    /* endpoint 级附加 Header：{"key":"value",...} JSON */
     if (ep != NULL && ep->extra_headers_json.data != NULL &&
         ep->extra_headers_json.len > 0) {
         yyjson_doc *doc = yyjson_read(ep->extra_headers_json.data,
@@ -222,33 +283,35 @@ static struct curl_slist *build_headers(const cm_http_request_t *req,
         if (doc != NULL && yyjson_is_obj(yyjson_doc_get_root(doc))) {
             yyjson_obj_iter iter;
             yyjson_val *key;
-            bool iter_ok = yyjson_obj_iter_init(yyjson_doc_get_root(doc), &iter);
-            (void)iter_ok;
-            while ((key = yyjson_obj_iter_next(&iter)) != NULL) {
-                yyjson_val *item = yyjson_obj_iter_get_val(key);
-                const char *kstr = yyjson_get_str(key);
-                if (kstr == NULL || kstr[0] == '\0') continue;
-                char *printed = NULL;
-                const char *vstr;
-                if (yyjson_is_str(item)) {
-                    vstr = yyjson_get_str(item);
-                } else {
-                    printed = yyjson_val_write(item, 0, NULL);
-                    vstr = printed;
-                }
-                if (vstr != NULL) {
-                    size_t klen = strlen(kstr);
-                    char *line2 = malloc(klen + 2 + strlen(vstr) + 1);
-                    if (line2 != NULL) {
-                        memcpy(line2, kstr, klen);
-                        line2[klen] = ':';
-                        line2[klen + 1] = ' ';
-                        memcpy(line2 + klen + 2, vstr, strlen(vstr));
-                        line2[klen + 2 + strlen(vstr)] = '\0';
-                        list = curl_slist_append(list, line2);
+            if (yyjson_obj_iter_init(yyjson_doc_get_root(doc), &iter)) {
+                while ((key = yyjson_obj_iter_next(&iter)) != NULL) {
+                    yyjson_val *item = yyjson_obj_iter_get_val(key);
+                    const char *kstr = yyjson_get_str(key);
+                    if (kstr == NULL || kstr[0] == '\0') continue;
+                    char *printed = NULL;
+                    const char *vstr;
+                    if (yyjson_is_str(item)) {
+                        vstr = yyjson_get_str(item);
+                    } else {
+                        printed = yyjson_val_write(item, 0, NULL);
+                        vstr = printed;
                     }
+                    if (vstr != NULL) {
+                        size_t klen = strlen(kstr);
+                        size_t vlen = strlen(vstr);
+                        char *line2 = malloc(klen + 2 + vlen + 1);
+                        if (line2 != NULL) {
+                            memcpy(line2, kstr, klen);
+                            line2[klen] = ':';
+                            line2[klen + 1] = ' ';
+                            memcpy(line2 + klen + 2, vstr, vlen);
+                            line2[klen + 2 + vlen] = '\0';
+                            list = curl_slist_append(list, line2);
+                            free(line2);
+                        }
+                    }
+                    free(printed);
                 }
-                free(printed);
             }
         }
         yyjson_doc_free(doc);
@@ -256,13 +319,13 @@ static struct curl_slist *build_headers(const cm_http_request_t *req,
     return list;
 }
 
-/* 从已捕获的响应 header 解析 Retry-After（ms）；仅支持整数秒形式，
- * HTTP-date 形式不支持（返回 0） */
-static int64_t parse_retry_after_ms(const cm_http_response_t *resp) {
+int64_t cm_transport_parse_retry_after_ms(const cm_http_response_t *resp) {
+    if (resp == NULL || resp->headers == NULL) return 0;
     const char *name = "retry-after";
     size_t name_len = strlen(name);
     for (size_t i = 0; i < resp->header_count; i++) {
         const char *line = resp->headers[i];
+        if (line == NULL) continue;
         const char *colon = strchr(line, ':');
         if (colon == NULL || (size_t)(colon - line) != name_len) continue;
         bool match = true;
@@ -284,8 +347,7 @@ static int64_t parse_retry_after_ms(const cm_http_response_t *resp) {
     return 0;
 }
 
-/* 把 CURLcode 映射为统一状态码；request_sent 用于区分发送前/发送后失败 */
-static cm_status_t map_curl_error(CURLcode rc, bool *sent) {
+cm_status_t cm_transport_map_curl_error(CURLcode rc, bool *sent) {
     switch (rc) {
         case CURLE_OK: return CM_OK;
         case CURLE_COULDNT_RESOLVE_HOST:
@@ -343,26 +405,18 @@ cm_status_t cm_transport_perform(
     CURL *h = cm_curl_pool_borrow(p, error);
     if (h == NULL) return error ? error->code : CM_ERR_NO_MEMORY;
 
-    /* 响应缓冲归到池所用分配器，保证 result_free 能正确回收 */
     out->allocator = cm_curl_pool_allocator(p);
     const cm_allocator_t *a = out->allocator ? out->allocator : cm_default_allocator();
 
     xfer_ctx_t ctx = {0};
+    ctx.handle = h;
     ctx.max_bytes = max_response_bytes ? max_response_bytes : CM_DEFAULT_MAX_RESPONSE;
     ctx.cancel = cancel_token;
     ctx.allocator = a;
 
-    struct curl_slist *headers = build_headers(req, endpoint);
+    struct curl_slist *headers = cm_transport_build_headers(req, endpoint);
 
-    curl_easy_setopt(h, CURLOPT_URL, req->url);
-    curl_easy_setopt(h, CURLOPT_HTTPHEADER, headers);
-    if (strcmp(req->method, "POST") == 0) {
-        curl_easy_setopt(h, CURLOPT_POST, 1L);
-        curl_easy_setopt(h, CURLOPT_POSTFIELDS, req->body);
-        curl_easy_setopt(h, CURLOPT_POSTFIELDSIZE, (long)req->body_len);
-    } else {
-        curl_easy_setopt(h, CURLOPT_CUSTOMREQUEST, req->method);
-    }
+    setup_request_method_and_url(h, req, headers);
     curl_easy_setopt(h, CURLOPT_WRITEFUNCTION, write_cb);
     curl_easy_setopt(h, CURLOPT_WRITEDATA, &ctx);
     curl_easy_setopt(h, CURLOPT_HEADERFUNCTION, header_cb);
@@ -370,31 +424,27 @@ cm_status_t cm_transport_perform(
     apply_common_opts(h, endpoint, &ctx, false);
 
     CURLcode rc = curl_easy_perform(h);
-    /* 请求是否已发出：TCP 已建立（CONNECT_TIME > 0）即视为可能已发出；
-     * 连接/解析/TLS 阶段失败统一视为未发出（map_curl_error 可按 code 再修正） */
     double connect_time = -1;
     curl_easy_getinfo(h, CURLINFO_CONNECT_TIME, &connect_time);
     out->request_sent = connect_time > 0;
     curl_easy_getinfo(h, CURLINFO_RESPONSE_CODE, &out->http_status);
 
-    /* 回调捕获的响应 header 移交 result（result 拥有） */
     out->resp.headers = ctx.resp_hdrs;
     out->resp.header_count = ctx.resp_hdr_count;
     ctx.resp_hdrs = NULL;
-    out->retry_after_ms = parse_retry_after_ms(&out->resp);
+    out->retry_after_ms = cm_transport_parse_retry_after_ms(&out->resp);
 
     cm_status_t status;
     if (ctx.aborted && cancel_token && cm_cancel_token_is_cancelled(cancel_token)) {
         status = CM_ERR_CANCELLED;
     } else if (ctx.aborted_by_size) {
-        /* 超限/OOM 中止传输（非取消）：响应体超过 max_response_bytes */
         status = CM_ERR_INTERNAL;
         if (error != NULL) {
             error->code = status;
             cm_error_set_message(error, "response body exceeded max_response_bytes");
         }
     } else if (rc != CURLE_OK) {
-        status = map_curl_error(rc, &out->request_sent);
+        status = cm_transport_map_curl_error(rc, &out->request_sent);
         if (error != NULL) {
             error->code = status;
             cm_error_set_message(error, curl_easy_strerror(rc));
@@ -454,41 +504,43 @@ cm_status_t cm_transport_perform_stream(
     const cm_endpoint_config_t *endpoint,
     cm_cancel_token_t *cancel_token,
     size_t max_total_bytes,
-    cm_sse_parser_t *parser,
+    cm_stream_framer_t *framer,
     cm_sse_callback_fn sse_cb,
     void *sse_userdata,
     long *out_http_status,
     bool *out_request_sent,
+    cm_transport_result_t *out_err_resp,
     cm_error_t *error)
 {
+    if (out_err_resp != NULL) memset(out_err_resp, 0, sizeof(*out_err_resp));
+
     cm_curl_pool_t *p = (cm_curl_pool_t *)pool;
     CURL *h = cm_curl_pool_borrow(p, error);
     if (h == NULL) return error ? error->code : CM_ERR_NO_MEMORY;
 
     const cm_allocator_t *a = cm_curl_pool_allocator(p);
+    const cm_allocator_t *fa = a ? a : cm_default_allocator();
 
     xfer_ctx_t ctx = {0};
+    ctx.handle = h;
     ctx.max_bytes = max_total_bytes ? max_total_bytes : CM_DEFAULT_MAX_STREAM;
     ctx.cancel = cancel_token;
-    ctx.parser = parser;
+    ctx.framer = framer;
     ctx.sse_cb = sse_cb;
     ctx.sse_userdata = sse_userdata;
-    ctx.allocator = a ? a : cm_default_allocator();
+    ctx.allocator = fa;
 
-    struct curl_slist *headers = build_headers(req, endpoint);
+    struct curl_slist *headers = cm_transport_build_headers(req, endpoint);
 
-    curl_easy_setopt(h, CURLOPT_URL, req->url);
-    curl_easy_setopt(h, CURLOPT_HTTPHEADER, headers);
-    curl_easy_setopt(h, CURLOPT_POST, 1L);
-    curl_easy_setopt(h, CURLOPT_POSTFIELDS, req->body);
-    curl_easy_setopt(h, CURLOPT_POSTFIELDSIZE, (long)req->body_len);
+    setup_request_method_and_url(h, req, headers);
     curl_easy_setopt(h, CURLOPT_WRITEFUNCTION, write_stream_cb);
     curl_easy_setopt(h, CURLOPT_WRITEDATA, &ctx);
+    curl_easy_setopt(h, CURLOPT_HEADERFUNCTION, header_cb);
+    curl_easy_setopt(h, CURLOPT_HEADERDATA, &ctx);
     /* 流式不设总超时，使用空闲超时 */
     apply_common_opts(h, endpoint, &ctx, true);
 
     CURLcode rc = curl_easy_perform(h);
-    /* 请求是否已发出：TCP 已建立即视为可能已发出 */
     double connect_time = -1;
     curl_easy_getinfo(h, CURLINFO_CONNECT_TIME, &connect_time);
     bool sent = connect_time > 0;
@@ -507,7 +559,7 @@ cm_status_t cm_transport_perform_stream(
             cm_error_set_message(error, "stream exceeded max total bytes");
         }
     } else if (rc != CURLE_OK) {
-        status = map_curl_error(rc, &sent);
+        status = cm_transport_map_curl_error(rc, &sent);
         if (out_request_sent) *out_request_sent = sent;
         if (error != NULL) {
             error->code = status;
@@ -524,13 +576,33 @@ cm_status_t cm_transport_perform_stream(
         }
     } else {
         status = CM_OK;
-        /* 流 EOF：冲刷 parser 中未闭合事件 */
-        cm_sse_parser_flush(parser, sse_cb, sse_userdata);
+        /* 流 EOF：冲刷 framer 中未闭合事件 */
+        cm_status_t frc = cm_stream_framer_flush(framer, sse_cb, sse_userdata);
+        if (frc != CM_OK) status = frc;
+    }
+
+    if (out_err_resp != NULL && http_status >= 400) {
+        out_err_resp->allocator = fa;
+        out_err_resp->http_status = http_status;
+        out_err_resp->request_sent = sent;
+        out_err_resp->body_buf = ctx.buf;
+        out_err_resp->body_cap = ctx.cap;
+        out_err_resp->resp.http_status = http_status;
+        out_err_resp->resp.body = ctx.buf;
+        out_err_resp->resp.body_len = ctx.len;
+        out_err_resp->resp.headers = ctx.resp_hdrs;
+        out_err_resp->resp.header_count = ctx.resp_hdr_count;
+        out_err_resp->retry_after_ms = cm_transport_parse_retry_after_ms(&out_err_resp->resp);
+        ctx.buf = NULL;
+        ctx.resp_hdrs = NULL;
+        ctx.resp_hdr_count = 0;
+    } else {
+        xfer_clear_headers(&ctx);
+        fa->free_fn(fa->ctx, ctx.resp_hdrs);
+        fa->free_fn(fa->ctx, ctx.buf);
     }
 
     curl_slist_free_all(headers);
-    const cm_allocator_t *fa = ctx.allocator;
-    fa->free_fn(fa->ctx, ctx.buf);
     fa->free_fn(fa->ctx, ctx.ca_path_dup);
     fa->free_fn(fa->ctx, ctx.proxy_dup);
     cm_curl_pool_return(p, h);

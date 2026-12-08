@@ -57,8 +57,27 @@ find_package(yyjson REQUIRED CONFIG)
 find_package(Threads REQUIRED)
 
 if(CMODEL_WITH_LIBUV)
-    find_package(LibUV REQUIRED)
+    find_package(LibUV QUIET)
+    if(NOT TARGET LibUV::LibUV)
+        find_package(PkgConfig QUIET)
+        if(PkgConfig_FOUND)
+            pkg_check_modules(LIBUV QUIET IMPORTED_TARGET libuv)
+        endif()
+        if(TARGET PkgConfig::LIBUV)
+            add_library(LibUV::LibUV ALIAS PkgConfig::LIBUV)
+        else()
+            find_path(LIBUV_INCLUDE_DIR NAMES uv.h REQUIRED)
+            find_library(LIBUV_LIBRARY NAMES uv libuv REQUIRED)
+            add_library(LibUV::LibUV UNKNOWN IMPORTED)
+            set_target_properties(LibUV::LibUV PROPERTIES
+                IMPORTED_LOCATION "${LIBUV_LIBRARY}"
+                INTERFACE_INCLUDE_DIRECTORIES "${LIBUV_INCLUDE_DIR}"
+            )
+        endif()
+    endif()
 endif()
+
+set(CMOD_HAVE_LIBUV ${CMODEL_WITH_LIBUV})
 
 include(GNUInstallDirs)
 
@@ -86,11 +105,25 @@ set(CMODEL_SOURCES
     src/transport/cm_transport.c
     src/transport/cm_curl_pool.c
     src/stream/cm_sse_parser.c
+    src/stream/cm_stream_framer.c
     src/provider/cm_adapter.c
+    src/providers/common/cm_provider_common.c
 )
 
 if(CMODEL_BUILD_OPENAI)
     list(APPEND CMODEL_SOURCES src/providers/openai_chat/cm_openai_chat.c)
+endif()
+if(CMODEL_BUILD_ANTHROPIC)
+    list(APPEND CMODEL_SOURCES src/providers/anthropic/cm_anthropic.c)
+endif()
+if(CMODEL_BUILD_GEMINI)
+    list(APPEND CMODEL_SOURCES src/providers/gemini/cm_gemini.c)
+endif()
+if(CMODEL_BUILD_DASHSCOPE)
+    list(APPEND CMODEL_SOURCES src/providers/dashscope/cm_dashscope.c)
+endif()
+if(CMODEL_BUILD_OLLAMA)
+    list(APPEND CMODEL_SOURCES src/providers/ollama/cm_ollama.c)
 endif()
 
 if(CMODEL_BUILD_SHARED)
@@ -112,29 +145,35 @@ foreach(tgt cmodel cmodel_static)
             $<INSTALL_INTERFACE:include/cmodel>
         )
         target_include_directories(${tgt} PRIVATE
-            src/core src/error src/utils src/transport src/stream src/provider
+            src/core src/error src/utils src/transport src/stream src/provider src/providers/common
         )
         target_link_libraries(${tgt} PUBLIC CURL::libcurl yyjson::yyjson Threads::Threads)
         if(CMODEL_BUILD_OPENAI)
             target_compile_definitions(${tgt} PRIVATE CMODEL_HAVE_OPENAI_CHAT=1)
             target_include_directories(${tgt} PRIVATE src/providers/openai_chat)
         endif()
+        if(CMODEL_BUILD_ANTHROPIC)
+            target_compile_definitions(${tgt} PRIVATE CMODEL_HAVE_ANTHROPIC=1)
+            target_include_directories(${tgt} PRIVATE src/providers/anthropic)
+        endif()
+        if(CMODEL_BUILD_GEMINI)
+            target_compile_definitions(${tgt} PRIVATE CMODEL_HAVE_GEMINI=1)
+            target_include_directories(${tgt} PRIVATE src/providers/gemini)
+        endif()
+        if(CMODEL_BUILD_DASHSCOPE)
+            target_compile_definitions(${tgt} PRIVATE CMODEL_HAVE_DASHSCOPE=1)
+            target_include_directories(${tgt} PRIVATE src/providers/dashscope)
+        endif()
+        if(CMODEL_BUILD_OLLAMA)
+            target_compile_definitions(${tgt} PRIVATE CMODEL_HAVE_OLLAMA=1)
+            target_include_directories(${tgt} PRIVATE src/providers/ollama)
+        endif()
         if(CMODEL_WITH_LIBUV)
-            target_compile_definitions(${tgt} PRIVATE CMODEL_HAVE_LIBUV=1)
+            target_compile_definitions(${tgt} PRIVATE CMODEL_HAVE_LIBUV=1 CMOD_HAVE_LIBUV=1)
             target_link_libraries(${tgt} PUBLIC LibUV::LibUV)
         endif()
     endif()
 endforeach()
-
-# libuv 适配模块（可选独立目标）
-if(CMODEL_WITH_LIBUV)
-    add_library(cmodel_uv STATIC adapters/libuv/cm_uv.c)
-    target_include_directories(cmodel_uv PUBLIC
-        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include/cmodel>)
-    target_link_libraries(cmodel_uv PUBLIC cmodel_static LibUV::LibUV)
-endif()
-
-# ==================== 测试与示例 ====================
 
 # 测试/示例默认链接目标：优先 shared，关闭 shared 时回退 static；
 # 两者都关时不构建测试与示例
@@ -142,6 +181,18 @@ if(CMODEL_BUILD_SHARED)
     set(CMODEL_LIB_TARGET cmodel)
 elseif(CMODEL_BUILD_STATIC)
     set(CMODEL_LIB_TARGET cmodel_static)
+endif()
+
+# libuv 适配模块（可选独立目标）
+if(CMODEL_WITH_LIBUV AND CMODEL_LIB_TARGET)
+    add_library(cmodel_uv STATIC adapters/libuv/cm_uv.c)
+    target_include_directories(cmodel_uv PUBLIC
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include/cmodel>
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_BINARY_DIR}/include/cmodel>
+    )
+    target_include_directories(cmodel_uv PRIVATE src/core src/transport src/error src/provider src/stream)
+    target_compile_definitions(cmodel_uv PRIVATE CMODEL_HAVE_LIBUV=1 CMOD_HAVE_LIBUV=1)
+    target_link_libraries(cmodel_uv PUBLIC ${CMODEL_LIB_TARGET} LibUV::LibUV)
 endif()
 
 if(CMODEL_BUILD_TESTS AND CMODEL_LIB_TARGET)

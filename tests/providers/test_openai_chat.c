@@ -1,0 +1,249 @@
+#include "cmodel.h"
+#include "cm_adapter.h"
+#include "cm_error_internal.h"
+#include <yyjson.h>
+#include <stdio.h>
+#include <string.h>
+#include <stdlib.h>
+
+#define POISON_MAGIC 0xDEADBEEF87654321ULL
+
+typedef struct {
+    uint64_t magic;
+} p_hdr_t;
+
+typedef struct {
+    size_t live;
+} p_ctx_t;
+
+static void *p_malloc(void *ctx, size_t size) {
+    p_ctx_t *c = (p_ctx_t *)ctx;
+    p_hdr_t *h = (p_hdr_t *)malloc(sizeof(p_hdr_t) + (size ? size : 1));
+    if (!h) return NULL;
+    h->magic = POISON_MAGIC;
+    c->live++;
+    return (void *)(h + 1);
+}
+
+static void *p_realloc(void *ctx, void *ptr, size_t size) {
+    if (!ptr) return p_malloc(ctx, size);
+    p_hdr_t *old = ((p_hdr_t *)ptr) - 1;
+    if (old->magic != POISON_MAGIC) abort();
+    p_hdr_t *nh = (p_hdr_t *)realloc(old, sizeof(p_hdr_t) + (size ? size : 1));
+    return nh ? (void *)(nh + 1) : NULL;
+}
+
+static void p_free(void *ctx, void *ptr) {
+    if (!ptr) return;
+    p_ctx_t *c = (p_ctx_t *)ctx;
+    p_hdr_t *h = ((p_hdr_t *)ptr) - 1;
+    if (h->magic != POISON_MAGIC) {
+        fprintf(stderr, "POISON VIOLATION in OpenAI test!\n");
+        abort();
+    }
+    h->magic = 0;
+    c->live--;
+    free(h);
+}
+
+static int test_openai_encode_fixes(void) {
+    p_ctx_t pctx = {0};
+    cm_allocator_t alloc = { &pctx, p_malloc, p_realloc, p_free };
+    const cm_protocol_adapter_vtable_t *v = cm_adapter_lookup(CM_PROTOCOL_OPENAI_CHAT);
+    if (!v || v->abi_version != 3) return 1;
+
+    /* 故意构造非 NUL 结尾的视图切片（末尾带 "GARBAGE"） */
+    const char *raw_model = "gpt-4o-miniGARBAGE";
+    const char *raw_text = "helloGARBAGE";
+    const char *raw_img = "https://img.test/a.pngGARBAGE";
+    const char *raw_tool = "get_weatherGARBAGE";
+
+    cm_content_part_t parts[2];
+    cm_content_part_init(&parts[0], CM_PART_TEXT);
+    parts[0].as.text = (cm_str_view_t){ .data = raw_text, .len = 5 };
+    cm_content_part_init(&parts[1], CM_PART_IMAGE_URL);
+    parts[1].as.media_url.url = (cm_str_view_t){ .data = raw_img, .len = 22 };
+    parts[1].as.media_url.detail = CM_STR_LIT("high");
+
+    cm_message_t msg;
+    cm_message_init(&msg, CM_ROLE_USER);
+    msg.parts = parts;
+    msg.part_count = 2;
+
+    cm_tool_t tool;
+    cm_tool_init(&tool);
+    tool.name = (cm_str_view_t){ .data = raw_tool, .len = 11 };
+    tool.parameters_json_schema = CM_STR_LIT("{\"type\":\"object\"}");
+
+    cm_str_view_t stops[1] = { CM_STR_LIT("END") };
+
+    cm_chat_request_t req;
+    cm_chat_request_init(&req);
+    req.messages = &msg;
+    req.message_count = 1;
+    req.tools = &tool;
+    req.tool_count = 1;
+    req.tool_choice.type = CM_TOOL_CHOICE_NAMED;
+    req.tool_choice.function_name = (cm_str_view_t){ .data = raw_tool, .len = 11 };
+    req.options.stop_sequences = stops;
+    req.options.stop_sequence_count = 1;
+    req.provider_options_json = CM_STR_LIT("{\"openai\":{\"user\":\"u1\"}}");
+
+    cm_operation_t op = {
+        .op_type = CM_OP_CHAT,
+        .chat_request = &req,
+        .base_url = CM_STR_LIT("https://api.openai.com/v1/"),
+        .remote_model = (cm_str_view_t){ .data = raw_model, .len = 11 },
+        .stream = false,
+        .allocator = &alloc,
+    };
+    cm_credential_t cred = { .raw_secret = "sk-test-1234", .raw_secret_len = 12 };
+
+    cm_http_request_t http_req;
+    cm_error_t err;
+    cm_error_init(&err, &alloc);
+    if (v->encode_request(NULL, &op, &cred, &http_req, &err) != CM_OK) return 1;
+
+    /* 校验 URL 去重斜杠与完整 Bearer 前缀 */
+    int ok = strcmp(http_req.url, "https://api.openai.com/v1/chat/completions") == 0 &&
+             http_req.header_count == 2 &&
+             strcmp(http_req.headers[1], "Authorization: Bearer sk-test-1234") == 0;
+
+    yyjson_doc *doc = yyjson_read(http_req.body, http_req.body_len, 0);
+    ok = ok && doc != NULL;
+    if (doc) {
+        yyjson_val *root = yyjson_doc_get_root(doc);
+        ok = ok && strcmp(yyjson_get_str(yyjson_obj_get(root, "model")), "gpt-4o-mini") == 0;
+        ok = ok && strcmp(yyjson_get_str(yyjson_obj_get(root, "user")), "u1") == 0;
+        yyjson_val *m0 = yyjson_arr_get(yyjson_obj_get(root, "messages"), 0);
+        yyjson_val *c0 = yyjson_arr_get(yyjson_obj_get(m0, "content"), 0);
+        yyjson_val *c1 = yyjson_arr_get(yyjson_obj_get(m0, "content"), 1);
+        ok = ok && strcmp(yyjson_get_str(yyjson_obj_get(c0, "type")), "text") == 0;
+        ok = ok && strcmp(yyjson_get_str(yyjson_obj_get(c0, "text")), "hello") == 0;
+        ok = ok && strcmp(yyjson_get_str(yyjson_obj_get(c1, "type")), "image_url") == 0;
+        yyjson_val *iu = yyjson_obj_get(c1, "image_url");
+        ok = ok && strcmp(yyjson_get_str(yyjson_obj_get(iu, "url")), "https://img.test/a.png") == 0;
+        ok = ok && strcmp(yyjson_get_str(yyjson_obj_get(iu, "detail")), "high") == 0;
+        yyjson_val *tc = yyjson_obj_get(root, "tool_choice");
+        ok = ok && strcmp(yyjson_get_str(yyjson_obj_get(yyjson_obj_get(tc, "function"), "name")), "get_weather") == 0;
+        yyjson_doc_free(doc);
+    }
+
+    v->free_http_request(NULL, &http_req);
+    cm_error_cleanup(&err);
+    return (ok && pctx.live == 0) ? 0 : 1;
+}
+
+static int test_openai_decode_and_error(void) {
+    p_ctx_t pctx = {0};
+    cm_allocator_t alloc = { &pctx, p_malloc, p_realloc, p_free };
+    const cm_protocol_adapter_vtable_t *v = cm_adapter_lookup(CM_PROTOCOL_OPENAI_CHAT);
+
+    const char *body =
+        "{\"id\":\"chatcmpl-1\",\"choices\":[{\"finish_reason\":\"tool_calls\","
+        "\"message\":{\"content\":\"hi\",\"reasoning_content\":\"step1\","
+        "\"tool_calls\":[{\"id\":\"call_1\",\"type\":\"function\","
+        "\"function\":{\"name\":\"fn\",\"arguments\":\"{\\\"x\\\":1}\"}}]}}],"
+        "\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5,\"total_tokens\":15,"
+        "\"prompt_tokens_details\":{\"cached_tokens\":4},"
+        "\"completion_tokens_details\":{\"reasoning_tokens\":2}}}";
+
+    cm_http_response_t resp = { .http_status = 200, .body = body, .body_len = strlen(body) };
+    cm_result_t res = {0};
+    cm_error_t err;
+    cm_error_init(&err, &alloc);
+    if (v->decode_response(NULL, &resp, &res, &alloc, &err) != CM_OK) return 1;
+
+    int ok = strcmp(res.request_id.data, "chatcmpl-1") == 0 &&
+             strcmp(res.message_text.data, "hi") == 0 &&
+             strcmp(res.thinking_text.data, "step1") == 0 &&
+             res.finish_reason == CM_FINISH_TOOL_CALL &&
+             res.usage.cached_tokens == 4 &&
+             res.usage.reasoning_tokens == 2 &&
+             res.tool_call_count == 1 &&
+             strcmp(res.tool_calls[0].name.data, "fn") == 0;
+    cm_result_free(&res);
+
+    /* 错误解析测试 */
+    char *hdrs[1] = { (char *)"X-Request-Id: req_999" };
+    const char *ebody = "{\"error\":{\"message\":\"too many\",\"code\":\"rate_limit_exceeded\"}}";
+    cm_http_response_t eresp = {
+        .http_status = 429, .headers = hdrs, .header_count = 1,
+        .body = ebody, .body_len = strlen(ebody)
+    };
+    cm_error_reset(&err);
+    cm_status_t erc = v->decode_error(NULL, &eresp, &err);
+    ok = ok && erc == CM_ERR_RATE_LIMIT &&
+         strcmp(err.provider_code.data, "rate_limit_exceeded") == 0 &&
+         strcmp(err.message.data, "too many") == 0 &&
+         strcmp(err.request_id.data, "req_999") == 0;
+
+    cm_error_cleanup(&err);
+    return (ok && pctx.live == 0) ? 0 : 1;
+}
+
+typedef struct {
+    char text[64];
+    char thinking[64];
+    char tool_name[32];
+    char tool_args[64];
+    bool got_ready;
+    bool got_finish;
+    bool got_usage;
+} stream_acc_t;
+
+static cm_stream_action_t on_ev(const cm_event_t *ev, void *ud) {
+    stream_acc_t *a = (stream_acc_t *)ud;
+    if (ev->type == CM_EVENT_TEXT_DELTA) strncat(a->text, ev->as.text.data, ev->as.text.len);
+    if (ev->type == CM_EVENT_THINKING_DELTA) strncat(a->thinking, ev->as.text.data, ev->as.text.len);
+    if (ev->type == CM_EVENT_TOOL_CALL_READY) {
+        a->got_ready = true;
+        snprintf(a->tool_name, sizeof(a->tool_name), "%.*s",
+                 (int)ev->as.tool_call.name.len, ev->as.tool_call.name.data);
+        snprintf(a->tool_args, sizeof(a->tool_args), "%.*s",
+                 (int)ev->as.tool_call.arguments_json.len, ev->as.tool_call.arguments_json.data);
+    }
+    if (ev->type == CM_EVENT_USAGE) a->got_usage = true;
+    if (ev->type == CM_EVENT_FINISH) a->got_finish = true;
+    return CM_STREAM_CONTINUE;
+}
+
+static int test_openai_stream_events(void) {
+    p_ctx_t pctx = {0};
+    cm_allocator_t alloc = { &pctx, p_malloc, p_realloc, p_free };
+    const cm_protocol_adapter_vtable_t *v = cm_adapter_lookup(CM_PROTOCOL_OPENAI_CHAT);
+
+    void *st = NULL;
+    if (v->stream_state_create(NULL, &alloc, &st, NULL) != CM_OK) return 1;
+    stream_acc_t acc = {0};
+
+    const char *chunks[] = {
+        "{\"id\":\"c1\",\"choices\":[{\"delta\":{\"reasoning_content\":\"hmm\"}}]}",
+        "{\"id\":\"c1\",\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}",
+        "{\"id\":\"c1\",\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"id1\",\"function\":{\"name\":\"calc\",\"arguments\":\"{\"}}]}}]}",
+        "{\"id\":\"c1\",\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"a\\\":1}\"}}]},\"finish_reason\":\"tool_calls\"}]}",
+        "{\"id\":\"c1\",\"choices\":[],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":4,\"total_tokens\":7}}",
+        "[DONE]"
+    };
+    for (size_t i = 0; i < sizeof(chunks) / sizeof(chunks[0]); i++) {
+        cm_sse_event_t sse = { .data = (char *)chunks[i] };
+        if (v->decode_stream_event(NULL, st, &sse, on_ev, &acc, NULL) != CM_OK) return 1;
+    }
+    v->stream_state_finish(NULL, st, on_ev, &acc, NULL);
+    v->stream_state_destroy(NULL, st);
+
+    int ok = strcmp(acc.thinking, "hmm") == 0 &&
+             strcmp(acc.text, "ok") == 0 &&
+             acc.got_ready && acc.got_finish && acc.got_usage &&
+             strcmp(acc.tool_name, "calc") == 0 &&
+             strcmp(acc.tool_args, "{\"a\":1}") == 0;
+    return (ok && pctx.live == 0) ? 0 : 1;
+}
+
+int main(void) {
+    if (test_openai_encode_fixes() != 0) { fprintf(stderr, "openai_encode failed\n"); return 1; }
+    if (test_openai_decode_and_error() != 0) { fprintf(stderr, "openai_decode failed\n"); return 1; }
+    if (test_openai_stream_events() != 0) { fprintf(stderr, "openai_stream failed\n"); return 1; }
+    printf("test_openai_chat: all checks passed\n");
+    return 0;
+}

@@ -8,19 +8,20 @@
 #include "cm_transport.h"
 #include "cm_curl_pool.h"
 #include "cm_credential.h"
-#include "cm_sse_parser.h"
+#include "cm_stream_framer.h"
 #include <string.h>
 #include <stdlib.h>
 #include <stdio.h>
 #include <time.h>
 
-/* ========================================================================
- * 内部数据结构（不对外暴露）
- * ======================================================================== */
-
 #define CM_MAX_ENDPOINTS 64
 #define CM_MAX_MODELS 256
 #define CM_SECRET_BUF_CAP 1024
+
+typedef struct cm_client_str_node {
+    struct cm_client_str_node *next;
+    char data[];
+} cm_client_str_node_t;
 
 typedef struct {
     cm_endpoint_config_t config;
@@ -41,13 +42,33 @@ struct cm_client {
     cm_model_entry_t models[CM_MAX_MODELS];
     size_t model_count;
 
+    cm_client_str_node_t *owned_strs;
+
     bool started;
     cm_curl_pool_t *pool;
 };
 
-/* ========================================================================
- * 查找辅助
- * ======================================================================== */
+static const cm_allocator_t *client_resolve_alloc(const cm_allocator_t *a) {
+    return (a != NULL && a->malloc_fn != NULL &&
+            a->realloc_fn != NULL && a->free_fn != NULL)
+        ? a : cm_default_allocator();
+}
+
+static bool client_dup_view(cm_client_t *c, cm_str_view_t *dst, cm_str_view_t src) {
+    if (src.data == NULL || src.len == 0) {
+        *dst = (cm_str_view_t){ .data = src.data ? "" : NULL, .len = 0 };
+        return true;
+    }
+    cm_client_str_node_t *node = c->allocator->malloc_fn(
+        c->allocator->ctx, sizeof(cm_client_str_node_t) + src.len + 1);
+    if (node == NULL) return false;
+    memcpy(node->data, src.data, src.len);
+    node->data[src.len] = '\0';
+    node->next = c->owned_strs;
+    c->owned_strs = node;
+    *dst = (cm_str_view_t){ .data = node->data, .len = src.len };
+    return true;
+}
 
 static const cm_model_entry_t *find_model(cm_client_t *c, cm_str_view_t id) {
     for (size_t i = 0; i < c->model_count; i++) {
@@ -66,6 +87,7 @@ static const cm_endpoint_entry_t *find_endpoint(cm_client_t *c, cm_str_view_t id
 }
 
 static void msleep(int64_t ms) {
+    if (ms <= 0) return;
     struct timespec ts = { .tv_sec = ms / 1000,
                            .tv_nsec = (long)(ms % 1000) * 1000000L };
     nanosleep(&ts, NULL);
@@ -80,9 +102,7 @@ cm_client_t *cm_client_create(
     cm_error_t *error)
 {
     const cm_allocator_t *allocator =
-        (config != NULL && config->allocator.malloc_fn != NULL)
-            ? &config->allocator
-            : cm_default_allocator();
+        client_resolve_alloc(config != NULL ? &config->allocator : NULL);
 
     cm_client_t *client = allocator->malloc_fn(
         allocator->ctx, sizeof(cm_client_t));
@@ -144,9 +164,22 @@ cm_status_t cm_client_add_endpoint(
         }
         return CM_ERR_NO_MEMORY;
     }
+    cm_endpoint_config_t copy = *config;
+    if (!client_dup_view(client, &copy.id, config->id) ||
+        !client_dup_view(client, &copy.base_url, config->base_url) ||
+        !client_dup_view(client, &copy.ca_bundle_path, config->ca_bundle_path) ||
+        !client_dup_view(client, &copy.proxy_url, config->proxy_url) ||
+        !client_dup_view(client, &copy.extra_headers_json, config->extra_headers_json)) {
+        if (error != NULL) {
+            error->code = CM_ERR_NO_MEMORY;
+            cm_error_set_message(error, "failed to copy endpoint config strings");
+        }
+        return CM_ERR_NO_MEMORY;
+    }
+
     cm_endpoint_entry_t *entry = &client->endpoints[client->endpoint_count++];
     entry->occupied = true;
-    entry->config = *config;
+    entry->config = copy;
     if (error != NULL) error->code = CM_OK;
     return CM_OK;
 }
@@ -202,9 +235,21 @@ cm_status_t cm_client_add_model(
         }
         return CM_ERR_NO_MEMORY;
     }
+    cm_model_config_t copy = *config;
+    if (!client_dup_view(client, &copy.id, config->id) ||
+        !client_dup_view(client, &copy.endpoint_id, config->endpoint_id) ||
+        !client_dup_view(client, &copy.remote_model, config->remote_model) ||
+        !client_dup_view(client, &copy.provider_options_json, config->provider_options_json)) {
+        if (error != NULL) {
+            error->code = CM_ERR_NO_MEMORY;
+            cm_error_set_message(error, "failed to copy model config strings");
+        }
+        return CM_ERR_NO_MEMORY;
+    }
+
     cm_model_entry_t *entry = &client->models[client->model_count++];
     entry->occupied = true;
-    entry->config = *config;
+    entry->config = copy;
     if (error != NULL) error->code = CM_OK;
     return CM_OK;
 }
@@ -237,11 +282,13 @@ void cm_client_destroy(cm_client_t *client) {
     if (client == NULL) return;
     const cm_allocator_t *allocator = client->allocator;
     if (client->pool != NULL) cm_curl_pool_destroy(client->pool);
-    if (allocator != NULL && allocator->free_fn != NULL) {
-        allocator->free_fn(allocator->ctx, client);
-    } else {
-        free(client);
+    cm_client_str_node_t *s = client->owned_strs;
+    while (s != NULL) {
+        cm_client_str_node_t *next = s->next;
+        allocator->free_fn(allocator->ctx, s);
+        s = next;
     }
+    allocator->free_fn(allocator->ctx, client);
 }
 
 /* ========================================================================
@@ -254,9 +301,9 @@ typedef struct {
     const cm_protocol_adapter_vtable_t *adapter;
 } cm_resolved_t;
 
-static cm_status_t resolve_request(
+static cm_status_t resolve_by_model_id(
     cm_client_t *client,
-    const cm_chat_request_t *request,
+    cm_str_view_t model_id,
     cm_capability_bits_t required_caps,
     cm_resolved_t *out,
     cm_error_t *error)
@@ -268,15 +315,15 @@ static cm_status_t resolve_request(
         }
         return CM_ERR_INVALID_ARGUMENT;
     }
-    if (request == NULL || request->model_id.data == NULL) {
+    if (model_id.data == NULL || model_id.len == 0) {
         if (error != NULL) {
             error->code = CM_ERR_INVALID_ARGUMENT;
-            cm_error_set_message(error, "request or model_id is NULL");
+            cm_error_set_message(error, "model_id is NULL or empty");
         }
         return CM_ERR_INVALID_ARGUMENT;
     }
 
-    out->model = find_model(client, request->model_id);
+    out->model = find_model(client, model_id);
     if (out->model == NULL) {
         if (error != NULL) {
             error->code = CM_ERR_INVALID_ARGUMENT;
@@ -312,18 +359,56 @@ static cm_status_t resolve_request(
     return CM_OK;
 }
 
-/* 获取凭证到临时缓冲；返回后由调用方 memset_explicit 擦除 */
 static cm_status_t fetch_credential(
     const cm_endpoint_entry_t *endpoint,
     char *buf, size_t cap, size_t *out_len,
     cm_error_t *error)
 {
     if (endpoint->config.credential_provider == NULL) {
-        /* 允许无凭证的本地服务（如 Ollama） */
         *out_len = 0;
         return CM_OK;
     }
     return cm_credential_fetch(&endpoint->config, buf, cap, out_len, error);
+}
+
+static cm_chat_response_t *build_chat_response(
+    const cm_allocator_t *alloc,
+    const cm_result_t *result,
+    cm_status_t *out_rc)
+{
+    cm_chat_response_t *resp = cm_chat_response_create(alloc);
+    if (resp == NULL) {
+        *out_rc = CM_ERR_NO_MEMORY;
+        return NULL;
+    }
+    bool ok = true;
+    if (result->request_id.data)
+        ok = ok && cm_chat_response_set_request_id(resp,
+            result->request_id.data, result->request_id.len);
+    if (result->provider_metadata_json.data)
+        ok = ok && cm_chat_response_set_provider_metadata(resp,
+            result->provider_metadata_json.data, result->provider_metadata_json.len);
+    cm_chat_response_set_finish_reason(resp, result->finish_reason);
+    cm_chat_response_set_usage(resp, &result->usage);
+
+    if (result->thinking_text.data || result->thinking_signature.data)
+        ok = ok && cm_chat_response_add_thinking(resp,
+            result->thinking_text.data, result->thinking_text.len,
+            result->thinking_signature.data, result->thinking_signature.len);
+    if (result->message_text.data)
+        ok = ok && cm_chat_response_set_content(resp,
+            result->message_text.data, result->message_text.len);
+    if (result->tool_call_count > 0)
+        ok = ok && cm_chat_response_set_tool_calls(resp,
+            result->tool_calls, result->tool_call_count);
+
+    if (!ok) {
+        cm_chat_response_destroy(resp);
+        *out_rc = CM_ERR_NO_MEMORY;
+        return NULL;
+    }
+    *out_rc = CM_OK;
+    return resp;
 }
 
 /* ========================================================================
@@ -338,9 +423,16 @@ cm_status_t cm_chat(
     cm_error_t *error)
 {
     if (response != NULL) *response = NULL;
+    if (request == NULL) {
+        if (error != NULL) {
+            error->code = CM_ERR_INVALID_ARGUMENT;
+            cm_error_set_message(error, "request is NULL");
+        }
+        return CM_ERR_INVALID_ARGUMENT;
+    }
 
     cm_resolved_t r;
-    cm_status_t rc = resolve_request(client, request, CM_CAP_CHAT, &r, error);
+    cm_status_t rc = resolve_by_model_id(client, request->model_id, CM_CAP_CHAT, &r, error);
     if (rc != CM_OK) return rc;
 
     if (cancel_token && cm_cancel_token_is_cancelled(cancel_token)) {
@@ -359,10 +451,13 @@ cm_status_t cm_chat(
     {
         cm_credential_t cred = { .raw_secret = secret, .raw_secret_len = secret_len };
         cm_operation_t op = {
+            .op_type = CM_OP_CHAT,
             .chat_request = request,
             .cancel_token = cancel_token,
             .base_url = r.endpoint->config.base_url,
             .remote_model = r.model->config.remote_model,
+            .model_max_output_tokens = r.model->config.max_output_tokens,
+            .model_provider_options_json = r.model->config.provider_options_json,
             .stream = false,
             .allocator = client->allocator,
         };
@@ -378,46 +473,33 @@ cm_status_t cm_chat(
                                       &r.endpoint->config, cancel_token,
                                       client->config.max_response_bytes,
                                       &tres, error);
-
-            /* 凭证已注入 Header，立即擦除临时密钥缓冲 */
-            memset_explicit(secret, sizeof(secret), sizeof(secret));
-            /* 释放编码产物（url/body/headers；各 Adapter 自己的 vtable 回调） */
             r.adapter->free_http_request(NULL, &http_req);
 
             bool retryable = cm_should_retry(rc, tres.http_status,
                                              tres.request_sent, false);
             if (rc == CM_OK || !retryable || attempt == max_attempts - 1) {
+                /* 全部尝试结束，立即擦除栈上凭证 */
+                memset_explicit(secret, sizeof(secret), sizeof(secret));
+
                 if (rc == CM_OK) {
-                    cm_result_t result;
+                    cm_result_t result = {0};
                     rc = r.adapter->decode_response(NULL, &tres.resp, &result,
                                                     client->allocator, error);
                     if (rc == CM_OK && response != NULL) {
-                        cm_chat_response_t *resp =
-                            cm_chat_response_create(client->allocator);
-                        if (resp != NULL) {
-                            if (result.request_id.data)
-                                cm_chat_response_set_request_id(resp,
-                                    result.request_id.data, result.request_id.len);
-                            cm_chat_response_set_finish_reason(resp, result.finish_reason);
-                            cm_chat_response_set_usage(resp, &result.usage);
-                            if (result.message_text.data)
-                                cm_chat_response_set_content(resp,
-                                    result.message_text.data, result.message_text.len);
-                            if (result.tool_call_count > 0)
-                                cm_chat_response_set_tool_calls(resp,
-                                    result.tool_calls, result.tool_call_count);
-                            *response = resp;
-                        } else {
-                            rc = CM_ERR_NO_MEMORY;
-                        }
+                        *response = build_chat_response(client->allocator, &result, &rc);
                     }
                     cm_result_free(&result);
+                } else if (tres.http_status >= 400 && r.adapter->decode_error != NULL) {
+                    r.adapter->decode_error(NULL, &tres.resp, error);
                 }
+                if (error != NULL && tres.retry_after_ms > 0) {
+                    error->retry_after_ms = tres.retry_after_ms;
+                }
+                if (error != NULL) error->retryable = retryable;
                 cm_transport_result_free(&tres);
                 return rc;
             }
 
-            /* 可重试：退避后继续（优先用服务端 Retry-After） */
             int64_t delay = cm_retry_compute_delay_ms(
                 attempt, tres.retry_after_ms, NULL);
             cm_transport_result_free(&tres);
@@ -426,7 +508,8 @@ cm_status_t cm_chat(
                     error->code = CM_ERR_CANCELLED;
                     cm_error_set_message(error, "cancelled during retry backoff");
                 }
-                return CM_ERR_CANCELLED;
+                rc = CM_ERR_CANCELLED;
+                goto cleanup_secret;
             }
             msleep(delay);
         }
@@ -438,7 +521,7 @@ cleanup_secret:
 }
 
 /* ========================================================================
- * 流式 Chat（SSE）
+ * 流式 Chat（SSE / NDJSON）
  * ======================================================================== */
 
 typedef struct {
@@ -456,20 +539,19 @@ static cm_stream_action_t emit_trampoline(const cm_event_t *ev, void *ctx) {
     return a;
 }
 
-/* SSE parser 回调 -> adapter decode_stream_event */
 typedef struct {
     const cm_protocol_adapter_vtable_t *adapter;
     void *stream_state;
     stream_emit_wrap_t *wrap;
     cm_error_t *error;
     cm_status_t rc;
-} sse_to_adapter_ctx_t;
+} framer_to_adapter_ctx_t;
 
-static cm_status_t sse_to_adapter_cb(const cm_sse_event_t *sse, void *ud) {
-    sse_to_adapter_ctx_t *c = (sse_to_adapter_ctx_t *)ud;
+static cm_status_t framer_to_adapter_cb(const cm_sse_event_t *ev, void *ud) {
+    framer_to_adapter_ctx_t *c = (framer_to_adapter_ctx_t *)ud;
     if (c->wrap->stop) return CM_ERR_CANCELLED;
     cm_status_t rc = c->adapter->decode_stream_event(
-        NULL, c->stream_state, sse, emit_trampoline, c->wrap, c->error);
+        NULL, c->stream_state, ev, emit_trampoline, c->wrap, c->error);
     if (rc != CM_OK) c->rc = rc;
     return rc;
 }
@@ -482,9 +564,17 @@ cm_status_t cm_chat_stream(
     void *userdata,
     cm_error_t *error)
 {
+    if (request == NULL) {
+        if (error != NULL) {
+            error->code = CM_ERR_INVALID_ARGUMENT;
+            cm_error_set_message(error, "request is NULL");
+        }
+        return CM_ERR_INVALID_ARGUMENT;
+    }
+
     cm_resolved_t r;
-    cm_status_t rc = resolve_request(client, request,
-                                     CM_CAP_CHAT | CM_CAP_STREAM, &r, error);
+    cm_status_t rc = resolve_by_model_id(client, request->model_id,
+                                         CM_CAP_CHAT | CM_CAP_STREAM, &r, error);
     if (rc != CM_OK) return rc;
 
     if (callback == NULL) {
@@ -495,6 +585,14 @@ cm_status_t cm_chat_stream(
         return CM_ERR_INVALID_ARGUMENT;
     }
 
+    if (cancel_token && cm_cancel_token_is_cancelled(cancel_token)) {
+        if (error != NULL) {
+            error->code = CM_ERR_CANCELLED;
+            cm_error_set_message(error, "cancelled before stream start");
+        }
+        return CM_ERR_CANCELLED;
+    }
+
     char secret[CM_SECRET_BUF_CAP];
     size_t secret_len = 0;
     rc = fetch_credential(r.endpoint, secret, sizeof(secret), &secret_len, error);
@@ -503,10 +601,13 @@ cm_status_t cm_chat_stream(
     {
         cm_credential_t cred = { .raw_secret = secret, .raw_secret_len = secret_len };
         cm_operation_t op = {
+            .op_type = CM_OP_CHAT,
             .chat_request = request,
             .cancel_token = cancel_token,
             .base_url = r.endpoint->config.base_url,
             .remote_model = r.model->config.remote_model,
+            .model_max_output_tokens = r.model->config.max_output_tokens,
+            .model_provider_options_json = r.model->config.provider_options_json,
             .stream = true,
             .allocator = client->allocator,
         };
@@ -519,7 +620,7 @@ cm_status_t cm_chat_stream(
             return rc;
         }
 
-        /* 发射 START 事件（在传输前，便于上层初始化） */
+        /* 发射 START 事件 */
         {
             stream_emit_wrap_t wrap0 = { .user_cb = callback, .user_data = userdata, .stop = false };
             cm_event_t ev = {0};
@@ -534,11 +635,12 @@ cm_status_t cm_chat_stream(
             }
         }
 
-        cm_sse_parser_config_t pc;
-        cm_sse_parser_config_init(&pc);
-        pc.allocator = client->allocator;
-        cm_sse_parser_t *parser = cm_sse_parser_create(&pc, error);
-        if (parser == NULL) {
+        cm_stream_framer_config_t fc;
+        cm_stream_framer_config_init(&fc);
+        fc.framing = r.adapter->stream_framing;
+        fc.allocator = client->allocator;
+        cm_stream_framer_t *framer = cm_stream_framer_create(&fc, error);
+        if (framer == NULL) {
             r.adapter->free_http_request(NULL, &http_req);
             return error ? error->code : CM_ERR_NO_MEMORY;
         }
@@ -547,35 +649,45 @@ cm_status_t cm_chat_stream(
         rc = r.adapter->stream_state_create(NULL, client->allocator,
                                             &stream_state, error);
         if (rc != CM_OK) {
-            cm_sse_parser_destroy(parser);
+            cm_stream_framer_destroy(framer);
             r.adapter->free_http_request(NULL, &http_req);
             return rc;
         }
 
         stream_emit_wrap_t wrap = { .user_cb = callback, .user_data = userdata, .stop = false };
-        sse_to_adapter_ctx_t actx = {
+        framer_to_adapter_ctx_t actx = {
             .adapter = r.adapter, .stream_state = stream_state,
             .wrap = &wrap, .error = error, .rc = CM_OK,
         };
 
         long http_status = 0;
         bool sent = false;
+        cm_transport_result_t err_resp = {0};
         rc = cm_transport_perform_stream(client->pool, &http_req,
                                          &r.endpoint->config, cancel_token,
-                                         0, parser, sse_to_adapter_cb, &actx,
-                                         &http_status, &sent, error);
+                                         0, framer, framer_to_adapter_cb, &actx,
+                                         &http_status, &sent, &err_resp, error);
 
         if (rc == CM_OK && !wrap.stop) {
-            /* 流 EOF 冲刷 */
             rc = r.adapter->stream_state_finish(NULL, stream_state,
                                                 emit_trampoline, &wrap, error);
+        } else if (http_status >= 400 && r.adapter->decode_error != NULL) {
+            r.adapter->decode_error(NULL, &err_resp.resp, error);
+            if (error != NULL && err_resp.retry_after_ms > 0) {
+                error->retry_after_ms = err_resp.retry_after_ms;
+            }
         }
+        cm_transport_result_free(&err_resp);
 
         r.adapter->stream_state_destroy(NULL, stream_state);
-        cm_sse_parser_destroy(parser);
+        cm_stream_framer_destroy(framer);
         r.adapter->free_http_request(NULL, &http_req);
 
         if (rc == CM_OK && wrap.stop) rc = CM_ERR_CANCELLED;
+        else if (rc == CM_ERR_CANCELLED && actx.rc != CM_OK && !wrap.stop &&
+                 !(cancel_token && cm_cancel_token_is_cancelled(cancel_token))) {
+            rc = actx.rc;
+        }
         return rc;
     }
 

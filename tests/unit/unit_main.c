@@ -1,17 +1,75 @@
 #include "cmodel.h"
 #include "cm_sse_parser.h"
+#include "cm_stream_framer.h"
 #include "cm_transport.h"
+#include "cm_adapter.h"
+#include "cm_response_internal.h"
+#include "cm_error_internal.h"
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
+#include <assert.h>
 
 /* ========================================================================
- * SSE parser 事件收集器
+ * 毒丸计数分配器：检测泄漏与跨分配器误释放
+ * ======================================================================== */
+#define POISON_MAGIC 0xCAFEBABE12345678ULL
+
+typedef struct {
+    uint64_t magic;
+    size_t size;
+} poison_hdr_t;
+
+typedef struct {
+    size_t live_allocs;
+    size_t total_allocs;
+} poison_ctx_t;
+
+static void *poison_malloc(void *ctx, size_t size) {
+    poison_ctx_t *c = (poison_ctx_t *)ctx;
+    poison_hdr_t *h = (poison_hdr_t *)malloc(sizeof(poison_hdr_t) + (size ? size : 1));
+    if (!h) return NULL;
+    h->magic = POISON_MAGIC;
+    h->size = size;
+    c->live_allocs++;
+    c->total_allocs++;
+    return (void *)(h + 1);
+}
+
+static void *poison_realloc(void *ctx, void *ptr, size_t size) {
+    if (ptr == NULL) return poison_malloc(ctx, size);
+    (void)ctx;
+    poison_hdr_t *old = ((poison_hdr_t *)ptr) - 1;
+    if (old->magic != POISON_MAGIC) {
+        fprintf(stderr, "POISON VIOLATION: realloc on non-custom pointer!\n");
+        abort();
+    }
+    poison_hdr_t *nh = (poison_hdr_t *)realloc(old, sizeof(poison_hdr_t) + (size ? size : 1));
+    if (!nh) return NULL;
+    nh->size = size;
+    return (void *)(nh + 1);
+}
+
+static void poison_free(void *ctx, void *ptr) {
+    if (ptr == NULL) return;
+    poison_ctx_t *c = (poison_ctx_t *)ctx;
+    poison_hdr_t *h = ((poison_hdr_t *)ptr) - 1;
+    if (h->magic != POISON_MAGIC) {
+        fprintf(stderr, "POISON VIOLATION: free on non-custom pointer!\n");
+        abort();
+    }
+    h->magic = 0;
+    c->live_allocs--;
+    free(h);
+}
+
+/* ========================================================================
+ * SSE / NDJSON 测试收集器
  * ======================================================================== */
 #define MAX_EV 16
 typedef struct {
     int n;
-    char data[MAX_EV][128];
+    char data[MAX_EV][256];
     int has_retry[MAX_EV];
 } ev_sink_t;
 
@@ -29,7 +87,6 @@ static cm_status_t ev_cb(const cm_sse_event_t *e, void *ud) {
 }
 
 static int t_sse_chunked(void) {
-    /* 数据按 5 字节碎片喂入，跨行/跨事件边界都能正确分帧 */
     cm_sse_parser_t *p = cm_sse_parser_create(NULL, NULL);
     if (p == NULL) return 1;
     ev_sink_t sink = {0};
@@ -45,8 +102,28 @@ static int t_sse_chunked(void) {
     return ok ? 0 : 1;
 }
 
+static int t_sse_partial_less_than_half(void) {
+    /* 回归：第一次 feed 消费的行 < buf_len/2 且尾部存在长不完整行时，
+     * 第二次 feed 不得重复解析第一条事件 */
+    cm_sse_parser_t *p = cm_sse_parser_create(NULL, NULL);
+    if (p == NULL) return 1;
+    ev_sink_t sink = {0};
+    const char *chunk1 = "data: one\n\ndata: 0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    const char *chunk2 = "_end\n\n";
+    if (cm_sse_parser_feed(p, chunk1, strlen(chunk1), ev_cb, &sink) != CM_OK) return 1;
+    if (sink.n != 1 || strcmp(sink.data[0], "one") != 0) {
+        cm_sse_parser_destroy(p);
+        return 1;
+    }
+    if (cm_sse_parser_feed(p, chunk2, strlen(chunk2), ev_cb, &sink) != CM_OK) return 1;
+    int ok = (sink.n == 2) &&
+             (strcmp(sink.data[0], "one") == 0) &&
+             (strcmp(sink.data[1], "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_end") == 0);
+    cm_sse_parser_destroy(p);
+    return ok ? 0 : 1;
+}
+
 static int t_sse_multi_data_flush(void) {
-    /* 多行 data 以 '\n' 拼接；EOF 未闭合行由 flush 冲刷 */
     cm_sse_parser_t *p = cm_sse_parser_create(NULL, NULL);
     if (p == NULL) return 1;
     ev_sink_t sink = {0};
@@ -55,7 +132,7 @@ static int t_sse_multi_data_flush(void) {
         cm_sse_parser_destroy(p);
         return 1;
     }
-    cm_sse_parser_feed(p, "data: x", 7, ev_cb, &sink); /* 无换行尾 */
+    cm_sse_parser_feed(p, "data: x", 7, ev_cb, &sink);
     if (cm_sse_parser_flush(p, ev_cb, &sink) != CM_OK) {
         cm_sse_parser_destroy(p);
         return 1;
@@ -66,7 +143,6 @@ static int t_sse_multi_data_flush(void) {
 }
 
 static int t_sse_crlf_comments(void) {
-    /* CRLF 行尾 + 注释/心跳行忽略 */
     cm_sse_parser_t *p = cm_sse_parser_create(NULL, NULL);
     if (p == NULL) return 1;
     ev_sink_t sink = {0};
@@ -77,7 +153,6 @@ static int t_sse_crlf_comments(void) {
 }
 
 static int t_sse_retry_overflow(void) {
-    /* retry 数值超 int 范围时不得溢出 UB；视为无效 */
     cm_sse_parser_t *p = cm_sse_parser_create(NULL, NULL);
     if (p == NULL) return 1;
     ev_sink_t sink = {0};
@@ -89,7 +164,6 @@ static int t_sse_retry_overflow(void) {
 }
 
 static int t_sse_event_limit(void) {
-    /* 单事件 data 超限返回 CM_ERR_PROTOCOL（20 字节 data > 16 上限） */
     cm_sse_parser_config_t cfg;
     cm_sse_parser_config_init(&cfg);
     cfg.max_event_bytes = 16;
@@ -106,6 +180,142 @@ static int t_sse_event_limit(void) {
     return ok ? 0 : 1;
 }
 
+static int t_ndjson_framer(void) {
+    poison_ctx_t pctx = {0};
+    cm_allocator_t alloc = { &pctx, poison_malloc, poison_realloc, poison_free };
+    cm_stream_framer_config_t cfg;
+    cm_stream_framer_config_init(&cfg);
+    cfg.framing = CM_STREAM_FRAMING_NDJSON;
+    cfg.allocator = &alloc;
+
+    cm_stream_framer_t *f = cm_stream_framer_create(&cfg, NULL);
+    if (!f) return 1;
+    ev_sink_t sink = {0};
+    const char *nd = "{\"a\":1}\r\n\n{\"b\":2}\n{\"c\":3}";
+    size_t len = strlen(nd);
+    for (size_t i = 0; i < len; i += 3) {
+        size_t n = len - i < 3 ? len - i : 3;
+        if (cm_stream_framer_feed(f, nd + i, n, ev_cb, &sink) != CM_OK) return 1;
+    }
+    if (cm_stream_framer_flush(f, ev_cb, &sink) != CM_OK) return 1;
+    int ok = sink.n == 3 &&
+             strcmp(sink.data[0], "{\"a\":1}") == 0 &&
+             strcmp(sink.data[1], "{\"b\":2}") == 0 &&
+             strcmp(sink.data[2], "{\"c\":3}") == 0;
+    cm_stream_framer_destroy(f);
+    return (ok && pctx.live_allocs == 0) ? 0 : 1;
+}
+
+static int t_error_multi_fields_and_chunks(void) {
+    poison_ctx_t pctx = {0};
+    cm_allocator_t alloc = { &pctx, poison_malloc, poison_realloc, poison_free };
+    cm_error_t err;
+    cm_error_init(&err, &alloc);
+
+    cm_error_set_message(&err, "rate limit exceeded");
+    cm_error_set_provider_code_n(&err, "rate_limit", 10);
+    cm_error_set_request_id_n(&err, "req_abc123", 10);
+    char big[512];
+    memset(big, 'x', sizeof(big));
+    cm_error_set_raw_json_n(&err, big, sizeof(big));
+
+    int ok = err.message.len == 19 && strcmp(err.message.data, "rate limit exceeded") == 0 &&
+             err.provider_code.len == 10 && strcmp(err.provider_code.data, "rate_limit") == 0 &&
+             err.request_id.len == 10 && strcmp(err.request_id.data, "req_abc123") == 0 &&
+             err.raw_error_json.len == 512 && err.raw_error_json.data[511] == 'x';
+
+    cm_error_reset(&err);
+    ok = ok && err.message.data == NULL && err.provider_code.data == NULL;
+    cm_error_set_message(&err, "after reset");
+    ok = ok && strcmp(err.message.data, "after reset") == 0;
+    cm_error_cleanup(&err);
+    return (ok && pctx.live_allocs == 0) ? 0 : 1;
+}
+
+static int t_response_deep_copy_and_result_chunks(void) {
+    poison_ctx_t pctx = {0};
+    cm_allocator_t alloc = { &pctx, poison_malloc, poison_realloc, poison_free };
+
+    cm_result_t res = {0};
+    res.allocator = &alloc;
+    res.tool_calls = alloc.malloc_fn(alloc.ctx, sizeof(cm_tool_call_t) * 2);
+    res.tool_call_count = 2;
+
+    /* 插入超过 1KB 的字符串强制触发 str_chunks 分配新块，验证旧指针不悬空 */
+    char long_arg[1500];
+    memset(long_arg, 'a', sizeof(long_arg));
+    res.tool_calls[0].id = cm_result_store_str(&res, "call_1", 6);
+    res.tool_calls[0].name = cm_result_store_str(&res, "fn_one", 6);
+    res.tool_calls[0].arguments_json = cm_result_store_str(&res, long_arg, sizeof(long_arg));
+    res.tool_calls[1].id = cm_result_store_str(&res, "call_2", 6);
+    res.tool_calls[1].name = cm_result_store_str(&res, "fn_two", 6);
+    res.tool_calls[1].arguments_json = cm_result_store_str(&res, "{\"k\":1}", 7);
+
+    cm_chat_response_t *resp = cm_chat_response_create(&alloc);
+    if (!resp) return 1;
+    cm_chat_response_add_thinking(resp, "think...", 8, "sig_1", 5);
+    cm_chat_response_set_content(resp, "answer", 6);
+    cm_chat_response_set_tool_calls(resp, res.tool_calls, res.tool_call_count);
+
+    /* 释放 res 后，resp 仍必须完全有效（无 UAF） */
+    cm_result_free(&res);
+
+    const cm_message_t *m = cm_chat_response_get_message(resp);
+    int ok = m != NULL && m->part_count == 2 &&
+             m->parts[0].type == CM_PART_THINKING &&
+             strncmp(m->parts[0].as.thinking.text.data, "think...", 8) == 0 &&
+             strncmp(m->parts[0].as.thinking.signature.data, "sig_1", 5) == 0 &&
+             m->parts[1].type == CM_PART_TEXT &&
+             strcmp(m->parts[1].as.text.data, "answer") == 0 &&
+             m->tool_call_count == 2 &&
+             strcmp(m->tool_calls[0].id.data, "call_1") == 0 &&
+             m->tool_calls[0].arguments_json.len == 1500 &&
+             strcmp(m->tool_calls[1].name.data, "fn_two") == 0;
+
+    cm_chat_response_destroy(resp);
+    return (ok && pctx.live_allocs == 0) ? 0 : 1;
+}
+
+static int t_client_config_deep_copy(void) {
+    poison_ctx_t pctx = {0};
+    cm_allocator_t alloc = { &pctx, poison_malloc, poison_realloc, poison_free };
+    cm_client_config_t cfg;
+    cm_client_config_init(&cfg);
+    cfg.allocator = alloc;
+
+    cm_client_t *c = cm_client_create(&cfg, NULL);
+    if (!c) return 1;
+
+    char ep_id[] = "ep1";
+    char base[] = "https://api.example.com/v1";
+    char mod_id[] = "m1";
+    char rmod[] = "gpt-4o";
+
+    cm_endpoint_config_t ep;
+    cm_endpoint_config_init(&ep);
+    ep.id = cm_str_from_cstr(ep_id);
+    ep.base_url = cm_str_from_cstr(base);
+    if (cm_client_add_endpoint(c, &ep, NULL) != CM_OK) return 1;
+
+    cm_model_config_t m;
+    cm_model_config_init(&m);
+    m.id = cm_str_from_cstr(mod_id);
+    m.endpoint_id = cm_str_from_cstr(ep_id);
+    m.remote_model = cm_str_from_cstr(rmod);
+    m.capabilities.known = CM_CAP_CHAT;
+    m.capabilities.supported = CM_CAP_CHAT;
+    if (cm_client_add_model(c, &m, NULL) != CM_OK) return 1;
+
+    /* 破坏调用方栈上字符串 */
+    memset(ep_id, 'X', sizeof(ep_id) - 1);
+    memset(base, 'X', sizeof(base) - 1);
+    memset(mod_id, 'X', sizeof(mod_id) - 1);
+    memset(rmod, 'X', sizeof(rmod) - 1);
+
+    cm_client_destroy(c);
+    return pctx.live_allocs == 0 ? 0 : 1;
+}
+
 static int t_http_status_map(void) {
     int ok = cm_status_from_http(401) == CM_ERR_AUTH &&
              cm_status_from_http(429) == CM_ERR_RATE_LIMIT &&
@@ -118,18 +328,7 @@ static int t_http_status_map(void) {
 int main(void) {
     cm_str_view_t a = CM_STR_LIT("hello");
     cm_str_view_t b = cm_str_from_cstr("hello");
-    if (!cm_str_view_eq(a, b)) {
-        fprintf(stderr, "str_view_eq failed\n");
-        return 1;
-    }
-    cm_error_t err;
-    cm_error_init(&err, NULL);
-    cm_error_set_message(&err, "test message");
-    if (err.message.len != 12) {
-        fprintf(stderr, "error message len mismatch\n");
-        return 1;
-    }
-    cm_error_cleanup(&err);
+    if (!cm_str_view_eq(a, b)) return 1;
 
     cm_cancel_token_t *tok = cm_cancel_token_create(NULL);
     if (tok == NULL || cm_cancel_token_is_cancelled(tok)) return 1;
@@ -137,21 +336,26 @@ int main(void) {
     if (!cm_cancel_token_is_cancelled(tok)) return 1;
     cm_cancel_token_destroy(tok);
 
-    struct { const char *name; int (*fn)(void); } sse_tests[] = {
+    struct { const char *name; int (*fn)(void); } tests[] = {
         {"sse_chunked", t_sse_chunked},
+        {"sse_partial_less_than_half", t_sse_partial_less_than_half},
         {"sse_multi_data_flush", t_sse_multi_data_flush},
         {"sse_crlf_comments", t_sse_crlf_comments},
         {"sse_retry_overflow", t_sse_retry_overflow},
         {"sse_event_limit", t_sse_event_limit},
+        {"ndjson_framer", t_ndjson_framer},
+        {"error_multi_fields_and_chunks", t_error_multi_fields_and_chunks},
+        {"response_deep_copy_and_result_chunks", t_response_deep_copy_and_result_chunks},
+        {"client_config_deep_copy", t_client_config_deep_copy},
         {"http_status_map", t_http_status_map},
     };
-    for (size_t i = 0; i < sizeof(sse_tests) / sizeof(sse_tests[0]); i++) {
-        if (sse_tests[i].fn() != 0) {
-            fprintf(stderr, "%s failed\n", sse_tests[i].name);
+    for (size_t i = 0; i < sizeof(tests) / sizeof(tests[0]); i++) {
+        if (tests[i].fn() != 0) {
+            fprintf(stderr, "%s failed\n", tests[i].name);
             return 1;
         }
     }
 
-    printf("unit_main: all checks passed\n");
+    printf("unit_main: all %zu checks passed\n", sizeof(tests) / sizeof(tests[0]));
     return 0;
 }

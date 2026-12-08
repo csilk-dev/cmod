@@ -8,7 +8,7 @@
 
 typedef struct cm_curl_pool cm_curl_pool_t;
 
-/* 创建连接池（内部持有 CURLSH 用于共享 DNS/SSL session） */
+/* 创建连接池（内部持有带线程锁的 CURLSH 用于共享 DNS/SSL session） */
 cm_curl_pool_t *cm_curl_pool_create(const cm_allocator_t *allocator,
                                     size_t max_idle,
                                     cm_error_t *error);
@@ -21,7 +21,8 @@ void cm_curl_pool_return(cm_curl_pool_t *pool, CURL *handle);
 
 void cm_curl_pool_destroy(cm_curl_pool_t *pool);
 
-/* 池所用分配器（transport 层把响应缓冲归到同一分配器下） */
+/* 池所用分配器与共享句柄（供 transport / multi 引擎复用） */
 const cm_allocator_t *cm_curl_pool_allocator(cm_curl_pool_t *pool);
+CURLSH *cm_curl_pool_share(cm_curl_pool_t *pool);
 
 #endif

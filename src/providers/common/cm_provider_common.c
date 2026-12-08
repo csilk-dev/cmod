@@ -1,0 +1,299 @@
+#include "cm_provider_common.h"
+#include "cm_error_internal.h"
+#include "cm_transport.h"
+#include <string.h>
+#include <ctype.h>
+
+const cm_allocator_t *cm_resolve_allocator(const cm_allocator_t *a) {
+    return (a != NULL && a->malloc_fn != NULL &&
+            a->realloc_fn != NULL && a->free_fn != NULL)
+        ? a : cm_default_allocator();
+}
+
+static void *yy_alc_malloc(void *ctx, size_t size) {
+    const cm_allocator_t *a = (const cm_allocator_t *)ctx;
+    return a->malloc_fn(a->ctx, size ? size : 1);
+}
+
+static void *yy_alc_realloc(void *ctx, void *ptr, size_t old_size, size_t size) {
+    (void)old_size;
+    const cm_allocator_t *a = (const cm_allocator_t *)ctx;
+    return a->realloc_fn(a->ctx, ptr, size ? size : 1);
+}
+
+static void yy_alc_free(void *ctx, void *ptr) {
+    const cm_allocator_t *a = (const cm_allocator_t *)ctx;
+    if (ptr != NULL) a->free_fn(a->ctx, ptr);
+}
+
+yyjson_alc cm_yyjson_alc_from(const cm_allocator_t *a) {
+    const cm_allocator_t *al = cm_resolve_allocator(a);
+    return (yyjson_alc){
+        .malloc = yy_alc_malloc,
+        .realloc = yy_alc_realloc,
+        .free = yy_alc_free,
+        .ctx = (void *)al,
+    };
+}
+
+char *cm_str_dup_n(const cm_allocator_t *a, const char *s, size_t n) {
+    const cm_allocator_t *al = cm_resolve_allocator(a);
+    char *out = al->malloc_fn(al->ctx, n + 1);
+    if (out == NULL) return NULL;
+    if (n > 0 && s != NULL) memcpy(out, s, n);
+    out[n] = '\0';
+    return out;
+}
+
+char *cm_str_cat_n(const cm_allocator_t *a,
+                   const char *s1, size_t l1,
+                   const char *s2, size_t l2) {
+    const cm_allocator_t *al = cm_resolve_allocator(a);
+    char *out = al->malloc_fn(al->ctx, l1 + l2 + 1);
+    if (out == NULL) return NULL;
+    if (l1 > 0 && s1 != NULL) memcpy(out, s1, l1);
+    if (l2 > 0 && s2 != NULL) memcpy(out + l1, s2, l2);
+    out[l1 + l2] = '\0';
+    return out;
+}
+
+bool cm_str_append_n(const cm_allocator_t *a, char **buf, size_t *len,
+                     const char *add, size_t add_len) {
+    if (add == NULL || add_len == 0) return true;
+    const cm_allocator_t *al = cm_resolve_allocator(a);
+    size_t cur = *len;
+    char *nb = al->realloc_fn(al->ctx, *buf, cur + add_len + 1);
+    if (nb == NULL) return false;
+    memcpy(nb + cur, add, add_len);
+    nb[cur + add_len] = '\0';
+    *buf = nb;
+    *len = cur + add_len;
+    return true;
+}
+
+char *cm_url_join(const cm_allocator_t *a, cm_str_view_t base, const char *path) {
+    size_t blen = base.data ? base.len : 0;
+    while (blen > 0 && base.data[blen - 1] == '/') {
+        blen--;
+    }
+    size_t plen = path ? strlen(path) : 0;
+    if (plen > 0 && path[0] == '/') {
+        return cm_str_cat_n(a, base.data, blen, path, plen);
+    }
+    if (plen == 0) {
+        return cm_str_dup_n(a, base.data ? base.data : "", blen);
+    }
+    const cm_allocator_t *al = cm_resolve_allocator(a);
+    char *out = al->malloc_fn(al->ctx, blen + 1 + plen + 1);
+    if (out == NULL) return NULL;
+    if (blen > 0) memcpy(out, base.data, blen);
+    out[blen] = '/';
+    memcpy(out + blen + 1, path, plen);
+    out[blen + 1 + plen] = '\0';
+    return out;
+}
+
+bool cm_yy_add_view(yyjson_mut_doc *doc, yyjson_mut_val *obj,
+                    const char *key, cm_str_view_t v) {
+    if (v.data == NULL) return true;
+    yyjson_mut_val *val = yyjson_mut_strncpy(doc, v.data, v.len);
+    if (val == NULL) return false;
+    return yyjson_mut_obj_add(obj, yyjson_mut_str(doc, key), val);
+}
+
+bool cm_yy_arr_add_view(yyjson_mut_doc *doc, yyjson_mut_val *arr, cm_str_view_t v) {
+    if (v.data == NULL) return true;
+    yyjson_mut_val *val = yyjson_mut_strncpy(doc, v.data, v.len);
+    if (val == NULL) return false;
+    return yyjson_mut_arr_add_val(arr, val);
+}
+
+yyjson_doc *cm_yy_read_view(cm_str_view_t v, const yyjson_alc *alc) {
+    if (v.data == NULL || v.len == 0) return NULL;
+    return yyjson_read_opts((char *)(uintptr_t)v.data, v.len, 0, alc, NULL);
+}
+
+static void merge_obj_keys(yyjson_mut_doc *doc, yyjson_mut_val *dst, yyjson_val *src) {
+    if (!yyjson_is_obj(src)) return;
+    yyjson_obj_iter it;
+    yyjson_val *k;
+    if (!yyjson_obj_iter_init(src, &it)) return;
+    while ((k = yyjson_obj_iter_next(&it)) != NULL) {
+        yyjson_val *v = yyjson_obj_iter_get_val(k);
+        const char *kstr = yyjson_get_str(k);
+        size_t klen = yyjson_get_len(k);
+        if (kstr == NULL || klen == 0) continue;
+        yyjson_mut_val *existing = yyjson_mut_obj_getn(dst, kstr, klen);
+        if (existing != NULL) continue; /* 不覆盖已编码的核心请求字段 */
+        yyjson_mut_val *kcopy = yyjson_mut_strncpy(doc, kstr, klen);
+        yyjson_mut_val *vcopy = yyjson_val_mut_copy(doc, v);
+        if (kcopy && vcopy) {
+            yyjson_mut_obj_add(dst, kcopy, vcopy);
+        }
+    }
+}
+
+void cm_yy_merge_provider_options(yyjson_mut_doc *doc,
+                                  yyjson_mut_val *target,
+                                  cm_str_view_t options_json,
+                                  const char *ns_key,
+                                  const yyjson_alc *alc) {
+    if (doc == NULL || target == NULL || options_json.data == NULL || options_json.len == 0) {
+        return;
+    }
+    yyjson_doc *odoc = cm_yy_read_view(options_json, alc);
+    if (odoc == NULL) return;
+    yyjson_val *root = yyjson_doc_get_root(odoc);
+    if (yyjson_is_obj(root)) {
+        if (ns_key != NULL) {
+            yyjson_val *ns = yyjson_obj_get(root, ns_key);
+            if (ns != NULL && yyjson_is_obj(ns)) {
+                merge_obj_keys(doc, target, ns);
+            }
+        }
+    }
+    yyjson_doc_free(odoc);
+}
+
+char *cm_base64_encode(const cm_allocator_t *a, const void *data, size_t len, size_t *out_len) {
+    static const char tbl[] =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    const cm_allocator_t *al = cm_resolve_allocator(a);
+    size_t enc_len = ((len + 2) / 3) * 4;
+    char *out = al->malloc_fn(al->ctx, enc_len + 1);
+    if (out == NULL) return NULL;
+    const uint8_t *in = (const uint8_t *)data;
+    size_t j = 0;
+    for (size_t i = 0; i < len; i += 3) {
+        uint32_t b0 = in[i];
+        uint32_t b1 = (i + 1 < len) ? in[i + 1] : 0;
+        uint32_t b2 = (i + 2 < len) ? in[i + 2] : 0;
+        uint32_t triple = (b0 << 16) | (b1 << 8) | b2;
+        out[j++] = tbl[(triple >> 18) & 0x3F];
+        out[j++] = tbl[(triple >> 12) & 0x3F];
+        out[j++] = (i + 1 < len) ? tbl[(triple >> 6) & 0x3F] : '=';
+        out[j++] = (i + 2 < len) ? tbl[triple & 0x3F] : '=';
+    }
+    out[j] = '\0';
+    if (out_len != NULL) *out_len = j;
+    return out;
+}
+
+static bool is_sensitive_header(const char *h) {
+    if (h == NULL) return false;
+    static const char *const prefixes[] = {
+        "authorization:", "x-api-key:", "x-goog-api-key:"
+    };
+    for (size_t p = 0; p < sizeof(prefixes) / sizeof(prefixes[0]); p++) {
+        size_t plen = strlen(prefixes[p]);
+        bool match = true;
+        for (size_t i = 0; i < plen; i++) {
+            if (h[i] == '\0' || tolower((unsigned char)h[i]) != prefixes[p][i]) {
+                match = false;
+                break;
+            }
+        }
+        if (match) return true;
+    }
+    return false;
+}
+
+void cm_http_request_free_common(cm_http_request_t *req) {
+    if (req == NULL) return;
+    const cm_allocator_t *a = cm_resolve_allocator(req->allocator);
+    if (req->url) {
+        a->free_fn(a->ctx, req->url);
+        req->url = NULL;
+    }
+    if (req->body) {
+        a->free_fn(a->ctx, req->body);
+        req->body = NULL;
+    }
+    if (req->headers) {
+        /* headers[0] 若为静态字面量 "Content-Type: application/json" 时，
+         * 为统一契约，各适配器均用分配器分配或仅在 index >= 1 释放；
+         * 约定：凡通过 cm_http_request_free_common 释放的 headers 全部由分配器分配 */
+        for (size_t i = 0; i < req->header_count; i++) {
+            if (req->headers[i] != NULL) {
+                if (is_sensitive_header(req->headers[i])) {
+                    size_t hlen = strlen(req->headers[i]);
+                    memset_explicit(req->headers[i], hlen, hlen);
+                }
+                a->free_fn(a->ctx, req->headers[i]);
+            }
+        }
+        a->free_fn(a->ctx, req->headers);
+        req->headers = NULL;
+    }
+    req->header_count = 0;
+    req->body_len = 0;
+}
+
+const char *cm_http_find_header(const cm_http_response_t *http,
+                                const char *name, size_t *out_len) {
+    if (http == NULL || http->headers == NULL || name == NULL) return NULL;
+    size_t nlen = strlen(name);
+    for (size_t i = 0; i < http->header_count; i++) {
+        const char *line = http->headers[i];
+        if (line == NULL) continue;
+        const char *colon = strchr(line, ':');
+        if (colon == NULL || (size_t)(colon - line) != nlen) continue;
+        bool match = true;
+        for (size_t j = 0; j < nlen; j++) {
+            if (tolower((unsigned char)line[j]) != tolower((unsigned char)name[j])) {
+                match = false;
+                break;
+            }
+        }
+        if (!match) continue;
+        const char *v = colon + 1;
+        while (*v == ' ' || *v == '\t') v++;
+        if (out_len) *out_len = strlen(v);
+        return v;
+    }
+    return NULL;
+}
+
+void cm_populate_error_common(cm_error_t *error,
+                              const cm_http_response_t *http,
+                              cm_status_t code,
+                              const char *provider_code, size_t provider_code_len,
+                              const char *message, size_t message_len,
+                              const char *req_id_override, size_t req_id_len) {
+    if (error == NULL) return;
+    error->code = code;
+    if (http != NULL) {
+        error->http_status = http->http_status;
+        if (http->body != NULL && http->body_len > 0) {
+            size_t cap = http->body_len > 4096 ? 4096 : http->body_len;
+            cm_error_set_raw_json_n(error, http->body, cap);
+        }
+    }
+    if (provider_code != NULL && provider_code_len > 0) {
+        cm_error_set_provider_code_n(error, provider_code, provider_code_len);
+    }
+    if (message != NULL && message_len > 0) {
+        cm_error_set_message_n(error, message, message_len);
+    }
+    if (req_id_override != NULL && req_id_len > 0) {
+        cm_error_set_request_id_n(error, req_id_override, req_id_len);
+    } else if (http != NULL) {
+        size_t rid_len = 0;
+        const char *rid = cm_http_find_header(http, "x-request-id", &rid_len);
+        if (rid == NULL) rid = cm_http_find_header(http, "request-id", &rid_len);
+        if (rid != NULL && rid_len > 0) {
+            cm_error_set_request_id_n(error, rid, rid_len);
+        }
+    }
+}
+
+const char *cm_role_name(cm_role_t role) {
+    switch (role) {
+        case CM_ROLE_SYSTEM: return "system";
+        case CM_ROLE_DEVELOPER: return "developer";
+        case CM_ROLE_USER: return "user";
+        case CM_ROLE_ASSISTANT: return "assistant";
+        case CM_ROLE_TOOL: return "tool";
+    }
+    return "user";
+}

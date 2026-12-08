@@ -1,22 +1,21 @@
 #include "cm_adapter.h"
 #include <string.h>
 #include <stdlib.h>
-#include <pthread.h>
 #include <threads.h>
 
-/* 各内置适配器通过 CMake 传入的宏决定是否注册。
- * 宏由构建系统在编译本文件时定义（见 CMakeLists.txt 中
- * target_compile_definitions(cmodel_core PRIVATE ...)）。 */
-
 #define CM_BUILTIN_ADAPTER_SLOTS 16
+#define CM_RESULT_CHUNK_DEFAULT  1024u
 
 static const cm_protocol_adapter_vtable_t *s_builtin_slots[CM_BUILTIN_ADAPTER_SLOTS];
 static int s_builtin_slot_count = 0;
-static int s_registered = 0;
 
-/* 注册表保护锁：cm_adapter_lookup 会惰性 init，多线程首并发请求
- * 不得竞争全局状态 */
-static pthread_mutex_t s_registry_lock = PTHREAD_MUTEX_INITIALIZER;
+static once_flag s_builtin_once = ONCE_FLAG_INIT;
+static mtx_t s_registry_lock;
+static once_flag s_lock_once = ONCE_FLAG_INIT;
+
+static void init_registry_lock(void) {
+    mtx_init(&s_registry_lock, mtx_plain);
+}
 
 /* 各 provider 提供的注册函数（仅当对应宏开启时链接） */
 #ifdef CMODEL_HAVE_OPENAI_CHAT
@@ -28,15 +27,14 @@ extern void cm_anthropic_adapter_register(void);
 #ifdef CMODEL_HAVE_GEMINI
 extern void cm_gemini_adapter_register(void);
 #endif
+#ifdef CMODEL_HAVE_DASHSCOPE
+extern void cm_dashscope_adapter_register(void);
+#endif
+#ifdef CMODEL_HAVE_OLLAMA
+extern void cm_ollama_adapter_register(void);
+#endif
 
-void cm_adapter_init_builtin(void) {
-    pthread_mutex_lock(&s_registry_lock);
-    if (s_registered) {
-        pthread_mutex_unlock(&s_registry_lock);
-        return;
-    }
-    s_builtin_slot_count = 0;
-
+static void register_builtin_once(void) {
 #ifdef CMODEL_HAVE_OPENAI_CHAT
     cm_openai_chat_adapter_register();
 #endif
@@ -46,29 +44,39 @@ void cm_adapter_init_builtin(void) {
 #ifdef CMODEL_HAVE_GEMINI
     cm_gemini_adapter_register();
 #endif
+#ifdef CMODEL_HAVE_DASHSCOPE
+    cm_dashscope_adapter_register();
+#endif
+#ifdef CMODEL_HAVE_OLLAMA
+    cm_ollama_adapter_register();
+#endif
+}
 
-    s_registered = 1;
-    pthread_mutex_unlock(&s_registry_lock);
+void cm_adapter_init_builtin(void) {
+    call_once(&s_lock_once, init_registry_lock);
+    call_once(&s_builtin_once, register_builtin_once);
 }
 
 void cm_adapter_register(const cm_protocol_adapter_vtable_t *vtable) {
     if (vtable == NULL) return;
-    pthread_mutex_lock(&s_registry_lock);
+    call_once(&s_lock_once, init_registry_lock);
+    mtx_lock(&s_registry_lock);
+    for (int i = 0; i < s_builtin_slot_count; i++) {
+        if (s_builtin_slots[i]->protocol == vtable->protocol) {
+            s_builtin_slots[i] = vtable;
+            mtx_unlock(&s_registry_lock);
+            return;
+        }
+    }
     if (s_builtin_slot_count < CM_BUILTIN_ADAPTER_SLOTS) {
         s_builtin_slots[s_builtin_slot_count++] = vtable;
     }
-    /* 超出容量：丢弃（静态注册期不应发生） */
-    pthread_mutex_unlock(&s_registry_lock);
+    mtx_unlock(&s_registry_lock);
 }
 
 const cm_protocol_adapter_vtable_t *cm_adapter_lookup(cm_protocol_t protocol) {
-    pthread_mutex_lock(&s_registry_lock);
-    if (!s_registered) {
-        /* 先解锁再 init（init 内部自己加锁，避免死锁） */
-        pthread_mutex_unlock(&s_registry_lock);
-        cm_adapter_init_builtin();
-        pthread_mutex_lock(&s_registry_lock);
-    }
+    cm_adapter_init_builtin();
+    mtx_lock(&s_registry_lock);
     const cm_protocol_adapter_vtable_t *found = NULL;
     for (int i = 0; i < s_builtin_slot_count; i++) {
         if (s_builtin_slots[i]->protocol == protocol) {
@@ -76,40 +84,54 @@ const cm_protocol_adapter_vtable_t *cm_adapter_lookup(cm_protocol_t protocol) {
             break;
         }
     }
-    pthread_mutex_unlock(&s_registry_lock);
+    mtx_unlock(&s_registry_lock);
     return found;
+}
+
+static const cm_allocator_t *result_alloc(const cm_result_t *r) {
+    return (r->allocator != NULL && r->allocator->malloc_fn != NULL &&
+            r->allocator->free_fn != NULL)
+        ? r->allocator : cm_default_allocator();
 }
 
 cm_str_view_t cm_result_store_str(cm_result_t *r, const char *src, size_t len) {
     if (r == NULL || src == NULL || len == 0) {
         return (cm_str_view_t){ .data = NULL, .len = 0 };
     }
-    const cm_allocator_t *a = (r->allocator != NULL)
-        ? r->allocator : cm_default_allocator();
-    if (r->str_pool_len + len + 1 > r->str_pool_cap) {
-        size_t cap = r->str_pool_cap ? r->str_pool_cap * 2 : 256;
-        while (cap < r->str_pool_len + len + 1) cap *= 2;
-        char *nb = a->realloc_fn(a->ctx, r->str_pool, cap);
-        if (nb == NULL) return (cm_str_view_t){ .data = NULL, .len = 0 };
-        r->str_pool = nb;
-        r->str_pool_cap = cap;
+    const cm_allocator_t *a = result_alloc(r);
+    size_t need = len + 1;
+
+    cm_result_chunk_t *chunk = r->str_chunks;
+    if (chunk == NULL || (chunk->cap - chunk->used) < need) {
+        size_t cap = need > CM_RESULT_CHUNK_DEFAULT ? need : CM_RESULT_CHUNK_DEFAULT;
+        chunk = a->malloc_fn(a->ctx, sizeof(cm_result_chunk_t) + cap);
+        if (chunk == NULL) return (cm_str_view_t){ .data = NULL, .len = 0 };
+        chunk->used = 0;
+        chunk->cap = cap;
+        chunk->next = r->str_chunks;
+        r->str_chunks = chunk;
     }
-    char *dst = r->str_pool + r->str_pool_len;
+
+    char *dst = chunk->data + chunk->used;
     memcpy(dst, src, len);
     dst[len] = '\0';
-    r->str_pool_len += len + 1;
+    chunk->used += need;
     return (cm_str_view_t){ .data = dst, .len = len };
 }
 
 void cm_result_free(cm_result_t *r) {
     if (r == NULL) return;
-    const cm_allocator_t *a = (r->allocator != NULL)
-        ? r->allocator : cm_default_allocator();
-    a->free_fn(a->ctx, r->text_buf);
-    a->free_fn(a->ctx, r->tool_calls);
-    a->free_fn(a->ctx, r->str_pool);
-    r->text_buf = NULL;
-    r->tool_calls = NULL;
-    r->str_pool = NULL;
-    r->tool_call_count = 0;
+    const cm_allocator_t *a = result_alloc(r);
+    if (r->text_buf) a->free_fn(a->ctx, r->text_buf);
+    if (r->tool_calls) a->free_fn(a->ctx, r->tool_calls);
+    if (r->embeddings) a->free_fn(a->ctx, r->embeddings);
+    if (r->rerank_results) a->free_fn(a->ctx, r->rerank_results);
+
+    cm_result_chunk_t *c = r->str_chunks;
+    while (c != NULL) {
+        cm_result_chunk_t *next = c->next;
+        a->free_fn(a->ctx, c);
+        c = next;
+    }
+    memset(r, 0, sizeof(*r));
 }

@@ -1,1 +1,12 @@
-# 协议夹具测试占位
+get_filename_component(CMODEL_SRC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/../../src ABSOLUTE)
+
+if(CMODEL_BUILD_OPENAI)
+    add_executable(cm_provider_openai_tests test_openai_chat.c)
+    target_link_libraries(cm_provider_openai_tests PRIVATE ${CMODEL_LIB_TARGET} yyjson::yyjson)
+    target_include_directories(cm_provider_openai_tests PRIVATE
+        ${CMODEL_SRC_DIR}/provider
+        ${CMODEL_SRC_DIR}/error
+        ${CMODEL_SRC_DIR}/transport
+        ${CMODEL_SRC_DIR}/stream)
+    add_test(NAME cm_provider_openai_tests COMMAND cm_provider_openai_tests)
+endif()

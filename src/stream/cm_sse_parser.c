@@ -12,6 +12,7 @@ struct cm_sse_parser {
 
     /* 待处理字节缓冲（保留未形成完整行的尾部） */
     char *buf;
+    size_t buf_read;
     size_t buf_len;
     size_t buf_cap;
 
@@ -33,7 +34,14 @@ void cm_sse_parser_config_init(cm_sse_parser_config_t *config) {
     config->allocator = NULL;
 }
 
-static bool sse_grow_buf(cm_sse_parser_t *p, size_t needed) {
+static bool sse_grow_buf(cm_sse_parser_t *p, size_t add_len) {
+    if (p->buf_read > 0) {
+        size_t kept = p->buf_len - p->buf_read;
+        if (kept > 0) memmove(p->buf, p->buf + p->buf_read, kept);
+        p->buf_len = kept;
+        p->buf_read = 0;
+    }
+    size_t needed = p->buf_len + add_len;
     if (needed <= p->buf_cap) return true;
     size_t cap = p->buf_cap ? p->buf_cap : 256;
     while (cap < needed) cap *= 2;
@@ -241,7 +249,7 @@ cm_status_t cm_sse_parser_feed(cm_sse_parser_t *parser,
     if (data == NULL && len > 0) return CM_ERR_INVALID_ARGUMENT;
 
     if (len > 0) {
-        if (!sse_grow_buf(parser, parser->buf_len + len)) {
+        if (!sse_grow_buf(parser, len)) {
             return CM_ERR_NO_MEMORY;
         }
         memcpy(parser->buf + parser->buf_len, data, len);
@@ -249,11 +257,11 @@ cm_status_t cm_sse_parser_feed(cm_sse_parser_t *parser,
     }
 
     /* 逐行消费；每遇到空行（事件边界）即派发。
-     * 用读偏移代替每行 memmove（摊销 O(n)，避免高速流 O(n²)） */
-    size_t read = 0;
-    while (read < parser->buf_len) {
+     * 用持久化 buf_read 代替每行 memmove（摊销 O(n)，避免跨包重复扫描） */
+    while (parser->buf_read < parser->buf_len) {
         size_t line_len = 0, term_len = 0;
-        if (!sse_scan_line(parser->buf + read, parser->buf_len - read,
+        if (!sse_scan_line(parser->buf + parser->buf_read,
+                           parser->buf_len - parser->buf_read,
                            &line_len, &term_len)) {
             break; /* 尾部不完整行，等待更多数据 */
         }
@@ -261,21 +269,23 @@ cm_status_t cm_sse_parser_feed(cm_sse_parser_t *parser,
         if (line_len == 0) {
             /* 空行：事件边界，派发当前事件 */
             cm_status_t rc = sse_dispatch(parser, callback, userdata);
+            parser->buf_read += line_len + term_len;
             if (rc != CM_OK) return rc;
         } else {
-            bool ok = sse_consume_line(parser, parser->buf + read, line_len);
+            bool ok = sse_consume_line(parser, parser->buf + parser->buf_read, line_len);
+            parser->buf_read += line_len + term_len;
             if (!ok) {
+                parser->buf_read = 0;
                 parser->buf_len = 0;
                 return CM_ERR_PROTOCOL; /* 事件超限 */
             }
         }
 
-        read += line_len + term_len;
-        if (read >= parser->buf_len / 2) {
-            size_t kept = parser->buf_len - read;
-            if (kept > 0) memmove(parser->buf, parser->buf + read, kept);
+        if (parser->buf_read >= parser->buf_len / 2) {
+            size_t kept = parser->buf_len - parser->buf_read;
+            if (kept > 0) memmove(parser->buf, parser->buf + parser->buf_read, kept);
             parser->buf_len = kept;
-            read = 0;
+            parser->buf_read = 0;
         }
     }
 
@@ -287,26 +297,32 @@ cm_status_t cm_sse_parser_flush(cm_sse_parser_t *parser,
     if (parser == NULL) return CM_ERR_INVALID_ARGUMENT;
     /* 先消费剩余未终止的行（EOF 时最后一条行无换行也算完整），
      * 再将空余事件作为最终事件边界派发 */
-    size_t read = 0;
-    while (read < parser->buf_len) {
+    while (parser->buf_read < parser->buf_len) {
         size_t line_len = 0, term_len = 0;
-        if (sse_scan_line(parser->buf + read, parser->buf_len - read,
-                         &line_len, &term_len)) {
-            if (line_len > 0 && !sse_consume_line(parser, parser->buf + read, line_len)) {
+        if (sse_scan_line(parser->buf + parser->buf_read,
+                          parser->buf_len - parser->buf_read,
+                          &line_len, &term_len)) {
+            bool ok = (line_len == 0) ||
+                sse_consume_line(parser, parser->buf + parser->buf_read, line_len);
+            parser->buf_read += line_len + term_len;
+            if (!ok) {
+                parser->buf_read = 0;
                 parser->buf_len = 0;
                 return CM_ERR_PROTOCOL;
             }
-            read += line_len + term_len;
         } else {
             /* 最后一行（无行尾）：视为完整行 */
-            line_len = parser->buf_len - read;
-            if (line_len > 0 && !sse_consume_line(parser, parser->buf + read, line_len)) {
+            line_len = parser->buf_len - parser->buf_read;
+            if (line_len > 0 && !sse_consume_line(parser, parser->buf + parser->buf_read, line_len)) {
+                parser->buf_read = 0;
                 parser->buf_len = 0;
                 return CM_ERR_PROTOCOL;
             }
+            parser->buf_read = parser->buf_len;
             break;
         }
     }
+    parser->buf_read = 0;
     parser->buf_len = 0;
     return sse_dispatch(parser, callback, userdata);
 }

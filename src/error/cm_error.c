@@ -6,15 +6,19 @@
 /* 内部错误存储：自带内存，生命周期独立于 client 与 response */
 #define CM_ERROR_INLINE_SIZE 256
 
+typedef struct cm_error_chunk {
+    struct cm_error_chunk *next;
+    char data[];
+} cm_error_chunk_t;
+
 struct cm_error_storage {
     const cm_allocator_t *allocator;
     char inline_buf[CM_ERROR_INLINE_SIZE];
-    char *heap_buf;
-    size_t heap_cap;
-    size_t heap_len;
+    size_t inline_used;
+    cm_error_chunk_t *chunks;
 };
 
-/* 将字符串复制到存储中，返回指向存储的 cm_str_view_t */
+/* 将字符串复制到存储中，返回指向存储的 cm_str_view_t（保证已写入视图指针不失效） */
 static cm_str_view_t cm_error_store_str(
     cm_error_storage_t *storage,
     const char *src,
@@ -27,35 +31,18 @@ static cm_str_view_t cm_error_store_str(
     size_t total = len + 1; /* 包含 NUL 终止，方便调试打印 */
     char *dst;
 
-    if (total <= CM_ERROR_INLINE_SIZE && storage->heap_buf == NULL) {
-        dst = storage->inline_buf;
+    if (total <= CM_ERROR_INLINE_SIZE - storage->inline_used) {
+        dst = storage->inline_buf + storage->inline_used;
+        storage->inline_used += total;
     } else {
-        if (storage->heap_buf == NULL) {
-            /* 尚未分配堆缓冲 */
-            size_t cap = total < 1024 ? 1024 : total;
-            storage->heap_buf = storage->allocator->malloc_fn(
-                storage->allocator->ctx, cap);
-            if (storage->heap_buf == NULL) {
-                return (cm_str_view_t){ .data = NULL, .len = 0 };
-            }
-            storage->heap_cap = cap;
-            storage->heap_len = 0;
-        } else if (storage->heap_len + total > storage->heap_cap) {
-            /* 扩容 */
-            size_t new_cap = storage->heap_cap * 2;
-            while (new_cap < storage->heap_len + total) {
-                new_cap *= 2;
-            }
-            char *new_buf = storage->allocator->realloc_fn(
-                storage->allocator->ctx, storage->heap_buf, new_cap);
-            if (new_buf == NULL) {
-                return (cm_str_view_t){ .data = NULL, .len = 0 };
-            }
-            storage->heap_buf = new_buf;
-            storage->heap_cap = new_cap;
+        cm_error_chunk_t *chunk = storage->allocator->malloc_fn(
+            storage->allocator->ctx, sizeof(cm_error_chunk_t) + total);
+        if (chunk == NULL) {
+            return (cm_str_view_t){ .data = NULL, .len = 0 };
         }
-        dst = storage->heap_buf + storage->heap_len;
-        storage->heap_len += total;
+        chunk->next = storage->chunks;
+        storage->chunks = chunk;
+        dst = chunk->data;
     }
 
     memcpy(dst, src, len);
@@ -66,7 +53,7 @@ static cm_str_view_t cm_error_store_str(
 void cm_error_init(cm_error_t *error, const cm_allocator_t *allocator) {
     if (error == NULL) return;
 
-    if (allocator == NULL) {
+    if (allocator == NULL || allocator->malloc_fn == NULL || allocator->free_fn == NULL) {
         allocator = cm_default_allocator();
     }
 
@@ -82,9 +69,8 @@ void cm_error_init(cm_error_t *error, const cm_allocator_t *allocator) {
 
     memset(storage->inline_buf, 0, sizeof(storage->inline_buf));
     storage->allocator = allocator;
-    storage->heap_buf = NULL;
-    storage->heap_cap = 0;
-    storage->heap_len = 0;
+    storage->inline_used = 0;
+    storage->chunks = NULL;
 
     memset(error, 0, sizeof(*error));
     error->struct_size = (uint32_t)sizeof(cm_error_t);
@@ -93,6 +79,16 @@ void cm_error_init(cm_error_t *error, const cm_allocator_t *allocator) {
     error->retry_after_ms = 0;
     error->retryable = false;
     error->_storage = storage;
+}
+
+static void cm_error_free_chunks(cm_error_storage_t *storage) {
+    cm_error_chunk_t *c = storage->chunks;
+    while (c != NULL) {
+        cm_error_chunk_t *next = c->next;
+        storage->allocator->free_fn(storage->allocator->ctx, c);
+        c = next;
+    }
+    storage->chunks = NULL;
 }
 
 void cm_error_reset(cm_error_t *error) {
@@ -105,7 +101,8 @@ void cm_error_reset(cm_error_t *error) {
 
     cm_error_storage_t *storage = error->_storage;
     memset(storage->inline_buf, 0, sizeof(storage->inline_buf));
-    storage->heap_len = 0;
+    storage->inline_used = 0;
+    cm_error_free_chunks(storage);
 
     /* 所有 cm_str_view_t 字段清零，指向失效的旧存储 */
     error->provider_code = (cm_str_view_t){ .data = NULL, .len = 0 };
@@ -120,11 +117,7 @@ void cm_error_cleanup(cm_error_t *error) {
     cm_error_storage_t *storage = error->_storage;
     const cm_allocator_t *allocator = storage->allocator;
 
-    if (storage->heap_buf != NULL && allocator != NULL &&
-        allocator->free_fn != NULL) {
-        allocator->free_fn(allocator->ctx, storage->heap_buf);
-    }
-
+    cm_error_free_chunks(storage);
     allocator->free_fn(allocator->ctx, storage);
     error->_storage = NULL;
 
@@ -149,12 +142,24 @@ static void cm_error_set_field(
     *field = cm_error_store_str(error->_storage, src, len);
 }
 
-/* 公开的设置器，供内部模块调用（声明在 cm_error.h 中若需公开，
-   此处保持内部使用，通过 cm_error_reset + 直接字段赋值即可） */
-
-/* 设置错误信息的便捷函数（内部使用） */
 void cm_error_set_message(cm_error_t *error, const char *msg) {
     if (error == NULL) return;
     size_t len = msg ? strlen(msg) : 0;
     cm_error_set_field(error, &error->message, msg, len);
+}
+
+void cm_error_set_message_n(cm_error_t *error, const char *msg, size_t len) {
+    cm_error_set_field(error, &error->message, msg, len);
+}
+
+void cm_error_set_provider_code_n(cm_error_t *error, const char *code, size_t len) {
+    cm_error_set_field(error, &error->provider_code, code, len);
+}
+
+void cm_error_set_request_id_n(cm_error_t *error, const char *req_id, size_t len) {
+    cm_error_set_field(error, &error->request_id, req_id, len);
+}
+
+void cm_error_set_raw_json_n(cm_error_t *error, const char *json, size_t len) {
+    cm_error_set_field(error, &error->raw_error_json, json, len);
 }

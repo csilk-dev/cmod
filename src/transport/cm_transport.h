@@ -4,7 +4,8 @@
 #include "cm_adapter.h"
 #include "cm_cancel.h"
 #include "cm_error.h"
-#include "cm_sse_parser.h"
+#include "cm_stream_framer.h"
+#include <curl/curl.h>
 #include <stddef.h>
 #include <stdbool.h>
 
@@ -35,21 +36,31 @@ cm_status_t cm_transport_perform(
 
 void cm_transport_result_free(cm_transport_result_t *r);
 
-/* 流式执行：write callback 喂入 SSE parser，parser 回调驱动上层 */
+/* 流式执行：write callback 喂入 Stream Framer，非 2xx 捕获至 out_err_resp（可选） */
 cm_status_t cm_transport_perform_stream(
     void *pool,
     const cm_http_request_t *req,
     const cm_endpoint_config_t *endpoint,
     cm_cancel_token_t *cancel_token,
     size_t max_total_bytes,
-    cm_sse_parser_t *parser,
+    cm_stream_framer_t *framer,
     cm_sse_callback_fn sse_cb,
     void *sse_userdata,
     long *out_http_status,
     bool *out_request_sent,
+    cm_transport_result_t *out_err_resp,
     cm_error_t *error);
 
 /* HTTP 状态码 -> 统一状态码 */
 cm_status_t cm_status_from_http(long http_status);
+
+/* 内部共享辅助（供 multi 异步引擎复用） */
+struct curl_slist *cm_transport_build_headers(const cm_http_request_t *req,
+                                              const cm_endpoint_config_t *ep);
+int64_t cm_transport_parse_retry_after_ms(const cm_http_response_t *resp);
+cm_status_t cm_transport_map_curl_error(CURLcode rc, bool *sent);
+void cm_transport_apply_endpoint_opts(CURL *h, const cm_endpoint_config_t *ep,
+                                      bool stream, const cm_allocator_t *a,
+                                      char **out_ca_dup, char **out_proxy_dup);
 
 #endif

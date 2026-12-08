@@ -9,7 +9,7 @@ struct cm_cancel_token {
 };
 
 cm_cancel_token_t *cm_cancel_token_create(const cm_allocator_t *allocator) {
-    if (allocator == NULL) {
+    if (allocator == NULL || allocator->malloc_fn == NULL || allocator->free_fn == NULL) {
         allocator = cm_default_allocator();
     }
 
