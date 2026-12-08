@@ -410,6 +410,11 @@ static void finish_and_notify(cm_request_t *req, cm_status_t status,
 
     if (x && eng) cm_multi_xfer_free(eng, x);
 
+    /* Hold an extra reference during callback execution so that if the callback
+     * calls cm_request_destroy() (dropping the caller's ref), req is not freed
+     * before we return from finish_and_notify and call request_release() below. */
+    atomic_fetch_add(&req->ref_count, 1);
+
     if (req->op_type == CM_OP_EMBEDDING) {
         if (req->emb_done_cb) req->emb_done_cb(req, status, emb_resp, err, req->userdata);
     } else if (req->op_type == CM_OP_RERANK) {
@@ -417,6 +422,8 @@ static void finish_and_notify(cm_request_t *req, cm_status_t status,
     } else if (req->done_cb) {
         req->done_cb(req, status, chat_resp, err, req->userdata);
     }
+    /* Drop the callback-held reference, then the engine's reference. */
+    request_release(req);
     /* Release the engine's reference; caller's cm_request_destroy() holds the remaining ref if out_request != NULL */
     request_release(req);
 }
