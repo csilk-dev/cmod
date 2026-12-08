@@ -10,9 +10,9 @@
 #define CMODEL_FIXTURES_DIR "."
 #endif
 
-#if defined(CMODEL_HAVE_OPENAI_CHAT) || defined(CMODEL_HAVE_ANTHROPIC) || \
-    defined(CMODEL_HAVE_GEMINI) || defined(CMODEL_HAVE_DASHSCOPE) || \
-    defined(CMODEL_HAVE_OLLAMA)
+#if defined(CMODEL_HAVE_OPENAI_CHAT) || defined(CMODEL_HAVE_OPENAI_RESPONSES) || \
+    defined(CMODEL_HAVE_ANTHROPIC) || defined(CMODEL_HAVE_GEMINI) || \
+    defined(CMODEL_HAVE_DASHSCOPE) || defined(CMODEL_HAVE_OLLAMA)
 
 #define F_MAGIC 0xCAFE1234567890ABULL
 typedef struct { uint64_t magic; } f_hdr_t;
@@ -240,6 +240,38 @@ int main(void) {
         if (!replay_stream_fixture(CM_PROTOCOL_OPENAI_CHAT, "openai_chat_stream.sse", 7, &acc)) return 1;
         if (strcmp(acc.text, "Hello world") != 0 || !acc.got_finish ||
             acc.finish_reason != CM_FINISH_STOP || !acc.got_usage || acc.usage.total_tokens != 12) return 1;
+        passed++;
+    }
+#endif
+
+#ifdef CMODEL_HAVE_OPENAI_RESPONSES
+    {
+        f_ctx_t fctx = {0};
+        cm_allocator_t alloc = { &fctx, fmalloc, frealloc, ffree };
+        cm_error_t err; cm_error_init(&err, &alloc);
+        cm_result_t res = {0};
+
+        if (!run_sync_fixture(CM_PROTOCOL_OPENAI_RESPONSES, "openai_responses_chat.json", 200, &res, &err, &alloc)) return 1;
+        if (strcmp(res.request_id.data, "resp_fixture_01") != 0 ||
+            strcmp(res.thinking_text.data, "Checking weather first.") != 0 ||
+            strcmp(res.thinking_signature.data, "enc_resp_sig_1") != 0 ||
+            strcmp(res.message_text.data, "Let me look that up.") != 0 ||
+            res.tool_call_count != 1 || strcmp(res.tool_calls[0].id.data, "call_resp_9") != 0 ||
+            res.finish_reason != CM_FINISH_TOOL_CALL ||
+            res.usage.cached_tokens != 5 || res.usage.reasoning_tokens != 6) return 1;
+        cm_result_free(&res);
+        cm_error_cleanup(&err);
+        if (fctx.live != 0) return 1;
+
+        stream_acc_t acc;
+        if (!replay_stream_fixture(CM_PROTOCOL_OPENAI_RESPONSES, "openai_responses_stream.sse", 13, &acc)) return 1;
+        if (strcmp(acc.thinking, "think ") != 0 ||
+            strcmp(acc.text, "Hello Responses!") != 0 ||
+            !acc.got_tool || strcmp(acc.tool_id, "call_s1") != 0 ||
+            strcmp(acc.tool_name, "lookup") != 0 ||
+            strcmp(acc.tool_args, "{\"q\":\"ok\"}") != 0 ||
+            !acc.got_usage || acc.usage.total_tokens != 20 ||
+            !acc.got_finish || acc.finish_reason != CM_FINISH_TOOL_CALL) return 1;
         passed++;
     }
 #endif

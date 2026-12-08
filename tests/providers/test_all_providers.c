@@ -646,6 +646,102 @@ static int test_provider_edge_cases(void) {
     return (ok && pctx.live == 0) ? 0 : 1;
 }
 
+static int test_openai_responses(void) {
+    p_ctx_t pctx = {0};
+    cm_allocator_t alloc = { &pctx, pmalloc, prealloc, pfree };
+    const cm_protocol_adapter_vtable_t *v = cm_adapter_lookup(CM_PROTOCOL_OPENAI_RESPONSES);
+    if (!v || v->stream_framing != CM_STREAM_FRAMING_SSE) return 1;
+
+    cm_content_part_t sys_p; cm_content_part_init(&sys_p, CM_PART_TEXT);
+    sys_p.as.text = CM_STR_LIT("be brief");
+
+    cm_content_part_t usr_p[2];
+    cm_content_part_init(&usr_p[0], CM_PART_TEXT); usr_p[0].as.text = CM_STR_LIT("check");
+    cm_content_part_init(&usr_p[1], CM_PART_IMAGE_URL);
+    usr_p[1].as.media_url.url = CM_STR_LIT("https://img.test/x.png");
+    usr_p[1].as.media_url.detail = CM_STR_LIT("low");
+
+    cm_tool_call_t asst_tc = {
+        .id = CM_STR_LIT("call_1"),
+        .name = CM_STR_LIT("fn1"),
+        .arguments_json = CM_STR_LIT("{\"k\":1}")
+    };
+    cm_content_part_t tr_p; cm_content_part_init(&tr_p, CM_PART_TEXT);
+    tr_p.as.text = CM_STR_LIT("{\"v\":2}");
+
+    cm_message_t msgs[4];
+    cm_message_init(&msgs[0], CM_ROLE_SYSTEM); msgs[0].parts = &sys_p; msgs[0].part_count = 1;
+    cm_message_init(&msgs[1], CM_ROLE_USER); msgs[1].parts = usr_p; msgs[1].part_count = 2;
+    cm_message_init(&msgs[2], CM_ROLE_ASSISTANT); msgs[2].tool_calls = &asst_tc; msgs[2].tool_call_count = 1;
+    cm_message_init(&msgs[3], CM_ROLE_TOOL); msgs[3].tool_call_id = CM_STR_LIT("call_1");
+    msgs[3].parts = &tr_p; msgs[3].part_count = 1;
+
+    cm_tool_t tool; cm_tool_init(&tool);
+    tool.name = CM_STR_LIT("fn1");
+    tool.parameters_json_schema = CM_STR_LIT("{\"type\":\"object\"}");
+    tool.strict = true;
+
+    cm_chat_request_t req; cm_chat_request_init(&req);
+    req.messages = msgs; req.message_count = 4;
+    req.tools = &tool; req.tool_count = 1;
+    req.tool_choice.type = CM_TOOL_CHOICE_NAMED;
+    req.tool_choice.function_name = CM_STR_LIT("fn1");
+    req.options.has_max_output_tokens = true;
+    req.options.max_output_tokens = 512;
+    req.response_format_json = CM_STR_LIT("{\"type\":\"json_schema\",\"json_schema\":{\"schema\":{\"type\":\"object\"}}}");
+    req.provider_options_json = CM_STR_LIT("{\"openai_responses\":{\"store\":false}}");
+
+    cm_operation_t op = {
+        .op_type = CM_OP_CHAT, .chat_request = &req,
+        .base_url = CM_STR_LIT("https://api.openai.com/v1"),
+        .remote_model = CM_STR_LIT("gpt-4.1"),
+        .allocator = &alloc,
+    };
+    cm_credential_t cred = { .raw_secret = "sk-resp", .raw_secret_len = 7 };
+    cm_http_request_t hreq;
+    cm_error_t err; cm_error_init(&err, &alloc);
+    if (v->encode_request(NULL, &op, &cred, &hreq, &err) != CM_OK) return 1;
+
+    int ok = strcmp(hreq.url, "https://api.openai.com/v1/responses") == 0 &&
+             hreq.header_count == 2 &&
+             strcmp(hreq.headers[1], "Authorization: Bearer sk-resp") == 0;
+    yyjson_doc *doc = yyjson_read(hreq.body, hreq.body_len, 0);
+    ok = ok && doc != NULL;
+    if (doc) {
+        yyjson_val *root = yyjson_doc_get_root(doc);
+        ok = ok && strcmp(yyjson_get_str(yyjson_obj_get(root, "instructions")), "be brief") == 0 &&
+             yyjson_get_int(yyjson_obj_get(root, "max_output_tokens")) == 512 &&
+             yyjson_get_bool(yyjson_obj_get(root, "store")) == false;
+        yyjson_val *inp = yyjson_obj_get(root, "input");
+        ok = ok && yyjson_arr_size(inp) == 3;
+        ok = ok && strcmp(yyjson_get_str(yyjson_obj_get(yyjson_arr_get(inp, 1), "type")), "function_call") == 0;
+        ok = ok && strcmp(yyjson_get_str(yyjson_obj_get(yyjson_arr_get(inp, 2), "type")), "function_call_output") == 0;
+        yyjson_val *fmt = yyjson_obj_get(yyjson_obj_get(root, "text"), "format");
+        ok = ok && fmt && strcmp(yyjson_get_str(yyjson_obj_get(fmt, "type")), "json_schema") == 0;
+        yyjson_doc_free(doc);
+    }
+    v->free_http_request(NULL, &hreq);
+
+    /* incomplete + refusal + error decoding */
+    const char *rbody =
+        "{\"id\":\"resp_inc\",\"status\":\"incomplete\",\"incomplete_details\":{\"reason\":\"max_output_tokens\"},"
+        "\"output\":[{\"type\":\"message\",\"content\":[{\"type\":\"refusal\",\"refusal\":\"no\"}]}]}";
+    cm_http_response_t hr = { .http_status = 200, .body = rbody, .body_len = strlen(rbody) };
+    cm_result_t res = {0};
+    if (v->decode_response(NULL, &hr, &res, &alloc, &err) != CM_OK) return 1;
+    ok = ok && res.finish_reason == CM_FINISH_LENGTH &&
+         res.refusal_text.data && strcmp(res.refusal_text.data, "no") == 0;
+    cm_result_free(&res);
+
+    /* unsupported embedding */
+    cm_embedding_request_t ereq; cm_embedding_request_init(&ereq);
+    cm_operation_t eop = { .op_type = CM_OP_EMBEDDING, .embedding_request = &ereq, .allocator = &alloc };
+    ok = ok && v->encode_request(NULL, &eop, &cred, &hreq, &err) == CM_ERR_UNSUPPORTED;
+
+    cm_error_cleanup(&err);
+    return (ok && pctx.live == 0) ? 0 : 1;
+}
+
 int main(void) {
     if (test_anthropic() != 0) { fprintf(stderr, "anthropic test failed\n"); return 1; }
     if (test_gemini() != 0) { fprintf(stderr, "gemini test failed\n"); return 1; }
@@ -653,6 +749,7 @@ int main(void) {
     if (test_ollama() != 0) { fprintf(stderr, "ollama test failed\n"); return 1; }
     if (test_official_alignment_suite() != 0) { fprintf(stderr, "official alignment suite failed\n"); return 1; }
     if (test_provider_edge_cases() != 0) { fprintf(stderr, "provider edge cases failed\n"); return 1; }
-    printf("test_all_providers: all 5 protocol suites passed\n");
+    if (test_openai_responses() != 0) { fprintf(stderr, "openai responses test failed\n"); return 1; }
+    printf("test_all_providers: all 6 protocol suites passed\n");
     return 0;
 }

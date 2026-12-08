@@ -50,6 +50,7 @@ cc app.c $(pkg-config --cflags --libs cmodel-uv) -o app
 | `CMODEL_BUILD_SHARED` | `ON` | 构建共享库 `cmodel` |
 | `CMODEL_BUILD_STATIC` | `ON` | 构建静态库 `cmodel_static` |
 | `CMODEL_BUILD_OPENAI` | `ON` | 编译 OpenAI Chat 适配器 |
+| `CMODEL_BUILD_OPENAI_RESPONSES` | `ON` | 编译 OpenAI Responses 适配器 |
 | `CMODEL_BUILD_ANTHROPIC` | `ON` | 编译 Anthropic Messages 适配器 |
 | `CMODEL_BUILD_GEMINI` | `ON` | 编译 Gemini GenerateContent 适配器 |
 | `CMODEL_BUILD_DASHSCOPE` | `ON` | 编译 DashScope Native 适配器 |
@@ -72,7 +73,7 @@ cc app.c $(pkg-config --cflags --libs cmodel-uv) -o app
 | `CM_PROTOCOL_GEMINI` | 支持 | 支持 | 支持 | `CM_ERR_UNSUPPORTED` | SSE |
 | `CM_PROTOCOL_DASHSCOPE` | 支持 | 支持 | 支持 | 支持 | SSE |
 | `CM_PROTOCOL_OLLAMA` | 支持 | 支持 | 支持 | `CM_ERR_UNSUPPORTED` | NDJSON |
-| `CM_PROTOCOL_OPENAI_RESPONSES` | **v1.x ABI 预留** | **v1.x ABI 预留** | — | — | 返回 `CM_ERR_UNSUPPORTED` |
+| `CM_PROTOCOL_OPENAI_RESPONSES` | 支持 | 支持 | `CM_ERR_UNSUPPORTED` | `CM_ERR_UNSUPPORTED` | SSE |
 
 > **v1.x ABI 预留能力说明**：[cm_client.h](include/cmodel/cm_client.h) 与 [cm_message.h](include/cmodel/cm_message.h) 中声明的 `CM_CAP_AUDIO_INPUT` / `CM_CAP_AUDIO_OUTPUT` / `CM_CAP_VIDEO_INPUT` / `CM_CAP_FILE_INPUT` / `CM_CAP_IMAGE_GEN` 及对应 `CM_PART_AUDIO_*` / `CM_PART_VIDEO_*` / `CM_PART_FILE_*` / `CM_PART_REFUSAL` / `CM_PART_JSON` 属于 v1.x ABI 预留位，当前版本尚未实现（未支持协议返回 `CM_ERR_UNSUPPORTED` 或跳过）。Chat 适配器当前完整覆盖 `CM_PART_TEXT`、`CM_PART_THINKING`（含 Anthropic/Gemini 多轮 `signature`）、`CM_PART_IMAGE_URL` 与 `CM_PART_IMAGE_DATA`。
 
@@ -106,7 +107,7 @@ cc app.c $(pkg-config --cflags --libs cmodel-uv) -o app
 - **测试套件**（`tests/`）：
   - `unit/`：基础类型、错误处理、取消令牌、SSE/NDJSON Framer、transport/adapter 白盒单测
   - `compat/`：严格 C11 (`-std=c11 -Werror`) 与 C++11 (`-std=c++11 -Werror`) 头文件兼容编译测试
-  - `providers/` & `fixtures/`：五大协议编解码与录制 JSON/SSE/NDJSON 夹具回放（含毒丸自定义分配器零泄漏检查）
+  - `providers/` & `fixtures/`：六大协议编解码与录制 JSON/SSE/NDJSON 夹具回放（含毒丸自定义分配器零泄漏检查）
   - `integration/` & `concurrency/`：本地 mock HTTP server 端到端重试/取消/异步 `libuv`/64 并发线程验证
 - **Fuzzing 与微基准**：
   - `cmake -B build-fuzz -DCMAKE_C_COMPILER=clang -DCMODEL_ENABLE_FUZZ=ON`

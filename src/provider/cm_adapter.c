@@ -17,6 +17,9 @@ static pthread_mutex_t s_registry_lock = PTHREAD_MUTEX_INITIALIZER;
 #ifdef CMODEL_HAVE_OPENAI_CHAT
 extern void cm_openai_chat_adapter_register(void);
 #endif
+#ifdef CMODEL_HAVE_OPENAI_RESPONSES
+extern void cm_openai_responses_adapter_register(void);
+#endif
 #ifdef CMODEL_HAVE_ANTHROPIC
 extern void cm_anthropic_adapter_register(void);
 #endif
@@ -33,6 +36,9 @@ extern void cm_ollama_adapter_register(void);
 static void register_builtin_once(void) {
 #ifdef CMODEL_HAVE_OPENAI_CHAT
     cm_openai_chat_adapter_register();
+#endif
+#ifdef CMODEL_HAVE_OPENAI_RESPONSES
+    cm_openai_responses_adapter_register();
 #endif
 #ifdef CMODEL_HAVE_ANTHROPIC
     cm_anthropic_adapter_register();

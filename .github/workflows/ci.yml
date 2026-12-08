@@ -43,7 +43,7 @@ jobs:
             cc: gcc
             cxx: g++
             build_type: Debug
-            cmake_args: "-DCMODEL_BUILD_OPENAI=OFF -DCMODEL_BUILD_ANTHROPIC=OFF -DCMODEL_BUILD_GEMINI=OFF -DCMODEL_BUILD_DASHSCOPE=OFF -DCMODEL_BUILD_OLLAMA=OFF -DCMODEL_WITH_LIBUV=OFF"
+            cmake_args: "-DCMODEL_BUILD_OPENAI=OFF -DCMODEL_BUILD_OPENAI_RESPONSES=OFF -DCMODEL_BUILD_ANTHROPIC=OFF -DCMODEL_BUILD_GEMINI=OFF -DCMODEL_BUILD_DASHSCOPE=OFF -DCMODEL_BUILD_OLLAMA=OFF -DCMODEL_WITH_LIBUV=OFF"
           - name: ubuntu-static-only
             os: ubuntu-latest
             cc: gcc

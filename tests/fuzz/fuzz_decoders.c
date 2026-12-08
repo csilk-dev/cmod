@@ -31,6 +31,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
 
     static const cm_protocol_t protos[] = {
         CM_PROTOCOL_OPENAI_CHAT,
+        CM_PROTOCOL_OPENAI_RESPONSES,
         CM_PROTOCOL_ANTHROPIC,
         CM_PROTOCOL_GEMINI,
         CM_PROTOCOL_DASHSCOPE,
