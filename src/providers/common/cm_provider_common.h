@@ -70,6 +70,9 @@ void cm_populate_error_common(cm_error_t *error,
 /* 将 cm_role_t 映射为标准角色名 */
 const char *cm_role_name(cm_role_t role);
 
+/* 从 yyjson 数字数组拷贝到连续 double* 行 */
+bool cm_yy_copy_f64_row(yyjson_val *arr, double *dst, size_t dim);
+
 #ifdef __cplusplus
 }
 #endif

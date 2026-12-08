@@ -66,16 +66,92 @@ static cm_status_t gem_encode_request(
 {
     (void)adapter_ctx;
     memset(out, 0, sizeof(*out));
-    if (op == NULL || op->op_type != CM_OP_CHAT || op->chat_request == NULL) {
-        if (error) {
-            error->code = CM_ERR_UNSUPPORTED;
-            cm_error_set_message(error, "operation not supported by gemini chat");
-        }
-        return CM_ERR_UNSUPPORTED;
+    if (op == NULL) {
+        if (error) error->code = CM_ERR_INVALID_ARGUMENT;
+        return CM_ERR_INVALID_ARGUMENT;
     }
 
     const cm_allocator_t *a = cm_resolve_allocator(op->allocator);
     yyjson_alc alc = cm_yyjson_alc_from(a);
+
+    if (op->op_type == CM_OP_EMBEDDING) {
+        if (!op->embedding_request || !op->embedding_request->inputs ||
+            op->embedding_request->input_count == 0) {
+            if (error) error->code = CM_ERR_INVALID_ARGUMENT;
+            return CM_ERR_INVALID_ARGUMENT;
+        }
+        bool batch = op->embedding_request->input_count > 1;
+        out->url = gemini_build_url(a, op->base_url, op->remote_model,
+                                    batch ? ":batchEmbedContents" : ":embedContent");
+        if (!out->url) { if (error) error->code = CM_ERR_NO_MEMORY; return CM_ERR_NO_MEMORY; }
+        out->method = (char *)"POST";
+        out->allocator = a;
+
+        yyjson_mut_doc *doc = yyjson_mut_doc_new(&alc);
+        if (!doc) { cm_http_request_free_common(out); if (error) error->code = CM_ERR_NO_MEMORY; return CM_ERR_NO_MEMORY; }
+        yyjson_mut_val *root = yyjson_mut_obj(doc);
+        yyjson_mut_doc_set_root(doc, root);
+
+        if (!batch) {
+            const char *txt = op->embedding_request->inputs[0] ? op->embedding_request->inputs[0] : "";
+            yyjson_mut_val *content = yyjson_mut_obj(doc);
+            yyjson_mut_val *parts = yyjson_mut_arr(doc);
+            yyjson_mut_val *p = yyjson_mut_obj(doc);
+            yyjson_mut_obj_add_strcpy(doc, p, "text", txt);
+            yyjson_mut_arr_add_val(parts, p);
+            yyjson_mut_obj_add_val(doc, content, "parts", parts);
+            yyjson_mut_obj_add_val(doc, root, "content", content);
+        } else {
+            char *model_path = cm_str_cat_n(a, "models/", 7,
+                                            op->remote_model.data ? op->remote_model.data : "",
+                                            op->remote_model.len);
+            yyjson_mut_val *reqs = yyjson_mut_arr(doc);
+            for (size_t i = 0; i < op->embedding_request->input_count; i++) {
+                const char *txt = op->embedding_request->inputs[i] ? op->embedding_request->inputs[i] : "";
+                yyjson_mut_val *r = yyjson_mut_obj(doc);
+                if (model_path) yyjson_mut_obj_add_strcpy(doc, r, "model", model_path);
+                yyjson_mut_val *content = yyjson_mut_obj(doc);
+                yyjson_mut_val *parts = yyjson_mut_arr(doc);
+                yyjson_mut_val *p = yyjson_mut_obj(doc);
+                yyjson_mut_obj_add_strcpy(doc, p, "text", txt);
+                yyjson_mut_arr_add_val(parts, p);
+                yyjson_mut_obj_add_val(doc, content, "parts", parts);
+                yyjson_mut_obj_add_val(doc, r, "content", content);
+                yyjson_mut_arr_add_val(reqs, r);
+            }
+            if (model_path) a->free_fn(a->ctx, model_path);
+            yyjson_mut_obj_add_val(doc, root, "requests", reqs);
+        }
+
+        size_t blen = 0;
+        out->body = yyjson_mut_write_opts(doc, 0, &alc, &blen, NULL);
+        yyjson_mut_doc_free(doc);
+        if (!out->body) { cm_http_request_free_common(out); if (error) error->code = CM_ERR_NO_MEMORY; return CM_ERR_NO_MEMORY; }
+        out->body_len = blen;
+
+        bool has_key = (cred && cred->raw_secret && cred->raw_secret_len > 0);
+        size_t hcnt = has_key ? 2 : 1;
+        out->headers = (char **)a->malloc_fn(a->ctx, sizeof(char *) * hcnt);
+        if (!out->headers) { cm_http_request_free_common(out); if (error) error->code = CM_ERR_NO_MEMORY; return CM_ERR_NO_MEMORY; }
+        memset(out->headers, 0, sizeof(char *) * hcnt);
+        out->header_count = hcnt;
+        out->headers[0] = cm_str_dup_n(a, "Content-Type: application/json", 30);
+        if (has_key) {
+            out->headers[1] = cm_str_cat_n(a, "x-goog-api-key: ", 16, cred->raw_secret, cred->raw_secret_len);
+        }
+        for (size_t i = 0; i < hcnt; i++) {
+            if (!out->headers[i]) { cm_http_request_free_common(out); if (error) error->code = CM_ERR_NO_MEMORY; return CM_ERR_NO_MEMORY; }
+        }
+        return CM_OK;
+    }
+
+    if (op->op_type != CM_OP_CHAT || op->chat_request == NULL) {
+        if (error) {
+            error->code = CM_ERR_UNSUPPORTED;
+            cm_error_set_message(error, "operation not supported by gemini");
+        }
+        return CM_ERR_UNSUPPORTED;
+    }
     out->url = gemini_build_url(a, op->base_url, op->remote_model,
                                 op->stream ? ":streamGenerateContent?alt=sse"
                                            : ":generateContent");
@@ -411,6 +487,46 @@ static cm_status_t gem_decode_response(
         out->usage.reasoning_tokens = rt ? yyjson_get_uint(rt) : 0;
         out->usage.cached_tokens = cc ? yyjson_get_uint(cc) : 0;
         out->usage.available = true;
+    }
+
+    yyjson_val *single_emb = yyjson_obj_get(root, "embedding");
+    yyjson_val *batch_emb = yyjson_obj_get(root, "embeddings");
+    if (single_emb && yyjson_is_obj(single_emb)) {
+        out->op_type = CM_OP_EMBEDDING;
+        yyjson_val *vals = yyjson_obj_get(single_emb, "values");
+        size_t dim = yyjson_is_arr(vals) ? yyjson_arr_size(vals) : 0;
+        if (dim > 0) {
+            out->embeddings = out->allocator->malloc_fn(out->allocator->ctx, sizeof(double) * dim);
+            if (!out->embeddings) { yyjson_doc_free(doc); if (error) error->code = CM_ERR_NO_MEMORY; return CM_ERR_NO_MEMORY; }
+            cm_yy_copy_f64_row(vals, out->embeddings, dim);
+            out->embedding_count = 1;
+            out->embedding_dimension = dim;
+        }
+        yyjson_doc_free(doc);
+        return CM_OK;
+    }
+    if (batch_emb && yyjson_is_arr(batch_emb)) {
+        out->op_type = CM_OP_EMBEDDING;
+        size_t n = yyjson_arr_size(batch_emb);
+        if (n > 0) {
+            yyjson_val *e0 = yyjson_arr_get(batch_emb, 0);
+            yyjson_val *v0 = e0 ? yyjson_obj_get(e0, "values") : NULL;
+            size_t dim = yyjson_is_arr(v0) ? yyjson_arr_size(v0) : 0;
+            if (dim > 0) {
+                out->embeddings = out->allocator->malloc_fn(out->allocator->ctx, sizeof(double) * n * dim);
+                if (!out->embeddings) { yyjson_doc_free(doc); if (error) error->code = CM_ERR_NO_MEMORY; return CM_ERR_NO_MEMORY; }
+                memset(out->embeddings, 0, sizeof(double) * n * dim);
+                for (size_t i = 0; i < n; i++) {
+                    yyjson_val *item = yyjson_arr_get(batch_emb, i);
+                    yyjson_val *vals = item ? yyjson_obj_get(item, "values") : NULL;
+                    cm_yy_copy_f64_row(vals, out->embeddings + i * dim, dim);
+                }
+                out->embedding_count = n;
+                out->embedding_dimension = dim;
+            }
+        }
+        yyjson_doc_free(doc);
+        return CM_OK;
     }
 
     yyjson_val *cands = yyjson_obj_get(root, "candidates");

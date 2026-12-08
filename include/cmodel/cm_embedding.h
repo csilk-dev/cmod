@@ -38,6 +38,14 @@ cm_status_t cm_embeddings(
     cm_embedding_response_t **response,
     cm_error_t *error);
 
+size_t cm_embedding_response_get_count(const cm_embedding_response_t *response);
+size_t cm_embedding_response_get_dimension(const cm_embedding_response_t *response);
+const double *cm_embedding_response_get_vector(
+    const cm_embedding_response_t *response,
+    size_t index);
+const cm_usage_t *cm_embedding_response_get_usage(const cm_embedding_response_t *response);
+cm_str_view_t cm_embedding_response_get_request_id(const cm_embedding_response_t *response);
+
 void cm_embedding_response_destroy(cm_embedding_response_t *response);
 
 /* ========================================================================
@@ -69,6 +77,13 @@ cm_status_t cm_rerank(
     cm_cancel_token_t *cancel_token,
     cm_rerank_response_t **response,
     cm_error_t *error);
+
+size_t cm_rerank_response_get_count(const cm_rerank_response_t *response);
+const cm_rerank_result_t *cm_rerank_response_get_result(
+    const cm_rerank_response_t *response,
+    size_t index);
+const cm_usage_t *cm_rerank_response_get_usage(const cm_rerank_response_t *response);
+cm_str_view_t cm_rerank_response_get_request_id(const cm_rerank_response_t *response);
 
 void cm_rerank_response_destroy(cm_rerank_response_t *response);
 

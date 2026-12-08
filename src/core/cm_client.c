@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 199309L
 #include "cm_client.h"
+#include "cm_client_internal.h"
 #include "cm_allocator.h"
 #include "cm_error.h"
 #include "cm_response_internal.h"
@@ -415,24 +416,58 @@ static cm_chat_response_t *build_chat_response(
  * 同步 Chat（带保守重试）
  * ======================================================================== */
 
-cm_status_t cm_chat(
+cm_status_t cm_client_resolve_target(
     cm_client_t *client,
-    const cm_chat_request_t *request,
-    cm_cancel_token_t *cancel_token,
-    cm_chat_response_t **response,
+    cm_str_view_t model_id,
+    cm_capability_bits_t required_caps,
+    cm_resolved_target_t *out,
     cm_error_t *error)
 {
-    if (response != NULL) *response = NULL;
-    if (request == NULL) {
-        if (error != NULL) {
-            error->code = CM_ERR_INVALID_ARGUMENT;
-            cm_error_set_message(error, "request is NULL");
-        }
+    cm_resolved_t r;
+    cm_status_t rc = resolve_by_model_id(client, model_id, required_caps, &r, error);
+    if (rc != CM_OK) return rc;
+    out->model = &r.model->config;
+    out->endpoint = &r.endpoint->config;
+    out->adapter = r.adapter;
+    return CM_OK;
+}
+
+const cm_allocator_t *cm_client_allocator(const cm_client_t *client) {
+    return client ? client->allocator : cm_default_allocator();
+}
+
+cm_curl_pool_t *cm_client_pool(const cm_client_t *client) {
+    return client ? client->pool : NULL;
+}
+
+size_t cm_client_max_response_bytes(const cm_client_t *client) {
+    return client ? client->config.max_response_bytes : 0;
+}
+
+cm_chat_response_t *cm_chat_response_from_result(
+    const cm_allocator_t *alloc,
+    const cm_result_t *result,
+    cm_status_t *out_rc)
+{
+    return build_chat_response(alloc, result, out_rc);
+}
+
+cm_status_t cm_client_exec_sync(
+    cm_client_t *client,
+    cm_str_view_t model_id,
+    cm_capability_bits_t required_caps,
+    cm_operation_t *op,
+    cm_cancel_token_t *cancel_token,
+    cm_result_t *out_result,
+    cm_error_t *error)
+{
+    if (op == NULL || out_result == NULL) {
+        if (error) error->code = CM_ERR_INVALID_ARGUMENT;
         return CM_ERR_INVALID_ARGUMENT;
     }
 
     cm_resolved_t r;
-    cm_status_t rc = resolve_by_model_id(client, request->model_id, CM_CAP_CHAT, &r, error);
+    cm_status_t rc = resolve_by_model_id(client, model_id, required_caps, &r, error);
     if (rc != CM_OK) return rc;
 
     if (cancel_token && cm_cancel_token_is_cancelled(cancel_token)) {
@@ -450,22 +485,17 @@ cm_status_t cm_chat(
 
     {
         cm_credential_t cred = { .raw_secret = secret, .raw_secret_len = secret_len };
-        cm_operation_t op = {
-            .op_type = CM_OP_CHAT,
-            .chat_request = request,
-            .cancel_token = cancel_token,
-            .base_url = r.endpoint->config.base_url,
-            .remote_model = r.model->config.remote_model,
-            .model_max_output_tokens = r.model->config.max_output_tokens,
-            .model_provider_options_json = r.model->config.provider_options_json,
-            .stream = false,
-            .allocator = client->allocator,
-        };
+        op->cancel_token = cancel_token;
+        op->base_url = r.endpoint->config.base_url;
+        op->remote_model = r.model->config.remote_model;
+        op->model_max_output_tokens = r.model->config.max_output_tokens;
+        op->model_provider_options_json = r.model->config.provider_options_json;
+        op->allocator = client->allocator;
 
         const int max_attempts = 3;
         for (int attempt = 0; attempt < max_attempts; attempt++) {
             cm_http_request_t http_req;
-            rc = r.adapter->encode_request(NULL, &op, &cred, &http_req, error);
+            rc = r.adapter->encode_request(NULL, op, &cred, &http_req, error);
             if (rc != CM_OK) goto cleanup_secret;
 
             cm_transport_result_t tres;
@@ -478,17 +508,12 @@ cm_status_t cm_chat(
             bool retryable = cm_should_retry(rc, tres.http_status,
                                              tres.request_sent, false);
             if (rc == CM_OK || !retryable || attempt == max_attempts - 1) {
-                /* 全部尝试结束，立即擦除栈上凭证 */
                 memset_explicit(secret, sizeof(secret), sizeof(secret));
 
                 if (rc == CM_OK) {
-                    cm_result_t result = {0};
-                    rc = r.adapter->decode_response(NULL, &tres.resp, &result,
+                    memset(out_result, 0, sizeof(*out_result));
+                    rc = r.adapter->decode_response(NULL, &tres.resp, out_result,
                                                     client->allocator, error);
-                    if (rc == CM_OK && response != NULL) {
-                        *response = build_chat_response(client->allocator, &result, &rc);
-                    }
-                    cm_result_free(&result);
                 } else if (tres.http_status >= 400 && r.adapter->decode_error != NULL) {
                     r.adapter->decode_error(NULL, &tres.resp, error);
                 }
@@ -517,6 +542,37 @@ cm_status_t cm_chat(
 
 cleanup_secret:
     memset_explicit(secret, sizeof(secret), sizeof(secret));
+    return rc;
+}
+
+cm_status_t cm_chat(
+    cm_client_t *client,
+    const cm_chat_request_t *request,
+    cm_cancel_token_t *cancel_token,
+    cm_chat_response_t **response,
+    cm_error_t *error)
+{
+    if (response != NULL) *response = NULL;
+    if (request == NULL) {
+        if (error != NULL) {
+            error->code = CM_ERR_INVALID_ARGUMENT;
+            cm_error_set_message(error, "request is NULL");
+        }
+        return CM_ERR_INVALID_ARGUMENT;
+    }
+
+    cm_operation_t op = {
+        .op_type = CM_OP_CHAT,
+        .chat_request = request,
+        .stream = false,
+    };
+    cm_result_t result = {0};
+    cm_status_t rc = cm_client_exec_sync(client, request->model_id, CM_CAP_CHAT,
+                                         &op, cancel_token, &result, error);
+    if (rc == CM_OK && response != NULL) {
+        *response = build_chat_response(client->allocator, &result, &rc);
+    }
+    cm_result_free(&result);
     return rc;
 }
 

@@ -297,3 +297,14 @@ const char *cm_role_name(cm_role_t role) {
     }
     return "user";
 }
+
+bool cm_yy_copy_f64_row(yyjson_val *arr, double *dst, size_t dim) {
+    if (!arr || !yyjson_is_arr(arr) || yyjson_arr_size(arr) != dim || !dst) {
+        return false;
+    }
+    for (size_t i = 0; i < dim; i++) {
+        yyjson_val *v = yyjson_arr_get(arr, i);
+        dst[i] = yyjson_get_num(v);
+    }
+    return true;
+}

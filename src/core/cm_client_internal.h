@@ -1,0 +1,47 @@
+#ifndef CM_CLIENT_INTERNAL_H
+#define CM_CLIENT_INTERNAL_H
+
+#include "cm_client.h"
+#include "cm_adapter.h"
+#include "cm_curl_pool.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct {
+    const cm_model_config_t *model;
+    const cm_endpoint_config_t *endpoint;
+    const cm_protocol_adapter_vtable_t *adapter;
+} cm_resolved_target_t;
+
+cm_status_t cm_client_resolve_target(
+    cm_client_t *client,
+    cm_str_view_t model_id,
+    cm_capability_bits_t required_caps,
+    cm_resolved_target_t *out,
+    cm_error_t *error);
+
+const cm_allocator_t *cm_client_allocator(const cm_client_t *client);
+cm_curl_pool_t *cm_client_pool(const cm_client_t *client);
+size_t cm_client_max_response_bytes(const cm_client_t *client);
+
+cm_chat_response_t *cm_chat_response_from_result(
+    const cm_allocator_t *alloc,
+    const cm_result_t *result,
+    cm_status_t *out_rc);
+
+cm_status_t cm_client_exec_sync(
+    cm_client_t *client,
+    cm_str_view_t model_id,
+    cm_capability_bits_t required_caps,
+    cm_operation_t *op,
+    cm_cancel_token_t *cancel_token,
+    cm_result_t *out_result,
+    cm_error_t *error);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* CM_CLIENT_INTERNAL_H */
