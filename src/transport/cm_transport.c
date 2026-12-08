@@ -265,6 +265,22 @@ static void setup_request_method_and_url(CURL *h, const cm_http_request_t *req,
     }
 }
 
+static void *tr_yy_malloc(void *ctx, size_t size) {
+    const cm_allocator_t *a = (const cm_allocator_t *)ctx;
+    return a->malloc_fn(a->ctx, size ? size : 1);
+}
+
+static void *tr_yy_realloc(void *ctx, void *ptr, size_t old_size, size_t size) {
+    (void)old_size;
+    const cm_allocator_t *a = (const cm_allocator_t *)ctx;
+    return a->realloc_fn(a->ctx, ptr, size ? size : 1);
+}
+
+static void tr_yy_free(void *ctx, void *ptr) {
+    const cm_allocator_t *a = (const cm_allocator_t *)ctx;
+    if (ptr != NULL) a->free_fn(a->ctx, ptr);
+}
+
 struct curl_slist *cm_transport_build_headers(const cm_http_request_t *req,
                                               const cm_endpoint_config_t *ep) {
     struct curl_slist *list = NULL;
@@ -278,8 +294,21 @@ struct curl_slist *cm_transport_build_headers(const cm_http_request_t *req,
     /* endpoint 级附加 Header：{"key":"value",...} JSON */
     if (ep != NULL && ep->extra_headers_json.data != NULL &&
         ep->extra_headers_json.len > 0) {
-        yyjson_doc *doc = yyjson_read(ep->extra_headers_json.data,
-                                       ep->extra_headers_json.len, 0);
+        const cm_allocator_t *a = (req != NULL && req->allocator != NULL &&
+                                   req->allocator->malloc_fn != NULL &&
+                                   req->allocator->realloc_fn != NULL &&
+                                   req->allocator->free_fn != NULL)
+                                      ? req->allocator
+                                      : cm_default_allocator();
+        yyjson_alc alc = {
+            .malloc = tr_yy_malloc,
+            .realloc = tr_yy_realloc,
+            .free = tr_yy_free,
+            .ctx = (void *)a,
+        };
+        yyjson_doc *doc = yyjson_read_opts(
+            (char *)(uintptr_t)ep->extra_headers_json.data,
+            ep->extra_headers_json.len, 0, &alc, NULL);
         if (doc != NULL && yyjson_is_obj(yyjson_doc_get_root(doc))) {
             yyjson_obj_iter iter;
             yyjson_val *key;
@@ -293,13 +322,13 @@ struct curl_slist *cm_transport_build_headers(const cm_http_request_t *req,
                     if (yyjson_is_str(item)) {
                         vstr = yyjson_get_str(item);
                     } else {
-                        printed = yyjson_val_write(item, 0, NULL);
+                        printed = yyjson_val_write_opts(item, 0, &alc, NULL, NULL);
                         vstr = printed;
                     }
                     if (vstr != NULL) {
                         size_t klen = strlen(kstr);
                         size_t vlen = strlen(vstr);
-                        char *line2 = malloc(klen + 2 + vlen + 1);
+                        char *line2 = a->malloc_fn(a->ctx, klen + 2 + vlen + 1);
                         if (line2 != NULL) {
                             memcpy(line2, kstr, klen);
                             line2[klen] = ':';
@@ -307,10 +336,10 @@ struct curl_slist *cm_transport_build_headers(const cm_http_request_t *req,
                             memcpy(line2 + klen + 2, vstr, vlen);
                             line2[klen + 2 + vlen] = '\0';
                             list = curl_slist_append(list, line2);
-                            free(line2);
+                            a->free_fn(a->ctx, line2);
                         }
                     }
-                    free(printed);
+                    if (printed != NULL) a->free_fn(a->ctx, printed);
                 }
             }
         }

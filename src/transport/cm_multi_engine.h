@@ -52,15 +52,15 @@ typedef struct {
     void *userdata;
 } cm_multi_submit_t;
 
-cm_multi_engine_t *cm_multi_engine_create(
+CM_API cm_multi_engine_t *cm_multi_engine_create(
     cm_curl_pool_t *pool,
     const cm_allocator_t *allocator,
     const cm_loop_driver_vtable_t *driver,
     cm_error_t *error);
 
-void cm_multi_engine_destroy(cm_multi_engine_t *engine);
+CM_API void cm_multi_engine_destroy(cm_multi_engine_t *engine);
 
-size_t cm_multi_engine_active_count(const cm_multi_engine_t *engine);
+CM_API size_t cm_multi_engine_active_count(const cm_multi_engine_t *engine);
 
 cm_multi_xfer_t *cm_multi_engine_submit(
     cm_multi_engine_t *engine,
@@ -88,10 +88,10 @@ void cm_multi_xfer_cancel(cm_multi_engine_t *engine, cm_multi_xfer_t *xfer);
 void cm_multi_xfer_free(cm_multi_engine_t *engine, cm_multi_xfer_t *xfer);
 
 /* 由事件循环驱动回调调用 */
-void cm_multi_engine_socket_action(cm_multi_engine_t *engine,
-                                   curl_socket_t s, int ev_bitmask);
-void cm_multi_engine_timeout(cm_multi_engine_t *engine);
-void cm_multi_engine_process_wakeups(cm_multi_engine_t *engine);
+CM_API void cm_multi_engine_socket_action(cm_multi_engine_t *engine,
+                                          curl_socket_t s, int ev_bitmask);
+CM_API void cm_multi_engine_timeout(cm_multi_engine_t *engine);
+CM_API void cm_multi_engine_process_wakeups(cm_multi_engine_t *engine);
 
 #ifdef __cplusplus
 }

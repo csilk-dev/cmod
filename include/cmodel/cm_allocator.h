@@ -23,7 +23,7 @@ typedef struct {
 } cm_allocator_t;
 
 /* 返回默认分配器（基于 malloc/realloc/free） */
-const cm_allocator_t *cm_default_allocator(void);
+CM_API const cm_allocator_t *cm_default_allocator(void);
 
 #ifdef __cplusplus
 }

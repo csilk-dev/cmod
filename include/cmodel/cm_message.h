@@ -72,7 +72,7 @@ typedef struct {
     } as;
 } cm_content_part_t;
 
-void cm_content_part_init(cm_content_part_t *part, cm_part_type_t type);
+CM_API void cm_content_part_init(cm_content_part_t *part, cm_part_type_t type);
 
 /* ========================================================================
  * 工具调用表达（SDK 层统一表示，不执行工具）
@@ -100,7 +100,7 @@ typedef struct {
     cm_str_view_t provider_metadata_json; /* 厂商特有元数据，namespaced */
 } cm_message_t;
 
-void cm_message_init(cm_message_t *msg, cm_role_t role);
+CM_API void cm_message_init(cm_message_t *msg, cm_role_t role);
 
 #ifdef __cplusplus
 }

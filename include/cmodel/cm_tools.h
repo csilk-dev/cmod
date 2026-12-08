@@ -20,7 +20,7 @@ typedef struct {
     bool strict; /* 仅在目标协议确实支持严格约束时映射，不静默承诺 */
 } cm_tool_t;
 
-void cm_tool_init(cm_tool_t *tool);
+CM_API void cm_tool_init(cm_tool_t *tool);
 
 /* ========================================================================
  * Tool Choice

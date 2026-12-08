@@ -38,7 +38,7 @@ typedef struct {
     size_t stop_sequence_count;
 } cm_generation_options_t;
 
-void cm_generation_options_init(cm_generation_options_t *opts);
+CM_API void cm_generation_options_init(cm_generation_options_t *opts);
 
 /* ========================================================================
  * Chat 请求
@@ -57,7 +57,7 @@ typedef struct {
     cm_str_view_t provider_options_json;  /* namespaced 厂商选项，不得含凭证 */
 } cm_chat_request_t;
 
-void cm_chat_request_init(cm_chat_request_t *req);
+CM_API void cm_chat_request_init(cm_chat_request_t *req);
 
 /* ========================================================================
  * Finish Reason

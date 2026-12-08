@@ -19,7 +19,7 @@ typedef struct {
     size_t input_count;
 } cm_embedding_request_t;
 
-void cm_embedding_request_init(cm_embedding_request_t *req);
+CM_API void cm_embedding_request_init(cm_embedding_request_t *req);
 
 typedef struct {
     uint32_t struct_size;
@@ -31,22 +31,22 @@ typedef struct {
 
 typedef struct cm_embedding_response cm_embedding_response_t;
 
-cm_status_t cm_embeddings(
+CM_API cm_status_t cm_embeddings(
     cm_client_t *client,
     const cm_embedding_request_t *request,
     cm_cancel_token_t *cancel_token,
     cm_embedding_response_t **response,
     cm_error_t *error);
 
-size_t cm_embedding_response_get_count(const cm_embedding_response_t *response);
-size_t cm_embedding_response_get_dimension(const cm_embedding_response_t *response);
-const double *cm_embedding_response_get_vector(
+CM_API size_t cm_embedding_response_get_count(const cm_embedding_response_t *response);
+CM_API size_t cm_embedding_response_get_dimension(const cm_embedding_response_t *response);
+CM_API const double *cm_embedding_response_get_vector(
     const cm_embedding_response_t *response,
     size_t index);
-const cm_usage_t *cm_embedding_response_get_usage(const cm_embedding_response_t *response);
-cm_str_view_t cm_embedding_response_get_request_id(const cm_embedding_response_t *response);
+CM_API const cm_usage_t *cm_embedding_response_get_usage(const cm_embedding_response_t *response);
+CM_API cm_str_view_t cm_embedding_response_get_request_id(const cm_embedding_response_t *response);
 
-void cm_embedding_response_destroy(cm_embedding_response_t *response);
+CM_API void cm_embedding_response_destroy(cm_embedding_response_t *response);
 
 /* ========================================================================
  * Rerank 请求/响应（Phase 4）
@@ -61,7 +61,7 @@ typedef struct {
     int64_t top_n;
 } cm_rerank_request_t;
 
-void cm_rerank_request_init(cm_rerank_request_t *req);
+CM_API void cm_rerank_request_init(cm_rerank_request_t *req);
 
 typedef struct {
     uint32_t struct_size;
@@ -71,21 +71,21 @@ typedef struct {
 
 typedef struct cm_rerank_response cm_rerank_response_t;
 
-cm_status_t cm_rerank(
+CM_API cm_status_t cm_rerank(
     cm_client_t *client,
     const cm_rerank_request_t *request,
     cm_cancel_token_t *cancel_token,
     cm_rerank_response_t **response,
     cm_error_t *error);
 
-size_t cm_rerank_response_get_count(const cm_rerank_response_t *response);
-const cm_rerank_result_t *cm_rerank_response_get_result(
+CM_API size_t cm_rerank_response_get_count(const cm_rerank_response_t *response);
+CM_API const cm_rerank_result_t *cm_rerank_response_get_result(
     const cm_rerank_response_t *response,
     size_t index);
-const cm_usage_t *cm_rerank_response_get_usage(const cm_rerank_response_t *response);
-cm_str_view_t cm_rerank_response_get_request_id(const cm_rerank_response_t *response);
+CM_API const cm_usage_t *cm_rerank_response_get_usage(const cm_rerank_response_t *response);
+CM_API cm_str_view_t cm_rerank_response_get_request_id(const cm_rerank_response_t *response);
 
-void cm_rerank_response_destroy(cm_rerank_response_t *response);
+CM_API void cm_rerank_response_destroy(cm_rerank_response_t *response);
 
 #ifdef __cplusplus
 }

@@ -75,7 +75,7 @@ typedef struct {
     size_t max_idle_connections;    /* 同步 easy handle 池上限，默认 16 */
 } cm_client_config_t;
 
-void cm_client_config_init(cm_client_config_t *config);
+CM_API void cm_client_config_init(cm_client_config_t *config);
 
 /* ========================================================================
  * Endpoint 配置：凭证由回调提供，Adapter 决定注入位置
@@ -104,7 +104,7 @@ typedef struct {
     cm_str_view_t extra_headers_json;
 } cm_endpoint_config_t;
 
-void cm_endpoint_config_init(cm_endpoint_config_t *config);
+CM_API void cm_endpoint_config_init(cm_endpoint_config_t *config);
 
 /* ========================================================================
  * Model 配置
@@ -121,36 +121,36 @@ typedef struct {
     cm_str_view_t provider_options_json;
 } cm_model_config_t;
 
-void cm_model_config_init(cm_model_config_t *config);
+CM_API void cm_model_config_init(cm_model_config_t *config);
 
 /* ========================================================================
  * Client 生命周期
  * ======================================================================== */
 
-cm_client_t *cm_client_create(
+CM_API cm_client_t *cm_client_create(
     const cm_client_config_t *config,
     cm_error_t *error);
 
-cm_status_t cm_client_add_endpoint(
+CM_API cm_status_t cm_client_add_endpoint(
     cm_client_t *client,
     const cm_endpoint_config_t *config,
     cm_error_t *error);
 
-cm_status_t cm_client_add_model(
+CM_API cm_status_t cm_client_add_model(
     cm_client_t *client,
     const cm_model_config_t *config,
     cm_error_t *error);
 
 /* 注册表冻结：调用后 Endpoint/Model 只读，运行期间无锁读取 */
-cm_status_t cm_client_start(cm_client_t *client, cm_error_t *error);
+CM_API cm_status_t cm_client_start(cm_client_t *client, cm_error_t *error);
 
-void cm_client_destroy(cm_client_t *client);
+CM_API void cm_client_destroy(cm_client_t *client);
 
 /* ========================================================================
  * 核心调用：同步 Chat
  * ======================================================================== */
 
-cm_status_t cm_chat(
+CM_API cm_status_t cm_chat(
     cm_client_t *client,
     const cm_chat_request_t *request,
     cm_cancel_token_t *cancel_token, /* 可为 NULL */
@@ -161,7 +161,7 @@ cm_status_t cm_chat(
  * 核心调用：流式 Chat（SSE）
  * ======================================================================== */
 
-cm_status_t cm_chat_stream(
+CM_API cm_status_t cm_chat_stream(
     cm_client_t *client,
     const cm_chat_request_t *request,
     cm_cancel_token_t *cancel_token, /* 可为 NULL */
@@ -170,7 +170,7 @@ cm_status_t cm_chat_stream(
     cm_error_t *error);
 
 /* ========================================================================
- * 异步 API（Phase 5，此处仅声明原型）
+ * 异步 API（Phase 5）
  * ======================================================================== */
 
 typedef void (*cm_async_callback_fn)(
@@ -180,7 +180,7 @@ typedef void (*cm_async_callback_fn)(
     const cm_error_t *error,
     void *userdata);
 
-cm_status_t cm_chat_async(
+CM_API cm_status_t cm_chat_async(
     cm_client_t *client,
     const cm_chat_request_t *request,
     cm_async_callback_fn callback,
@@ -188,7 +188,7 @@ cm_status_t cm_chat_async(
     cm_request_t **out_request,
     cm_error_t *error);
 
-cm_status_t cm_chat_stream_async(
+CM_API cm_status_t cm_chat_stream_async(
     cm_client_t *client,
     const cm_chat_request_t *request,
     cm_event_callback_fn stream_callback,
@@ -197,9 +197,9 @@ cm_status_t cm_chat_stream_async(
     cm_request_t **out_request,
     cm_error_t *error);
 
-cm_status_t cm_request_cancel(cm_request_t *request);
+CM_API cm_status_t cm_request_cancel(cm_request_t *request);
 
-void cm_request_destroy(cm_request_t *request);
+CM_API void cm_request_destroy(cm_request_t *request);
 
 #ifdef __cplusplus
 }

@@ -38,16 +38,16 @@ typedef struct {
 } cm_error_t;
 
 /* 初始化错误对象（allocator 可为 NULL，表示使用默认分配器） */
-void cm_error_init(cm_error_t *error, const cm_allocator_t *allocator);
+CM_API void cm_error_init(cm_error_t *error, const cm_allocator_t *allocator);
 
 /* 重置错误内容，但保留分配器与存储 */
-void cm_error_reset(cm_error_t *error);
+CM_API void cm_error_reset(cm_error_t *error);
 
 /* 释放内部存储，调用后所有 cm_str_view_t 字段失效 */
-void cm_error_cleanup(cm_error_t *error);
+CM_API void cm_error_cleanup(cm_error_t *error);
 
 /* 设置错误消息（内部存储拷贝，供各模块调用） */
-void cm_error_set_message(cm_error_t *error, const char *msg);
+CM_API void cm_error_set_message(cm_error_t *error, const char *msg);
 
 #ifdef __cplusplus
 }

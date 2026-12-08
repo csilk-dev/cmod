@@ -35,11 +35,7 @@ typedef struct cm_uv_ctx {
 } cm_uv_ctx_t;
 
 static void maybe_free_uv_ctx(cm_uv_ctx_t *ctx) {
-    if (ctx->detaching && ctx->open_handles == 0) {
-        if (ctx->engine) {
-            cm_multi_engine_destroy(ctx->engine);
-            ctx->engine = NULL;
-        }
+    if (ctx->detaching && ctx->open_handles == 0 && ctx->engine == NULL) {
         ctx->allocator->free_fn(ctx->allocator->ctx, ctx);
     }
 }
@@ -84,6 +80,10 @@ static int uv_driver_watch_socket(void *driver_ctx, curl_socket_t s,
             uv_close((uv_handle_t *)&p->poll, on_poll_closed);
             *socket_ctx = NULL;
         }
+        return 0;
+    }
+
+    if (ctx->detaching) {
         return 0;
     }
 
@@ -278,6 +278,12 @@ cm_status_t cm_uv_detach(cm_client_t *client, cm_error_t *error) {
 
     cm_client_set_loop_bridge(client, NULL, NULL, NULL);
     ctx->detaching = true;
+    /* 先销毁 CURLM 引擎，避免在 handle 归零后由 cleanup 回调触发新 poll 分配 */
+    if (ctx->engine) {
+        cm_multi_engine_t *eng = ctx->engine;
+        ctx->engine = NULL;
+        cm_multi_engine_destroy(eng);
+    }
     uv_timer_stop(&ctx->multi_timer);
     uv_close((uv_handle_t *)&ctx->multi_timer, on_core_handle_closed);
     uv_close((uv_handle_t *)&ctx->wake_async, on_core_handle_closed);

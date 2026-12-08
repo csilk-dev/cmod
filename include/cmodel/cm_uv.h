@@ -21,13 +21,13 @@ typedef struct uv_loop_s uv_loop_t;
 #endif
 
 /* 将 client 附加到 libuv 事件循环 */
-cm_status_t cm_uv_attach(
+CM_API cm_status_t cm_uv_attach(
     cm_client_t *client,
     uv_loop_t *loop,
     cm_error_t *error);
 
 /* 从事件循环分离（先确保活跃请求已停止或完成迁移） */
-cm_status_t cm_uv_detach(
+CM_API cm_status_t cm_uv_detach(
     cm_client_t *client,
     cm_error_t *error);
 
