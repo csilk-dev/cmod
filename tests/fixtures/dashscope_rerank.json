@@ -1,0 +1,12 @@
+{
+  "request_id": "ds-rerank-fixture-01",
+  "output": {
+    "results": [
+      { "index": 2, "relevance_score": 0.96 },
+      { "index": 0, "relevance_score": 0.54 }
+    ]
+  },
+  "usage": {
+    "total_tokens": 35
+  }
+}

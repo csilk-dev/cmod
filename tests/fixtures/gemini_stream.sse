@@ -1,0 +1,4 @@
+data: {"candidates":[{"content":{"role":"model","parts":[{"thought":true,"text":"plan "}]},"finishReason":null}]}
+
+data: {"candidates":[{"content":{"role":"model","parts":[{"text":"hello gemini"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":9,"candidatesTokenCount":4,"totalTokenCount":13}}
+
