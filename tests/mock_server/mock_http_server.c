@@ -192,6 +192,25 @@ static void handle_client(cm_mock_server_t *srv, int cfd) {
         const char *ev2 = "data: {broken_json\n\n";
         send_all(cfd, ev1, strlen(ev1));
         send_all(cfd, ev2, strlen(ev2));
+    } else if (strstr(body, "\"stream-retry-429\"") != NULL) {
+        int seq = atomic_fetch_add(&srv->retry_seq, 1);
+        if (seq == 0) {
+            send_json(cfd, 429, "Too Many Requests",
+                      "Retry-After: 0\r\nX-Request-Id: req_sretry_0\r\n",
+                      "{\"error\":{\"message\":\"stream busy\",\"code\":\"rate_limit\"}}");
+        } else {
+            const char *hdr =
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+            send_all(cfd, hdr, strlen(hdr));
+            const char *ev1 = "data: {\"id\":\"sr1\",\"choices\":[{\"delta\":{\"content\":\"hi retried\"},\"finish_reason\":\"stop\"}]}\n\n";
+            const char *ev2 = "data: [DONE]\n\n";
+            send_all(cfd, ev1, strlen(ev1));
+            send_all(cfd, ev2, strlen(ev2));
+        }
+    } else if (strstr(body, "\"budget-429\"") != NULL) {
+        send_json(cfd, 429, "Too Many Requests",
+                  "Retry-After: 1\r\nX-Request-Id: req_budget_429\r\n",
+                  "{\"error\":{\"message\":\"over budget\",\"code\":\"rate_limit\"}}");
     } else if (strstr(body, "\"retry-429\"") != NULL) {
         int seq = atomic_fetch_add(&srv->retry_seq, 1);
         if (seq == 0) {

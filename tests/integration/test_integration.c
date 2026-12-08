@@ -148,6 +148,13 @@ static cm_client_t *make_test_client(uint16_t port) {
     m_to.capabilities.known = CM_CAP_CHAT; m_to.capabilities.supported = CM_CAP_CHAT;
     cm_client_add_model(c, &m_to, NULL);
 
+    cm_model_config_t m_sretry; cm_model_config_init(&m_sretry);
+    m_sretry.id = CM_STR_LIT("stream-retry-429"); m_sretry.endpoint_id = CM_STR_LIT("oa");
+    m_sretry.remote_model = CM_STR_LIT("stream-retry-429");
+    m_sretry.capabilities.known = CM_CAP_CHAT | CM_CAP_STREAM;
+    m_sretry.capabilities.supported = CM_CAP_CHAT | CM_CAP_STREAM;
+    cm_client_add_model(c, &m_sretry, NULL);
+
     cm_client_start(c, NULL);
     return c;
 }
@@ -340,6 +347,58 @@ static int test_sync_e2e(cm_mock_server_t *srv, cm_client_t *c) {
             ok = 0;
             break;
         }
+    }
+
+    /* 11. 同步流式首包前 429 重试成功 */
+    if (ok) {
+        cm_mock_server_reset_counts(srv);
+        cm_error_reset(&err);
+        req.model_id = CM_STR_LIT("stream-retry-429");
+        sync_stream_acc_t sacc_r = {0};
+        rc = cm_chat_stream(c, &req, NULL, on_sync_ev, &sacc_r, &err);
+        if (rc != CM_OK || strcmp(sacc_r.text, "hi retried") != 0 ||
+            !sacc_r.got_finish || cm_mock_server_request_count(srv) != 2) {
+            fprintf(stderr, "sync stream retry failed: rc=%d text='%s' reqs=%d\n",
+                    rc, sacc_r.text, cm_mock_server_request_count(srv));
+            ok = 0;
+        }
+    }
+
+    /* 12. total_budget_ms 拦截超出预算的重试（Retry-After: 1s > budget 50ms） */
+    if (ok) {
+        uint16_t port = cm_mock_server_port(srv);
+        char url_v1[128];
+        snprintf(url_v1, sizeof(url_v1), "http://127.0.0.1:%u/v1", port);
+        cm_client_config_t bcfg; cm_client_config_init(&bcfg);
+        bcfg.retry_max_attempts = 3;
+        bcfg.retry_base_delay_ms = 5;
+        bcfg.retry_total_budget_ms = 50;
+        cm_client_t *bc = cm_client_create(&bcfg, &err);
+        cm_endpoint_config_t bep; cm_endpoint_config_init(&bep);
+        bep.id = CM_STR_LIT("oa"); bep.protocol = CM_PROTOCOL_OPENAI_CHAT;
+        bep.base_url = cm_str_from_cstr(url_v1); bep.credential_provider = cred_provider;
+        cm_model_config_t bm; cm_model_config_init(&bm);
+        bm.id = CM_STR_LIT("budget-429"); bm.endpoint_id = CM_STR_LIT("oa");
+        bm.remote_model = CM_STR_LIT("budget-429");
+        bm.capabilities.known = CM_CAP_CHAT; bm.capabilities.supported = CM_CAP_CHAT;
+        if (!bc || cm_client_add_endpoint(bc, &bep, &err) != CM_OK ||
+            cm_client_add_model(bc, &bm, &err) != CM_OK ||
+            cm_client_start(bc, &err) != CM_OK) {
+            ok = 0;
+        } else {
+            cm_mock_server_reset_counts(srv);
+            cm_error_reset(&err);
+            req.model_id = CM_STR_LIT("budget-429");
+            resp = NULL;
+            rc = cm_chat(bc, &req, NULL, &resp, &err);
+            if (rc != CM_ERR_RATE_LIMIT || resp != NULL ||
+                cm_mock_server_request_count(srv) != 1) {
+                fprintf(stderr, "budget limit failed: rc=%d reqs=%d\n",
+                        rc, cm_mock_server_request_count(srv));
+                ok = 0;
+            }
+        }
+        cm_client_destroy(bc);
     }
 
     cm_error_cleanup(&err);
@@ -554,6 +613,35 @@ static int test_async_libuv(cm_mock_server_t *srv, cm_client_t *c) {
         uv_run(&loop, UV_RUN_DEFAULT);
         ok = ok && r_race.done_count == 1;
         cm_request_destroy(hr);
+    }
+
+    /* 异步流式首包前 429 重试成功 */
+    {
+        cm_mock_server_reset_counts(srv);
+        cm_content_part_t p; cm_content_part_init(&p, CM_PART_TEXT);
+        p.as.text = CM_STR_LIT("sretry");
+        cm_message_t m; cm_message_init(&m, CM_ROLE_USER);
+        m.parts = &p; m.part_count = 1;
+        cm_chat_request_t req; cm_chat_request_init(&req);
+        req.model_id = CM_STR_LIT("stream-retry-429");
+        req.messages = &m; req.message_count = 1;
+        stream_async_pair_t r_sretry = {0};
+        cm_error_reset(&err);
+        if (cm_chat_stream_async(c, &req, on_async_stream_ev, on_async_stream_done,
+                                 &r_sretry, NULL, &err) != CM_OK) {
+            ok = 0;
+        } else {
+            uv_run(&loop, UV_RUN_DEFAULT);
+            if (r_sretry.done.done_count != 1 || r_sretry.done.status != CM_OK ||
+                strcmp(r_sretry.stream.text, "hi retried") != 0 ||
+                !r_sretry.stream.got_finish ||
+                cm_mock_server_request_count(srv) != 2) {
+                fprintf(stderr, "async stream retry failed: done=%d st=%d text='%s' reqs=%d\n",
+                        r_sretry.done.done_count, r_sretry.done.status,
+                        r_sretry.stream.text, cm_mock_server_request_count(srv));
+                ok = 0;
+            }
+        }
     }
 
     cm_status_t drc = cm_uv_detach(c, &err);

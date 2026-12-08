@@ -10,6 +10,7 @@
 #include <ctype.h>
 #include <stdlib.h>
 #include <stdio.h>
+#include <time.h>
 
 #define CM_DEFAULT_MAX_RESPONSE (16u * 1024u * 1024u)
 #define CM_DEFAULT_MAX_STREAM   (256u * 1024u * 1024u)
@@ -350,6 +351,72 @@ struct curl_slist *cm_transport_build_headers(const cm_http_request_t *req,
     return list;
 }
 
+static int parse_2digits(const char *p) {
+    if (!isdigit((unsigned char)p[0]) || !isdigit((unsigned char)p[1])) return -1;
+    return (p[0] - '0') * 10 + (p[1] - '0');
+}
+
+static int parse_4digits(const char *p) {
+    int a = parse_2digits(p);
+    int b = parse_2digits(p + 2);
+    return (a >= 0 && b >= 0) ? (a * 100 + b) : -1;
+}
+
+static int parse_http_month(const char *m) {
+    static const char *const months[12] = {
+        "Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"
+    };
+    for (int i = 0; i < 12; i++) {
+        if (tolower((unsigned char)m[0]) == tolower((unsigned char)months[i][0]) &&
+            tolower((unsigned char)m[1]) == tolower((unsigned char)months[i][1]) &&
+            tolower((unsigned char)m[2]) == tolower((unsigned char)months[i][2])) {
+            return i + 1;
+        }
+    }
+    return -1;
+}
+
+/* Howard Hinnant civil-to-days: 1970-01-01 -> 0 (纯整数无 TZ/锁竞态) */
+static int64_t days_from_civil(int y, int m, int d) {
+    y -= (m <= 2);
+    int era = (y >= 0 ? y : y - 399) / 400;
+    unsigned yoe = (unsigned)(y - era * 400);
+    unsigned doy = (153U * (unsigned)(m + (m > 2 ? -3 : 9)) + 2U) / 5U + (unsigned)d - 1U;
+    unsigned doe = yoe * 365U + yoe / 4U - yoe / 100U + doy;
+    return (int64_t)era * 146097LL + (int64_t)doe - 719468LL;
+}
+
+/* 解析 IMF-fixdate: "Wed, 21 Oct 2015 07:28:00 GMT" -> 相对当前 UTC 的毫秒数 */
+static int64_t parse_http_date_delta_ms(const char *s) {
+    /* 跳过星期前缀 "Wdy, " */
+    const char *comma = strchr(s, ',');
+    if (!comma) return -1;
+    const char *p = comma + 1;
+    while (*p == ' ' || *p == '\t') p++;
+    /* "DD Mon YYYY HH:MM:SS GMT" 至少 24 字符 */
+    if (strlen(p) < 20) return -1;
+    int day = parse_2digits(p);
+    if (day < 1 || day > 31 || p[2] != ' ') return -1;
+    int mon = parse_http_month(p + 3);
+    if (mon < 1 || p[6] != ' ') return -1;
+    int year = parse_4digits(p + 7);
+    if (year < 1970 || p[11] != ' ') return -1;
+    int hh = parse_2digits(p + 12);
+    int mm = parse_2digits(p + 15);
+    int ss = parse_2digits(p + 18);
+    if (hh < 0 || hh > 23 || p[14] != ':' || mm < 0 || mm > 59 ||
+        p[17] != ':' || ss < 0 || ss > 60) {
+        return -1;
+    }
+    int64_t target_sec = days_from_civil(year, mon, day) * 86400LL +
+                         (int64_t)hh * 3600LL + (int64_t)mm * 60LL + (int64_t)ss;
+    int64_t now_sec = (int64_t)time(NULL);
+    int64_t delta = target_sec - now_sec;
+    if (delta <= 0) return 0;
+    if (delta > 864000LL) delta = 864000LL;
+    return delta * 1000LL;
+}
+
 int64_t cm_transport_parse_retry_after_ms(const cm_http_response_t *resp) {
     if (resp == NULL || resp->headers == NULL) return 0;
     const char *name = "retry-after";
@@ -366,14 +433,17 @@ int64_t cm_transport_parse_retry_after_ms(const cm_http_response_t *resp) {
         if (!match) continue;
         const char *v = colon + 1;
         while (*v == ' ' || *v == '\t') v++;
-        if (!isdigit((unsigned char)*v)) continue; /* HTTP-date 形式：忽略 */
-        int64_t secs = 0;
-        while (isdigit((unsigned char)*v)) {
-            secs = secs * 10 + (int64_t)(*v - '0');
-            v++;
-            if (secs > 864000) { secs = 864000; break; } /* 上限 10 天，防溢出 */
+        if (isdigit((unsigned char)*v)) {
+            int64_t secs = 0;
+            while (isdigit((unsigned char)*v)) {
+                secs = secs * 10 + (int64_t)(*v - '0');
+                v++;
+                if (secs > 864000) { secs = 864000; break; } /* 上限 10 天，防溢出 */
+            }
+            return secs * 1000;
         }
-        return secs * 1000;
+        int64_t delta_ms = parse_http_date_delta_ms(v);
+        if (delta_ms >= 0) return delta_ms;
     }
     return 0;
 }

@@ -119,10 +119,12 @@ cm_client_t *cm_client_create(
     }
 
     memset(client, 0, sizeof(*client));
+    cm_client_config_init(&client->config);
     if (config != NULL) {
-        client->config = *config;
-    } else {
-        cm_client_config_init(&client->config);
+        size_t copy_sz = (config->struct_size > 0 && config->struct_size < sizeof(*config))
+            ? (size_t)config->struct_size : sizeof(*config);
+        memcpy(&client->config, config, copy_sz);
+        client->config.struct_size = (uint32_t)sizeof(cm_client_config_t);
     }
     client->allocator = allocator;
     client->started = false;
@@ -519,6 +521,21 @@ size_t cm_client_max_response_bytes(const cm_client_t *client) {
     return client ? client->config.max_response_bytes : 0;
 }
 
+cm_retry_policy_t cm_client_retry_policy(const cm_client_t *client) {
+    cm_retry_policy_t p = {
+        .base_delay_ms = 500,
+        .max_delay_ms = 30000,
+        .max_attempts = 3,
+        .total_budget_ms = 60000,
+    };
+    if (client == NULL) return p;
+    if (client->config.retry_max_attempts > 0) p.max_attempts = client->config.retry_max_attempts;
+    if (client->config.retry_base_delay_ms > 0) p.base_delay_ms = client->config.retry_base_delay_ms;
+    if (client->config.retry_max_delay_ms > 0) p.max_delay_ms = client->config.retry_max_delay_ms;
+    if (client->config.retry_total_budget_ms > 0) p.total_budget_ms = client->config.retry_total_budget_ms;
+    return p;
+}
+
 cm_status_t cm_client_fetch_credential(
     const cm_endpoint_config_t *endpoint,
     char *buf, size_t cap, size_t *out_len,
@@ -599,8 +616,9 @@ cm_status_t cm_client_exec_sync(
         op->model_provider_options_json = r.model->config.provider_options_json;
         op->allocator = client->allocator;
 
-        const int max_attempts = 3;
-        for (int attempt = 0; attempt < max_attempts; attempt++) {
+        const cm_retry_policy_t policy = cm_client_retry_policy(client);
+        const int64_t start_ms = cm_monotonic_ms();
+        for (int attempt = 0; attempt < policy.max_attempts; attempt++) {
             cm_http_request_t http_req;
             rc = r.adapter->encode_request(NULL, op, &cred, &http_req, error);
             if (rc != CM_OK) {
@@ -617,7 +635,14 @@ cm_status_t cm_client_exec_sync(
 
             bool retryable = cm_should_retry(rc, tres.http_status,
                                              tres.request_sent, false);
-            if (rc == CM_OK || !retryable || attempt == max_attempts - 1) {
+            int64_t delay = 0;
+            bool within_budget = false;
+            if (rc != CM_OK && retryable && attempt + 1 < policy.max_attempts) {
+                delay = cm_retry_compute_delay_ms(attempt, tres.retry_after_ms, &policy);
+                int64_t elapsed = cm_monotonic_ms() - start_ms;
+                within_budget = (elapsed + delay <= policy.total_budget_ms);
+            }
+            if (rc == CM_OK || !retryable || attempt + 1 >= policy.max_attempts || !within_budget) {
                 memset_explicit(secret, 0, sizeof(secret));
 
                 if (rc == CM_OK) {
@@ -635,8 +660,6 @@ cm_status_t cm_client_exec_sync(
                 return rc;
             }
 
-            int64_t delay = cm_retry_compute_delay_ms(
-                attempt, tres.retry_after_ms, NULL);
             cm_transport_result_free(&tres);
             if (cancel_token && cm_cancel_token_is_cancelled(cancel_token)) {
                 if (error != NULL) {
@@ -704,11 +727,15 @@ typedef struct {
     cm_event_callback_fn user_cb;
     void *user_data;
     bool stop;
+    bool emitted_payload;
 } stream_emit_wrap_t;
 
 static cm_stream_action_t emit_trampoline(const cm_event_t *ev, void *ctx) {
     stream_emit_wrap_t *w = (stream_emit_wrap_t *)ctx;
     if (w->stop) return CM_STREAM_STOP;
+    if (ev != NULL && ev->type != CM_EVENT_START) {
+        w->emitted_payload = true;
+    }
     cm_stream_action_t a = w->user_cb ? w->user_cb(ev, w->user_data)
                                       : CM_STREAM_CONTINUE;
     if (a == CM_STREAM_STOP) w->stop = true;
@@ -790,21 +817,13 @@ cm_status_t cm_chat_stream(
             .allocator = client->allocator,
         };
 
-        cm_http_request_t http_req;
-        rc = r.adapter->encode_request(NULL, &op, &cred, &http_req, error);
-        memset_explicit(secret, 0, sizeof(secret));
-        if (rc != CM_OK) {
-            r.adapter->free_http_request(NULL, &http_req);
-            return rc;
-        }
-
-        /* 发射 START 事件 */
+        /* 发射 START 事件（仅首轮前一次） */
         {
             stream_emit_wrap_t wrap0 = { .user_cb = callback, .user_data = userdata, .stop = false };
             cm_event_t ev = {0};
             ev.type = CM_EVENT_START;
             if (emit_trampoline(&ev, &wrap0) == CM_STREAM_STOP) {
-                r.adapter->free_http_request(NULL, &http_req);
+                memset_explicit(secret, 0, sizeof(secret));
                 if (error != NULL) {
                     error->code = CM_ERR_CANCELLED;
                     cm_error_set_message(error, "stopped at START event");
@@ -813,67 +832,119 @@ cm_status_t cm_chat_stream(
             }
         }
 
-        cm_stream_framer_config_t fc;
-        cm_stream_framer_config_init(&fc);
-        fc.framing = r.adapter->stream_framing;
-        fc.allocator = client->allocator;
-        cm_stream_framer_t *framer = cm_stream_framer_create(&fc, error);
-        if (framer == NULL) {
-            r.adapter->free_http_request(NULL, &http_req);
-            return error ? error->code : CM_ERR_NO_MEMORY;
-        }
+        const cm_retry_policy_t policy = cm_client_retry_policy(client);
+        const int64_t start_ms = cm_monotonic_ms();
 
-        void *stream_state = NULL;
-        rc = r.adapter->stream_state_create(NULL, client->allocator,
-                                            &stream_state, error);
-        if (rc != CM_OK) {
+        for (int attempt = 0; attempt < policy.max_attempts; attempt++) {
+            cm_http_request_t http_req;
+            rc = r.adapter->encode_request(NULL, &op, &cred, &http_req, error);
+            if (rc != CM_OK) {
+                r.adapter->free_http_request(NULL, &http_req);
+                memset_explicit(secret, 0, sizeof(secret));
+                return rc;
+            }
+
+            cm_stream_framer_config_t fc;
+            cm_stream_framer_config_init(&fc);
+            fc.framing = r.adapter->stream_framing;
+            fc.allocator = client->allocator;
+            cm_stream_framer_t *framer = cm_stream_framer_create(&fc, error);
+            if (framer == NULL) {
+                r.adapter->free_http_request(NULL, &http_req);
+                memset_explicit(secret, 0, sizeof(secret));
+                return error ? error->code : CM_ERR_NO_MEMORY;
+            }
+
+            void *stream_state = NULL;
+            rc = r.adapter->stream_state_create(NULL, client->allocator,
+                                                &stream_state, error);
+            if (rc != CM_OK) {
+                cm_stream_framer_destroy(framer);
+                r.adapter->free_http_request(NULL, &http_req);
+                memset_explicit(secret, 0, sizeof(secret));
+                return rc;
+            }
+
+            stream_emit_wrap_t wrap = {
+                .user_cb = callback, .user_data = userdata,
+                .stop = false, .emitted_payload = false
+            };
+            framer_to_adapter_ctx_t actx = {
+                .adapter = r.adapter, .stream_state = stream_state,
+                .wrap = &wrap, .error = error, .rc = CM_OK,
+            };
+
+            long http_status = 0;
+            bool sent = false;
+            cm_transport_result_t err_resp = {0};
+            rc = cm_transport_perform_stream(client->pool, &http_req,
+                                             &r.endpoint->config, cancel_token,
+                                             0, framer, framer_to_adapter_cb, &actx,
+                                             &http_status, &sent, &err_resp, error);
+
+            bool retryable = cm_should_retry(rc, http_status, sent, wrap.emitted_payload);
+            int64_t delay = 0;
+            bool within_budget = false;
+            if (rc != CM_OK && !wrap.emitted_payload && !wrap.stop &&
+                retryable && attempt + 1 < policy.max_attempts) {
+                delay = cm_retry_compute_delay_ms(attempt, err_resp.retry_after_ms, &policy);
+                int64_t elapsed = cm_monotonic_ms() - start_ms;
+                within_budget = (elapsed + delay <= policy.total_budget_ms);
+            }
+
+            if (rc != CM_OK && !wrap.emitted_payload && !wrap.stop &&
+                retryable && attempt + 1 < policy.max_attempts && within_budget) {
+                cm_transport_result_free(&err_resp);
+                r.adapter->stream_state_destroy(NULL, stream_state);
+                cm_stream_framer_destroy(framer);
+                r.adapter->free_http_request(NULL, &http_req);
+                if (error != NULL) cm_error_reset(error);
+                if (cancel_token && cm_cancel_token_is_cancelled(cancel_token)) {
+                    memset_explicit(secret, 0, sizeof(secret));
+                    if (error != NULL) {
+                        error->code = CM_ERR_CANCELLED;
+                        cm_error_set_message(error, "cancelled during stream retry backoff");
+                    }
+                    return CM_ERR_CANCELLED;
+                }
+                msleep(delay);
+                continue;
+            }
+
+            memset_explicit(secret, 0, sizeof(secret));
+
+            if (rc == CM_OK && !wrap.stop) {
+                rc = r.adapter->stream_state_finish(NULL, stream_state,
+                                                    emit_trampoline, &wrap, error);
+            } else if (http_status >= 400 && r.adapter->decode_error != NULL) {
+                r.adapter->decode_error(NULL, &err_resp.resp, error);
+                if (error != NULL && err_resp.retry_after_ms > 0) {
+                    error->retry_after_ms = err_resp.retry_after_ms;
+                }
+            }
+            if (error != NULL) error->retryable = retryable;
+            cm_transport_result_free(&err_resp);
+
+            r.adapter->stream_state_destroy(NULL, stream_state);
             cm_stream_framer_destroy(framer);
             r.adapter->free_http_request(NULL, &http_req);
+
+            if (rc == CM_OK && wrap.stop) {
+                rc = CM_ERR_CANCELLED;
+            } else if (actx.rc != CM_OK && !wrap.stop &&
+                       !(cancel_token && cm_cancel_token_is_cancelled(cancel_token))) {
+                rc = actx.rc;
+            } else if (wrap.stop && rc != CM_ERR_CANCELLED &&
+                       !(cancel_token && cm_cancel_token_is_cancelled(cancel_token))) {
+                rc = CM_ERR_CANCELLED;
+            }
+            if (rc == CM_ERR_CANCELLED && error != NULL && error->code == CM_OK) {
+                error->code = CM_ERR_CANCELLED;
+                cm_error_set_message(error, wrap.stop ? "stream stopped by callback" : "cancelled");
+            }
             return rc;
         }
-
-        stream_emit_wrap_t wrap = { .user_cb = callback, .user_data = userdata, .stop = false };
-        framer_to_adapter_ctx_t actx = {
-            .adapter = r.adapter, .stream_state = stream_state,
-            .wrap = &wrap, .error = error, .rc = CM_OK,
-        };
-
-        long http_status = 0;
-        bool sent = false;
-        cm_transport_result_t err_resp = {0};
-        rc = cm_transport_perform_stream(client->pool, &http_req,
-                                         &r.endpoint->config, cancel_token,
-                                         0, framer, framer_to_adapter_cb, &actx,
-                                         &http_status, &sent, &err_resp, error);
-
-        if (rc == CM_OK && !wrap.stop) {
-            rc = r.adapter->stream_state_finish(NULL, stream_state,
-                                                emit_trampoline, &wrap, error);
-        } else if (http_status >= 400 && r.adapter->decode_error != NULL) {
-            r.adapter->decode_error(NULL, &err_resp.resp, error);
-            if (error != NULL && err_resp.retry_after_ms > 0) {
-                error->retry_after_ms = err_resp.retry_after_ms;
-            }
-        }
-        cm_transport_result_free(&err_resp);
-
-        r.adapter->stream_state_destroy(NULL, stream_state);
-        cm_stream_framer_destroy(framer);
-        r.adapter->free_http_request(NULL, &http_req);
-
-        if (rc == CM_OK && wrap.stop) {
-            rc = CM_ERR_CANCELLED;
-        } else if (actx.rc != CM_OK && !wrap.stop &&
-                   !(cancel_token && cm_cancel_token_is_cancelled(cancel_token))) {
-            rc = actx.rc;
-        } else if (wrap.stop && rc != CM_ERR_CANCELLED &&
-                   !(cancel_token && cm_cancel_token_is_cancelled(cancel_token))) {
-            rc = CM_ERR_CANCELLED;
-        }
-        if (rc == CM_ERR_CANCELLED && error != NULL && error->code == CM_OK) {
-            error->code = CM_ERR_CANCELLED;
-            cm_error_set_message(error, wrap.stop ? "stream stopped by callback" : "cancelled");
-        }
+        memset_explicit(secret, 0, sizeof(secret));
         return rc;
     }
 

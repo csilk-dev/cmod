@@ -73,6 +73,10 @@ typedef struct {
     cm_allocator_t allocator;       /* 可为零结构体，表示默认 */
     size_t max_response_bytes;      /* 普通响应体上限，0 表示默认 */
     size_t max_idle_connections;    /* 同步 easy handle 池上限，默认 16 */
+    int retry_max_attempts;         /* 总尝试次数上限（含首次），0 表示默认 3 */
+    int64_t retry_base_delay_ms;    /* 退避基准延迟（毫秒），0 表示默认 500 */
+    int64_t retry_max_delay_ms;     /* 退避最大延迟（毫秒），0 表示默认 30000 */
+    int64_t retry_total_budget_ms;  /* 重试总时间预算（毫秒），0 表示默认 60000 */
 } cm_client_config_t;
 
 CM_API void cm_client_config_init(cm_client_config_t *config);

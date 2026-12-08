@@ -43,6 +43,7 @@ struct cm_request {
     void *stream_state;
     cm_event_callback_fn stream_cb;
     bool stream_stopped;
+    bool emitted_payload;
     cm_error_t stream_err;
     bool has_stream_err;
 
@@ -50,6 +51,8 @@ struct cm_request {
     void *userdata;
     int attempt;
     int max_attempts;
+    cm_retry_policy_t retry_policy;
+    int64_t start_ms;
 
     pthread_mutex_t lock;
     bool completed;
@@ -273,6 +276,9 @@ static cm_status_t async_encode_current(cm_request_t *req, cm_http_request_t *ht
 static cm_stream_action_t async_emit_trampoline(const cm_event_t *ev, void *ctx) {
     cm_request_t *req = (cm_request_t *)ctx;
     if (req->stream_stopped) return CM_STREAM_STOP;
+    if (ev != NULL && ev->type != CM_EVENT_START) {
+        req->emitted_payload = true;
+    }
     cm_stream_action_t a = req->stream_cb ? req->stream_cb(ev, req->userdata) : CM_STREAM_CONTINUE;
     if (a == CM_STREAM_STOP) req->stream_stopped = true;
     return a;
@@ -341,12 +347,17 @@ static void on_multi_done(cm_multi_xfer_t *xfer,
     cm_request_t *req = (cm_request_t *)userdata;
     long http_status = http_resp ? http_resp->http_status : 0;
 
-    bool retryable = cm_should_retry(status, http_status, request_sent, req->stream);
-    if (status != CM_OK && retryable && req->attempt + 1 < req->max_attempts) {
-        int64_t delay = cm_retry_compute_delay_ms(req->attempt, retry_after_ms, NULL);
-        req->attempt++;
-        if (cm_multi_xfer_schedule_retry(req->engine, xfer, delay) == CM_OK) {
-            return;
+    bool retryable = cm_should_retry(status, http_status, request_sent,
+                                     req->stream && req->emitted_payload);
+    if (status != CM_OK && !req->stream_stopped && retryable &&
+        req->attempt + 1 < req->max_attempts) {
+        int64_t delay = cm_retry_compute_delay_ms(req->attempt, retry_after_ms, &req->retry_policy);
+        int64_t elapsed = cm_monotonic_ms() - req->start_ms;
+        if (elapsed + delay <= req->retry_policy.total_budget_ms) {
+            req->attempt++;
+            if (cm_multi_xfer_schedule_retry(req->engine, xfer, delay) == CM_OK) {
+                return;
+            }
         }
     }
 
@@ -459,7 +470,9 @@ static cm_status_t submit_async_common(
     req->done_cb = done_cb;
     req->userdata = userdata;
     req->attempt = 0;
-    req->max_attempts = stream ? 1 : 3;
+    req->retry_policy = cm_client_retry_policy(client);
+    req->max_attempts = req->retry_policy.max_attempts;
+    req->start_ms = cm_monotonic_ms();
     pthread_mutex_init(&req->lock, NULL);
     atomic_init(&req->ref_count, out_request ? 2 : 1);
     if (stream) {

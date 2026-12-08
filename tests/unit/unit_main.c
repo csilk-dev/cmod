@@ -6,6 +6,7 @@
 #include "cm_response_internal.h"
 #include "cm_error_internal.h"
 #include "cm_credential.h"
+#include "cm_orchestration_internal.h"
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
@@ -435,6 +436,40 @@ static int t_capability_checks(void) {
     return ok ? 0 : 1;
 }
 
+static int t_retry_after_http_date_and_budget(void) {
+    /* 1. 秒数形式 Retry-After */
+    char s_sec[] = "Retry-After: 12";
+    char *h_sec[] = { s_sec };
+    cm_http_response_t r_sec = { .headers = h_sec, .header_count = 1 };
+    if (cm_transport_parse_retry_after_ms(&r_sec) != 12000) return 1;
+
+    /* 2. 过去 HTTP-date 应钳位为 0 */
+    char s_past[] = "retry-after: Wed, 21 Oct 2015 07:28:00 GMT";
+    char *h_past[] = { s_past };
+    cm_http_response_t r_past = { .headers = h_past, .header_count = 1 };
+    if (cm_transport_parse_retry_after_ms(&r_past) != 0) return 1;
+
+    /* 3. 未来 IMF-fixdate 应解析为正毫秒数 */
+    char s_future[] = "Retry-After: Wed, 21 Oct 2037 07:28:00 GMT";
+    char *h_future[] = { s_future };
+    cm_http_response_t r_future = { .headers = h_future, .header_count = 1 };
+    int64_t delta = cm_transport_parse_retry_after_ms(&r_future);
+    if (delta <= 1000000LL) return 1;
+
+    /* 4. 自定义策略：base_delay_ms=10, max_delay_ms=20 -> 延迟在 [20, 40] */
+    cm_retry_policy_t pol = {
+        .base_delay_ms = 10,
+        .max_delay_ms = 20,
+        .max_attempts = 2,
+        .total_budget_ms = 500,
+    };
+    int64_t d = cm_retry_compute_delay_ms(3, -1, &pol);
+    if (d < 20 || d > 40) return 1;
+    int64_t d_hi = cm_retry_compute_delay_ms(100, -1, &pol);
+    if (d_hi < 20 || d_hi > 40) return 1;
+    return 0;
+}
+
 int main(void) {
     cm_str_view_t a = CM_STR_LIT("hello");
     cm_str_view_t b = cm_str_from_cstr("hello");
@@ -460,6 +495,7 @@ int main(void) {
         {"http_status_map", t_http_status_map},
         {"error_allocator_and_credential_guard", t_error_allocator_and_credential_guard},
         {"capability_checks", t_capability_checks},
+        {"retry_after_http_date_and_budget", t_retry_after_http_date_and_budget},
     };
     for (size_t i = 0; i < sizeof(tests) / sizeof(tests[0]); i++) {
         if (tests[i].fn() != 0) {

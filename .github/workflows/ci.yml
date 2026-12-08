@@ -25,7 +25,7 @@ jobs:
             cc: clang
             cxx: clang++
             build_type: Release
-            cmake_args: "-DCMODEL_WITH_LIBUV=ON"
+            cmake_args: "-DCMODEL_WITH_LIBUV=ON -DCMODEL_ENABLE_FUZZ=ON"
           - name: ubuntu-gcc-asan-ubsan
             os: ubuntu-latest
             cc: gcc
@@ -78,6 +78,17 @@ jobs:
 
       - name: Test
         run: ctest --test-dir build --output-on-failure
+
+      - name: Verify exported shared symbols and fuzz smoke
+        if: matrix.name == 'ubuntu-clang-release-libuv'
+        run: |
+          if nm -D --defined-only build/lib/libcmodel.so | awk '{print $3}' | grep -v '^cm_' | grep -v '^_' | grep -q .; then
+            echo "Unexpected non-cm_ exported symbols!"
+            nm -D --defined-only build/lib/libcmodel.so
+            exit 1
+          fi
+          ./build/bin/cm_fuzz_framer -runs=500 tests/fixtures/
+          ./build/bin/cm_fuzz_decoders -runs=500 tests/fixtures/
 
       - name: Install and verify downstream package
         if: matrix.name == 'ubuntu-gcc-debug-libuv' || matrix.name == 'ubuntu-static-only'

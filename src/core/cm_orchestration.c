@@ -1,9 +1,20 @@
+#define _POSIX_C_SOURCE 200809L
 #include "cm_client.h"
+#include "cm_orchestration_internal.h"
 #include "cm_error.h"
 #include "cm_allocator.h"
 #include <math.h>
 #include <stdlib.h>
 #include <time.h>
+
+int64_t cm_monotonic_ms(void) {
+    struct timespec ts = {0};
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0) {
+        return (int64_t)ts.tv_sec * 1000LL + (int64_t)(ts.tv_nsec / 1000000L);
+    }
+    timespec_get(&ts, TIME_UTC);
+    return (int64_t)ts.tv_sec * 1000LL + (int64_t)(ts.tv_nsec / 1000000L);
+}
 
 static uint64_t cm_thread_rand_u64(void) {
     static thread_local uint64_t state = 0;
@@ -32,13 +43,6 @@ static uint64_t cm_thread_rand_u64(void) {
  *   - delay = min(base_delay × 2^attempt, max_delay) + jitter
  * ======================================================================== */
 
-typedef struct {
-    int64_t base_delay_ms;
-    int64_t max_delay_ms;
-    int max_attempts;
-    int64_t total_budget_ms;
-} cm_retry_policy_t;
-
 static const cm_retry_policy_t default_retry_policy = {
     .base_delay_ms = 500,
     .max_delay_ms = 30000,
@@ -65,16 +69,23 @@ static bool cm_is_retryable_http(long http_status) {
 int64_t cm_retry_compute_delay_ms(int attempt, int64_t retry_after_ms,
                                   const cm_retry_policy_t *policy)
 {
-    if (policy == NULL) {
-        policy = &default_retry_policy;
+    cm_retry_policy_t eff = default_retry_policy;
+    if (policy != NULL) {
+        if (policy->base_delay_ms > 0) eff.base_delay_ms = policy->base_delay_ms;
+        if (policy->max_delay_ms > 0) eff.max_delay_ms = policy->max_delay_ms;
+        if (policy->max_attempts > 0) eff.max_attempts = policy->max_attempts;
+        if (policy->total_budget_ms > 0) eff.total_budget_ms = policy->total_budget_ms;
     }
 
-    int64_t base = policy->base_delay_ms;
-    int64_t exp = base;
+    int64_t exp = eff.base_delay_ms;
     for (int i = 0; i < attempt; i++) {
+        if (exp > eff.max_delay_ms / 2) {
+            exp = eff.max_delay_ms;
+            break;
+        }
         exp *= 2;
-        if (exp > policy->max_delay_ms) {
-            exp = policy->max_delay_ms;
+        if (exp >= eff.max_delay_ms) {
+            exp = eff.max_delay_ms;
             break;
         }
     }
@@ -87,8 +98,8 @@ int64_t cm_retry_compute_delay_ms(int attempt, int64_t retry_after_ms,
     /* 抖动：[0, exp] 范围内随机（线程局部 PRNG，无数据竞争） */
     int64_t jitter = (int64_t)(cm_thread_rand_u64() % (uint64_t)(exp + 1));
     int64_t delay = exp + jitter;
-    if (delay > policy->max_delay_ms) {
-        delay = policy->max_delay_ms;
+    if (delay > eff.max_delay_ms) {
+        delay = eff.max_delay_ms;
     }
     return delay;
 }
