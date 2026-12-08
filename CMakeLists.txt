@@ -251,7 +251,7 @@ if(CMODEL_WITH_LIBUV AND CMODEL_LIB_TARGET)
         $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}/cmodel>
     )
     target_include_directories(cmodel_uv PRIVATE src/core src/transport src/error src/provider src/stream)
-    target_compile_definitions(cmodel_uv PRIVATE CMODEL_HAVE_LIBUV=1 CMOD_HAVE_LIBUV=1)
+    target_compile_definitions(cmodel_uv PRIVATE CMOD_HAVE_LIBUV=1)
     target_link_libraries(cmodel_uv PUBLIC ${CMODEL_LIB_TARGET} LibUV::LibUV)
 endif()
 
