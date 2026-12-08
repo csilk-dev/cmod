@@ -45,6 +45,8 @@ typedef struct {
     bool got_ready;
     bool got_usage;
     bool got_finish;
+    int usage_count;
+    int finish_count;
     cm_finish_reason_t finish_reason;
     cm_usage_t usage;
 } acc_t;
@@ -64,8 +66,8 @@ static cm_stream_action_t on_ev(const cm_event_t *ev, void *ud) {
             snprintf(a->tool_args, sizeof(a->tool_args), "%.*s",
                      (int)ev->as.tool_call.arguments_json.len, ev->as.tool_call.arguments_json.data ? ev->as.tool_call.arguments_json.data : "");
             break;
-        case CM_EVENT_USAGE: a->got_usage = true; a->usage = ev->as.usage; break;
-        case CM_EVENT_FINISH: a->got_finish = true; a->finish_reason = ev->as.finish_reason; break;
+        case CM_EVENT_USAGE: a->got_usage = true; a->usage_count++; a->usage = ev->as.usage; break;
+        case CM_EVENT_FINISH: a->got_finish = true; a->finish_count++; a->finish_reason = ev->as.finish_reason; break;
         default: break;
     }
     return CM_STREAM_CONTINUE;
@@ -196,6 +198,57 @@ static int test_anthropic(void) {
          strcmp(acc.tool_id, "tu_2") == 0 && strcmp(acc.tool_args, "{\"a\":2}") == 0 &&
          acc.got_usage && acc.usage.total_tokens == 13 &&
          acc.got_finish && acc.finish_reason == CM_FINISH_TOOL_CALL;
+
+    /* stream SSE without message_delta (message_stop fallback) */
+    {
+        void *st2 = NULL;
+        if (v->stream_state_create(NULL, &alloc, &st2, &err) != CM_OK) return 1;
+        acc_t acc2 = {0};
+        bridge_t br2 = { v, st2, &acc2, &err };
+        cm_stream_framer_t *fr2 = cm_stream_framer_create(&fc, &err);
+        const char *sse_no_delta =
+            "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_s2\",\"usage\":{\"input_tokens\":10}}}\n\n"
+            "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\"}}\n\n"
+            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"th\"}}\n\n"
+            "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n"
+            "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"text\"}}\n\n"
+            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}}\n\n"
+            "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":1}\n\n"
+            "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
+        if (cm_stream_framer_feed(fr2, sse_no_delta, strlen(sse_no_delta), on_frame, &br2) != CM_OK) return 1;
+        cm_stream_framer_flush(fr2, on_frame, &br2);
+        v->stream_state_finish(NULL, st2, on_ev, &acc2, &err);
+        cm_stream_framer_destroy(fr2);
+        v->stream_state_destroy(NULL, st2);
+
+        ok = ok && strcmp(acc2.thinking, "th") == 0 && strcmp(acc2.text, "hi") == 0 &&
+             acc2.got_usage && acc2.usage_count == 1 &&
+             acc2.usage.input_tokens == 10 && acc2.usage.total_tokens == 10 &&
+             acc2.got_finish && acc2.finish_count == 1 && acc2.finish_reason == CM_FINISH_STOP;
+    }
+
+    /* tool_use stream ending in message_stop without message_delta */
+    {
+        void *st3 = NULL;
+        if (v->stream_state_create(NULL, &alloc, &st3, &err) != CM_OK) return 1;
+        acc_t acc3 = {0};
+        bridge_t br3 = { v, st3, &acc3, &err };
+        cm_stream_framer_t *fr3 = cm_stream_framer_create(&fc, &err);
+        const char *sse_tool_no_delta =
+            "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_s3\"}}\n\n"
+            "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"tu_3\",\"name\":\"fn\"}}\n\n"
+            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{}\"}}\n\n"
+            "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n"
+            "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
+        if (cm_stream_framer_feed(fr3, sse_tool_no_delta, strlen(sse_tool_no_delta), on_frame, &br3) != CM_OK) return 1;
+        cm_stream_framer_flush(fr3, on_frame, &br3);
+        v->stream_state_finish(NULL, st3, on_ev, &acc3, &err);
+        cm_stream_framer_destroy(fr3);
+        v->stream_state_destroy(NULL, st3);
+
+        ok = ok && acc3.got_ready && acc3.got_finish && acc3.finish_count == 1 &&
+             acc3.finish_reason == CM_FINISH_TOOL_CALL;
+    }
 
     cm_error_cleanup(&err);
     return (ok && pctx.live == 0) ? 0 : 1;

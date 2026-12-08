@@ -46,6 +46,10 @@ typedef struct {
     char req_id[256];                /**< Cached Anthropic message ID from message_start. */
     size_t req_id_len;               /**< Byte length of @p req_id. */
     cm_usage_t usage;                /**< Accumulated token usage across message_start/delta. */
+    bool saw_event;                  /**< True once at least one SSE JSON frame has been decoded. */
+    bool saw_tool_use;               /**< True if any tool_use content block appeared in the stream. */
+    bool usage_emitted;              /**< Guards against duplicate CM_EVENT_USAGE emission. */
+    bool finish_emitted;             /**< Guards against duplicate CM_EVENT_FINISH emission. */
 
     /** @brief Per-index state for active or completed SSE content blocks. */
     struct {
@@ -745,6 +749,42 @@ static void ant_stream_state_destroy(void *adapter_ctx, void *stream_state) {
 }
 
 /**
+ * @brief Emits fallback usage and finish events if the stream stopped without message_delta.
+ *
+ * @param st       Anthropic stream decoder state.
+ * @param emit     Callback invoked for emitted terminal events.
+ * @param emit_ctx Opaque caller context passed to @p emit.
+ * @return CM_OK on success, or CM_ERR_CANCELLED if @p emit stops the stream.
+ */
+static cm_status_t ant_emit_fallback_terminal(
+    ant_stream_state_t *st, cm_event_emit_fn emit, void *emit_ctx)
+{
+    cm_str_view_t req_id_v = st->req_id_len > 0
+        ? (cm_str_view_t){ .data = st->req_id, .len = st->req_id_len } : (cm_str_view_t){0};
+
+    if (st->usage.available && !st->usage_emitted) {
+        if (st->usage.total_tokens == 0) {
+            st->usage.total_tokens = st->usage.input_tokens + st->usage.output_tokens;
+        }
+        st->usage_emitted = true;
+        cm_event_t uev = { .type = CM_EVENT_USAGE, .request_id = req_id_v };
+        uev.as.usage = st->usage;
+        if (emit && emit(&uev, emit_ctx) == CM_STREAM_STOP) {
+            return CM_ERR_CANCELLED;
+        }
+    }
+    if (!st->finish_emitted) {
+        st->finish_emitted = true;
+        cm_event_t fev = { .type = CM_EVENT_FINISH, .request_id = req_id_v };
+        fev.as.finish_reason = st->saw_tool_use ? CM_FINISH_TOOL_CALL : CM_FINISH_STOP;
+        if (emit && emit(&fev, emit_ctx) == CM_STREAM_STOP) {
+            return CM_ERR_CANCELLED;
+        }
+    }
+    return CM_OK;
+}
+
+/**
  * @brief Decodes a single Anthropic SSE event frame and emits unified stream events.
  *
  * @param adapter_ctx  Adapter context (unused).
@@ -773,6 +813,7 @@ static cm_status_t ant_decode_stream_event(
     }
     yyjson_val *root = yyjson_doc_get_root(doc);
     if (!yyjson_is_obj(root)) { yyjson_doc_free(doc); return CM_OK; }
+    st->saw_event = true;
 
     const char *ev_type = sse->event;
     if (!ev_type) ev_type = yyjson_get_str(yyjson_obj_get(root, "type"));
@@ -821,6 +862,7 @@ static cm_status_t ant_decode_stream_event(
             }
             const char *bt = yyjson_get_str(yyjson_obj_get(cb, "type"));
             if (bt && strcmp(bt, "tool_use") == 0) {
+                st->saw_tool_use = true;
                 st->blocks[idx].kind = BLK_TOOL_USE;
                 cm_str_view_t id = yy_v(yyjson_obj_get(cb, "id"));
                 cm_str_view_t nm = yy_v(yyjson_obj_get(cb, "name"));
@@ -939,6 +981,7 @@ static cm_status_t ant_decode_stream_event(
             if (cr) st->usage.cached_tokens = yyjson_get_uint(cr);
             st->usage.total_tokens = st->usage.input_tokens + st->usage.output_tokens;
             st->usage.available = true;
+            st->usage_emitted = true;
             cm_event_t uev = { .type = CM_EVENT_USAGE, .request_id = req_id_v };
             uev.as.usage = st->usage;
             if (emit && emit(&uev, emit_ctx) == CM_STREAM_STOP) {
@@ -949,6 +992,7 @@ static cm_status_t ant_decode_stream_event(
         if (delta) {
             yyjson_val *sr = yyjson_obj_get(delta, "stop_reason");
             if (sr && yyjson_is_str(sr)) {
+                st->finish_emitted = true;
                 cm_event_t fev = { .type = CM_EVENT_FINISH, .request_id = req_id_v };
                 fev.as.finish_reason = map_ant_stop(yyjson_get_str(sr));
                 if (emit && emit(&fev, emit_ctx) == CM_STREAM_STOP) {
@@ -956,6 +1000,10 @@ static cm_status_t ant_decode_stream_event(
                 }
             }
         }
+    } else if (ev_type && strcmp(ev_type, "message_stop") == 0) {
+        cm_status_t trc = ant_emit_fallback_terminal(st, emit, emit_ctx);
+        yyjson_doc_free(doc);
+        return trc;
     }
 
     yyjson_doc_free(doc);
@@ -976,7 +1024,11 @@ static cm_status_t ant_stream_state_finish(
     void *adapter_ctx, void *stream_state,
     cm_event_emit_fn emit, void *emit_ctx, cm_error_t *error)
 {
-    (void)adapter_ctx; (void)stream_state; (void)emit; (void)emit_ctx; (void)error;
+    (void)adapter_ctx; (void)error;
+    ant_stream_state_t *st = (ant_stream_state_t *)stream_state;
+    if (st && st->saw_event) {
+        return ant_emit_fallback_terminal(st, emit, emit_ctx);
+    }
     return CM_OK;
 }
 
