@@ -151,6 +151,16 @@ bool cm_chat_response_add_thinking(cm_chat_response_t *r,
     return response_push_part(r, &part);
 }
 
+bool cm_chat_response_add_refusal(cm_chat_response_t *r,
+                                  const char *text, size_t len) {
+    if (r == NULL) return false;
+    if (text == NULL || len == 0) return true;
+    cm_content_part_t part;
+    cm_content_part_init(&part, CM_PART_REFUSAL);
+    if (!response_dup_str(r, &part.as.text, text, len)) return false;
+    return response_push_part(r, &part);
+}
+
 void cm_chat_response_set_finish_reason(cm_chat_response_t *r,
                                         cm_finish_reason_t fr) {
     if (r == NULL) return;

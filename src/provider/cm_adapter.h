@@ -112,6 +112,7 @@ typedef struct {
     cm_str_view_t message_text;        /* 助手文本（指向 text_buf 或 str_chunks） */
     cm_str_view_t thinking_text;       /* 推理文本（可选，指向 str_chunks） */
     cm_str_view_t thinking_signature;  /* 推理签名（可选，指向 str_chunks） */
+    cm_str_view_t refusal_text;        /* 拒答文本（可选，指向 str_chunks） */
     cm_tool_call_t *tool_calls;        /* 工具调用数组（堆） */
     size_t tool_call_count;
     cm_finish_reason_t finish_reason;

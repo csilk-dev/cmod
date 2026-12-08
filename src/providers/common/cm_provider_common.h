@@ -73,6 +73,19 @@ const char *cm_role_name(cm_role_t role);
 /* 从 yyjson 数字数组拷贝到连续 double* 行 */
 bool cm_yy_copy_f64_row(yyjson_val *arr, double *dst, size_t dim);
 
+/* 拼接消息中所有 CM_PART_TEXT 块（使用指定分配器分配，NUL 结尾） */
+char *cm_msg_concat_text(const cm_allocator_t *a, const cm_message_t *m, size_t *out_len);
+
+/* 构造 data:<mime>;base64,<data> URI 字符串（使用指定分配器分配，NUL 结尾） */
+char *cm_build_image_data_uri(const cm_allocator_t *a,
+                              const cm_media_data_part_t *md, size_t *out_len);
+
+/* 解析 response_format_json 提取 JSON Schema（若仅 json_object 模式则置 *out_is_json_mode=true 并返回 NULL） */
+yyjson_mut_val *cm_extract_json_schema(cm_str_view_t response_format_json,
+                                       yyjson_mut_doc *dst_doc,
+                                       const yyjson_alc *alc,
+                                       bool *out_is_json_mode);
+
 #ifdef __cplusplus
 }
 #endif

@@ -308,3 +308,89 @@ bool cm_yy_copy_f64_row(yyjson_val *arr, double *dst, size_t dim) {
     }
     return true;
 }
+
+char *cm_msg_concat_text(const cm_allocator_t *a, const cm_message_t *m, size_t *out_len) {
+    const cm_allocator_t *al = cm_resolve_allocator(a);
+    size_t total = 0;
+    if (m != NULL && m->parts != NULL) {
+        for (size_t i = 0; i < m->part_count; i++) {
+            if (m->parts[i].type == CM_PART_TEXT && m->parts[i].as.text.data != NULL) {
+                total += m->parts[i].as.text.len;
+            }
+        }
+    }
+    char *buf = al->malloc_fn(al->ctx, total + 1);
+    if (buf == NULL) return NULL;
+    size_t off = 0;
+    if (m != NULL && m->parts != NULL) {
+        for (size_t i = 0; i < m->part_count; i++) {
+            if (m->parts[i].type == CM_PART_TEXT &&
+                m->parts[i].as.text.data != NULL && m->parts[i].as.text.len > 0) {
+                memcpy(buf + off, m->parts[i].as.text.data, m->parts[i].as.text.len);
+                off += m->parts[i].as.text.len;
+            }
+        }
+    }
+    buf[off] = '\0';
+    if (out_len != NULL) *out_len = off;
+    return buf;
+}
+
+char *cm_build_image_data_uri(const cm_allocator_t *a,
+                              const cm_media_data_part_t *md, size_t *out_len) {
+    if (md == NULL || md->bytes.data == NULL) return NULL;
+    const cm_allocator_t *al = cm_resolve_allocator(a);
+    size_t b64_len = 0;
+    char *b64 = cm_base64_encode(al, md->bytes.data, md->bytes.len, &b64_len);
+    if (b64 == NULL) return NULL;
+    cm_str_view_t mime = (md->mime_type.data != NULL && md->mime_type.len > 0)
+        ? md->mime_type : CM_STR_LIT("image/png");
+    size_t uri_len = 5 + mime.len + 8 + b64_len;
+    char *uri = al->malloc_fn(al->ctx, uri_len + 1);
+    if (uri == NULL) {
+        al->free_fn(al->ctx, b64);
+        return NULL;
+    }
+    memcpy(uri, "data:", 5);
+    memcpy(uri + 5, mime.data, mime.len);
+    memcpy(uri + 5 + mime.len, ";base64,", 8);
+    memcpy(uri + 5 + mime.len + 8, b64, b64_len);
+    uri[uri_len] = '\0';
+    al->free_fn(al->ctx, b64);
+    if (out_len != NULL) *out_len = uri_len;
+    return uri;
+}
+
+yyjson_mut_val *cm_extract_json_schema(cm_str_view_t response_format_json,
+                                       yyjson_mut_doc *dst_doc,
+                                       const yyjson_alc *alc,
+                                       bool *out_is_json_mode) {
+    if (out_is_json_mode != NULL) *out_is_json_mode = false;
+    if (response_format_json.data == NULL || response_format_json.len == 0 || dst_doc == NULL) {
+        return NULL;
+    }
+    yyjson_doc *doc = cm_yy_read_view(response_format_json, alc);
+    if (doc == NULL) return NULL;
+    yyjson_val *root = yyjson_doc_get_root(doc);
+    yyjson_mut_val *schema = NULL;
+    if (yyjson_is_obj(root)) {
+        const char *tp = yyjson_get_str(yyjson_obj_get(root, "type"));
+        if (tp != NULL && strcmp(tp, "json_object") == 0) {
+            if (out_is_json_mode != NULL) *out_is_json_mode = true;
+        } else if (tp != NULL && strcmp(tp, "json_schema") == 0) {
+            if (out_is_json_mode != NULL) *out_is_json_mode = true;
+            yyjson_val *js = yyjson_obj_get(root, "json_schema");
+            yyjson_val *sc = js && yyjson_is_obj(js) ? yyjson_obj_get(js, "schema") : NULL;
+            if (sc != NULL && yyjson_is_obj(sc)) {
+                schema = yyjson_val_mut_copy(dst_doc, sc);
+            }
+        } else if (yyjson_obj_get(root, "properties") != NULL ||
+                   yyjson_obj_get(root, "$schema") != NULL ||
+                   (tp != NULL && strcmp(tp, "object") == 0)) {
+            if (out_is_json_mode != NULL) *out_is_json_mode = true;
+            schema = yyjson_val_mut_copy(dst_doc, root);
+        }
+    }
+    yyjson_doc_free(doc);
+    return schema;
+}

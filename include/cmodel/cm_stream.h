@@ -24,7 +24,8 @@ typedef enum {
     CM_EVENT_TOOL_CALL_READY,
     CM_EVENT_USAGE,
     CM_EVENT_FINISH,
-    CM_EVENT_ERROR
+    CM_EVENT_ERROR,
+    CM_EVENT_THINKING_SIGNATURE
 } cm_event_type_t;
 
 /* ========================================================================
@@ -44,7 +45,7 @@ typedef struct {
     cm_event_type_t type;
     cm_str_view_t request_id;   /* 可选，随事件携带 */
     union {
-        cm_str_view_t text;             /* TEXT_DELTA / THINKING_DELTA / CONTENT_DELTA */
+        cm_str_view_t text;             /* TEXT_DELTA / THINKING_DELTA / THINKING_SIGNATURE / CONTENT_DELTA */
         cm_tool_call_t tool_call;       /* TOOL_CALL_START / TOOL_CALL_DELTA / TOOL_CALL_READY */
         cm_usage_t usage;               /* CM_EVENT_USAGE */
         cm_finish_reason_t finish_reason; /* CM_EVENT_FINISH */

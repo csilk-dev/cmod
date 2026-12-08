@@ -405,6 +405,9 @@ static cm_chat_response_t *build_chat_response(
     if (result->message_text.data)
         ok = ok && cm_chat_response_set_content(resp,
             result->message_text.data, result->message_text.len);
+    if (result->refusal_text.data)
+        ok = ok && cm_chat_response_add_refusal(resp,
+            result->refusal_text.data, result->refusal_text.len);
     if (result->tool_call_count > 0)
         ok = ok && cm_chat_response_set_tool_calls(resp,
             result->tool_calls, result->tool_call_count);

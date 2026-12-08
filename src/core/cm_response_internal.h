@@ -21,6 +21,8 @@ bool cm_chat_response_set_content(cm_chat_response_t *r,
 bool cm_chat_response_add_thinking(cm_chat_response_t *r,
                                    const char *text, size_t len,
                                    const char *sig, size_t sig_len);
+bool cm_chat_response_add_refusal(cm_chat_response_t *r,
+                                  const char *text, size_t len);
 
 void cm_chat_response_set_finish_reason(cm_chat_response_t *r,
                                         cm_finish_reason_t fr);
