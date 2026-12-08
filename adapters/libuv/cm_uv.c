@@ -174,7 +174,13 @@ static int uv_driver_start_retry_timer(void *driver_ctx, int64_t delay_ms,
     ctx->open_handles++;
     *timer_handle = rt;
     uint64_t ms = delay_ms > 0 ? (uint64_t)delay_ms : 1;
-    return uv_timer_start(&rt->timer, on_retry_timer_cb, ms, 0);
+    if (uv_timer_start(&rt->timer, on_retry_timer_cb, ms, 0) != 0) {
+        rt->closed = true;
+        *timer_handle = NULL;
+        uv_close((uv_handle_t *)&rt->timer, on_retry_timer_closed);
+        return -1;
+    }
+    return 0;
 }
 
 static void uv_driver_stop_retry_timer(void *driver_ctx, void *timer_handle) {

@@ -6,6 +6,7 @@
 #include "cm_openai_chat.h"
 #include "cm_adapter.h"
 #include "cm_provider_common.h"
+#include "cm_error_internal.h"
 #include "cm_response_internal.h"
 #include "cm_transport.h"
 #include <yyjson.h>
@@ -87,14 +88,21 @@ static bool encode_message(yyjson_mut_doc *doc, yyjson_mut_val *arr,
         yyjson_mut_obj_add_strncpy(doc, obj, "content", tbuf, tlen);
         a->free_fn(a->ctx, tbuf);
     } else if (msg->part_count > 0) {
-        bool all_text = true;
+        bool has_image = false;
+        size_t text_parts = 0;
         for (size_t i = 0; i < msg->part_count; i++) {
-            if (msg->parts[i].type != CM_PART_TEXT) { all_text = false; break; }
+            if (msg->parts[i].type == CM_PART_IMAGE_URL ||
+                msg->parts[i].type == CM_PART_IMAGE_DATA) {
+                has_image = true;
+            } else if (msg->parts[i].type == CM_PART_TEXT &&
+                       msg->parts[i].as.text.data != NULL) {
+                text_parts++;
+            }
         }
-        if (all_text) {
-            if (msg->part_count == 1) {
+        if (!has_image) {
+            if (text_parts == 1 && msg->part_count == 1) {
                 cm_yy_add_view(doc, obj, "content", msg->parts[0].as.text);
-            } else {
+            } else if (text_parts > 0) {
                 size_t total = 0;
                 char *buf = cm_msg_concat_text(a, msg, &total);
                 if (buf == NULL) return false;
@@ -210,6 +218,7 @@ static cm_status_t openai_encode_request(
             yyjson_mut_arr_add_strcpy(doc, inp, s);
         }
         yyjson_mut_obj_add_val(doc, root, "input", inp);
+        cm_yy_merge_provider_options(doc, root, op->model_provider_options_json, "openai", &alc);
 
         size_t blen = 0;
         out->body = yyjson_mut_write_opts(doc, 0, &alc, &blen, NULL);
@@ -422,7 +431,7 @@ static cm_status_t openai_decode_error(
     if (http == NULL || error == NULL) return CM_OK;
     cm_status_t status = cm_status_from_http(http->http_status);
 
-    const cm_allocator_t *a = cm_default_allocator();
+    const cm_allocator_t *a = cm_error_allocator(error);
     yyjson_alc alc = cm_yyjson_alc_from(a);
     yyjson_doc *doc = (http->body != NULL && http->body_len > 0)
         ? yyjson_read_opts((char *)(uintptr_t)http->body, http->body_len, 0, &alc, NULL)
@@ -576,13 +585,30 @@ static cm_status_t openai_decode_response(
         }
         yyjson_val *message = yyjson_obj_get(c0, "message");
         if (message != NULL && yyjson_is_obj(message)) {
-            cm_str_view_t content = yy_to_view(yyjson_obj_get(message, "content"));
-            if (content.data != NULL && content.len > 0) {
-                out->text_buf = cm_str_dup_n(out->allocator, content.data, content.len);
+            yyjson_val *cv = yyjson_obj_get(message, "content");
+            if (cv != NULL && yyjson_is_str(cv)) {
+                cm_str_view_t content = yy_to_view(cv);
+                if (content.data != NULL && content.len > 0) {
+                    out->text_buf = cm_str_dup_n(out->allocator, content.data, content.len);
+                    if (out->text_buf != NULL) {
+                        out->message_text = (cm_str_view_t){
+                            .data = out->text_buf, .len = content.len
+                        };
+                    }
+                }
+            } else if (cv != NULL && yyjson_is_arr(cv)) {
+                size_t tlen = 0;
+                size_t cn = yyjson_arr_size(cv);
+                for (size_t ci = 0; ci < cn; ci++) {
+                    yyjson_val *el = yyjson_arr_get(cv, ci);
+                    cm_str_view_t tv = (el && yyjson_is_obj(el))
+                        ? yy_to_view(yyjson_obj_get(el, "text")) : (cm_str_view_t){0};
+                    if (tv.data != NULL && tv.len > 0) {
+                        cm_str_append_n(out->allocator, &out->text_buf, &tlen, tv.data, tv.len);
+                    }
+                }
                 if (out->text_buf != NULL) {
-                    out->message_text = (cm_str_view_t){
-                        .data = out->text_buf, .len = content.len
-                    };
+                    out->message_text = (cm_str_view_t){ .data = out->text_buf, .len = tlen };
                 }
             }
             cm_str_view_t rc = yy_to_view(yyjson_obj_get(message, "reasoning_content"));
@@ -668,8 +694,8 @@ static int tool_slot(openai_stream_state_t *st, uint64_t index) {
     return (int)index;
 }
 
-static void emit_tool_ready(openai_stream_state_t *st, int idx) {
-    if (idx < 0 || idx >= (int)st->tool_count) return;
+static cm_stream_action_t emit_tool_ready(openai_stream_state_t *st, int idx) {
+    if (idx < 0 || idx >= (int)st->tool_count) return CM_STREAM_CONTINUE;
     cm_event_t ev = {0};
     ev.type = CM_EVENT_TOOL_CALL_READY;
     if (st->req_id_len > 0) {
@@ -680,10 +706,13 @@ static void emit_tool_ready(openai_stream_state_t *st, int idx) {
         tc.id = (cm_str_view_t){ .data = st->tools[idx].id, .len = strlen(st->tools[idx].id) };
     if (st->tools[idx].name)
         tc.name = (cm_str_view_t){ .data = st->tools[idx].name, .len = strlen(st->tools[idx].name) };
-    if (st->tools[idx].args)
+    if (st->tools[idx].args) {
         tc.arguments_json = (cm_str_view_t){ .data = st->tools[idx].args, .len = st->tools[idx].args_len };
+    } else {
+        tc.arguments_json = CM_STR_LIT("{}");
+    }
     ev.as.tool_call = tc;
-    if (st->emit) st->emit(&ev, st->emit_ctx);
+    return st->emit ? st->emit(&ev, st->emit_ctx) : CM_STREAM_CONTINUE;
 }
 
 static cm_status_t openai_decode_stream_event(
@@ -894,7 +923,9 @@ static cm_status_t openai_stream_state_finish(
     st->emit_ctx = emit_ctx;
     for (size_t i = 0; i < st->tool_count; i++) {
         if (st->tools[i].name != NULL) {
-            emit_tool_ready(st, (int)i);
+            if (emit_tool_ready(st, (int)i) == CM_STREAM_STOP) {
+                return CM_ERR_CANCELLED;
+            }
         }
     }
     return CM_OK;

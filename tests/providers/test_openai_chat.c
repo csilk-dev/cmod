@@ -303,11 +303,93 @@ static int test_openai_official_alignment(void) {
     return (ok && pctx.live == 0) ? 0 : 1;
 }
 
+static cm_stream_action_t stop_on_ready(const cm_event_t *ev, void *ud) {
+    (void)ud;
+    if (ev->type == CM_EVENT_TOOL_CALL_READY) return CM_STREAM_STOP;
+    return CM_STREAM_CONTINUE;
+}
+
+static int test_openai_edge_cases(void) {
+    p_ctx_t pctx = {0};
+    cm_allocator_t alloc = { &pctx, p_malloc, p_realloc, p_free };
+    const cm_protocol_adapter_vtable_t *v = cm_adapter_lookup(CM_PROTOCOL_OPENAI_CHAT);
+    cm_error_t err; cm_error_init(&err, &alloc);
+    int ok = 1;
+
+    /* 1. Assistant message with THINKING + TEXT encodes content as plain string */
+    cm_content_part_t parts[2];
+    cm_content_part_init(&parts[0], CM_PART_THINKING);
+    parts[0].as.thinking.text = CM_STR_LIT("internal");
+    cm_content_part_init(&parts[1], CM_PART_TEXT);
+    parts[1].as.text = CM_STR_LIT("final answer");
+    cm_message_t msg; cm_message_init(&msg, CM_ROLE_ASSISTANT);
+    msg.parts = parts; msg.part_count = 2;
+    cm_chat_request_t req; cm_chat_request_init(&req);
+    req.messages = &msg; req.message_count = 1;
+    cm_operation_t op = {
+        .op_type = CM_OP_CHAT, .chat_request = &req,
+        .base_url = CM_STR_LIT("https://api.openai.com/v1"),
+        .remote_model = CM_STR_LIT("gpt-4o"),
+        .allocator = &alloc,
+    };
+    cm_http_request_t hreq;
+    if (v->encode_request(NULL, &op, NULL, &hreq, &err) != CM_OK) return 1;
+    yyjson_doc *doc = yyjson_read(hreq.body, hreq.body_len, 0);
+    ok = ok && doc != NULL;
+    if (doc) {
+        yyjson_val *m0 = yyjson_arr_get(yyjson_obj_get(yyjson_doc_get_root(doc), "messages"), 0);
+        yyjson_val *c = yyjson_obj_get(m0, "content");
+        ok = ok && yyjson_is_str(c) && strcmp(yyjson_get_str(c), "final answer") == 0;
+        yyjson_doc_free(doc);
+    }
+    v->free_http_request(NULL, &hreq);
+
+    /* 2. Embedding merges model_provider_options_json */
+    const char *ein[] = { "hello" };
+    cm_embedding_request_t ereq; cm_embedding_request_init(&ereq);
+    ereq.inputs = ein; ereq.input_count = 1;
+    cm_operation_t eop = {
+        .op_type = CM_OP_EMBEDDING, .embedding_request = &ereq,
+        .base_url = CM_STR_LIT("https://api.openai.com/v1"),
+        .remote_model = CM_STR_LIT("text-embedding-3-small"),
+        .model_provider_options_json = CM_STR_LIT("{\"openai\":{\"dimensions\":256}}"),
+        .allocator = &alloc,
+    };
+    if (v->encode_request(NULL, &eop, NULL, &hreq, &err) != CM_OK) return 1;
+    doc = yyjson_read(hreq.body, hreq.body_len, 0);
+    if (doc) {
+        ok = ok && yyjson_get_int(yyjson_obj_get(yyjson_doc_get_root(doc), "dimensions")) == 256;
+        yyjson_doc_free(doc);
+    }
+    v->free_http_request(NULL, &hreq);
+
+    /* 3. decode_response array content */
+    const char *ab = "{\"id\":\"c_arr\",\"choices\":[{\"finish_reason\":\"stop\","
+                     "\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"ab\"},{\"type\":\"text\",\"text\":\"cd\"}]}}]}";
+    cm_http_response_t hr = { .http_status = 200, .body = ab, .body_len = strlen(ab) };
+    cm_result_t res = {0};
+    if (v->decode_response(NULL, &hr, &res, &alloc, &err) != CM_OK) return 1;
+    ok = ok && res.message_text.data && strcmp(res.message_text.data, "abcd") == 0;
+    cm_result_free(&res);
+
+    /* 4. stream_state_finish propagates CM_STREAM_STOP */
+    void *st = NULL;
+    if (v->stream_state_create(NULL, &alloc, &st, &err) != CM_OK) return 1;
+    cm_sse_event_t ev = { .data = (char *)"{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"i1\",\"function\":{\"name\":\"fn\"}}]}}]}" };
+    ok = ok && v->decode_stream_event(NULL, st, &ev, stop_on_ready, NULL, &err) == CM_OK;
+    ok = ok && v->stream_state_finish(NULL, st, stop_on_ready, NULL, &err) == CM_ERR_CANCELLED;
+    v->stream_state_destroy(NULL, st);
+
+    cm_error_cleanup(&err);
+    return (ok && pctx.live == 0) ? 0 : 1;
+}
+
 int main(void) {
     if (test_openai_encode_fixes() != 0) { fprintf(stderr, "openai_encode failed\n"); return 1; }
     if (test_openai_decode_and_error() != 0) { fprintf(stderr, "openai_decode failed\n"); return 1; }
     if (test_openai_stream_events() != 0) { fprintf(stderr, "openai_stream failed\n"); return 1; }
     if (test_openai_official_alignment() != 0) { fprintf(stderr, "openai_alignment failed\n"); return 1; }
+    if (test_openai_edge_cases() != 0) { fprintf(stderr, "openai_edge_cases failed\n"); return 1; }
     printf("test_openai_chat: all checks passed\n");
     return 0;
 }

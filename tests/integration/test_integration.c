@@ -46,8 +46,8 @@ static cm_client_t *make_test_client(uint16_t port) {
     ep_ds.credential_provider = cred_provider;
     cm_client_add_endpoint(c, &ep_ds, NULL);
 
-    const char *oa_models[] = { "gpt-ok", "retry-429", "stream-err-429", "stream-slow" };
-    for (size_t i = 0; i < 4; i++) {
+    const char *oa_models[] = { "gpt-ok", "retry-429", "stream-err-429", "stream-slow", "stream-mid-error" };
+    for (size_t i = 0; i < 5; i++) {
         cm_model_config_t m;
         cm_model_config_init(&m);
         m.id = cm_str_from_cstr(oa_models[i]);
@@ -78,13 +78,26 @@ static cm_client_t *make_test_client(uint16_t port) {
 
 typedef struct {
     char text[128];
+    bool got_start;
     bool got_finish;
+    int delta_count;
+    bool stop_on_delta;
+    bool stop_on_start;
 } sync_stream_acc_t;
 
 static cm_stream_action_t on_sync_ev(const cm_event_t *ev, void *ud) {
     sync_stream_acc_t *a = (sync_stream_acc_t *)ud;
-    if (ev->type == CM_EVENT_TEXT_DELTA && ev->as.text.data) {
-        strncat(a->text, ev->as.text.data, ev->as.text.len);
+    if (ev->type == CM_EVENT_START) {
+        a->got_start = true;
+        if (a->stop_on_start) return CM_STREAM_STOP;
+    } else if (ev->type == CM_EVENT_TEXT_DELTA && ev->as.text.data) {
+        a->delta_count++;
+        size_t cur = strlen(a->text);
+        size_t rem = sizeof(a->text) - 1 - cur;
+        size_t n = ev->as.text.len < rem ? ev->as.text.len : rem;
+        memcpy(a->text + cur, ev->as.text.data, n);
+        a->text[cur + n] = '\0';
+        if (a->stop_on_delta) return CM_STREAM_STOP;
     } else if (ev->type == CM_EVENT_FINISH) {
         a->got_finish = true;
     }
@@ -157,6 +170,26 @@ static int test_sync_e2e(cm_mock_server_t *srv, cm_client_t *c) {
     ok = cm_rerank_response_get_count(rresp) == 1 && rr0 &&
          rr0->document_index == 1 && fabs(rr0->relevance_score - 0.88) < 1e-9;
     cm_rerank_response_destroy(rresp);
+
+    /* 5. Rerank 越界 document_index 拦截 */
+    cm_error_reset(&err);
+    rreq.query = CM_STR_LIT("oob");
+    rresp = NULL;
+    ok = ok && cm_rerank(c, &rreq, NULL, &rresp, &err) == CM_ERR_PROTOCOL && rresp == NULL;
+
+    /* 6. 同步流式 CM_STREAM_STOP 必须返回 CM_ERR_CANCELLED（非 CM_ERR_NETWORK） */
+    cm_error_reset(&err);
+    req.model_id = CM_STR_LIT("gpt-ok");
+    sync_stream_acc_t sacc_stop = { .stop_on_delta = true };
+    rc = cm_chat_stream(c, &req, NULL, on_sync_ev, &sacc_stop, &err);
+    ok = ok && rc == CM_ERR_CANCELLED && sacc_stop.got_start && sacc_stop.delta_count == 1;
+
+    /* 7. 同步流式半途协议错误必须返回 CM_ERR_PROTOCOL */
+    cm_error_reset(&err);
+    req.model_id = CM_STR_LIT("stream-mid-error");
+    sync_stream_acc_t sacc_mid = {0};
+    rc = cm_chat_stream(c, &req, NULL, on_sync_ev, &sacc_mid, &err);
+    ok = ok && rc == CM_ERR_PROTOCOL;
 
     cm_error_cleanup(&err);
     return ok ? 0 : 1;
@@ -292,6 +325,68 @@ static int test_async_libuv(cm_mock_server_t *srv, cm_client_t *c) {
     cm_request_destroy(h_ok);
     cm_request_destroy(h_retry);
     cm_request_destroy(h_cancel);
+
+    /* 异步流式 CM_STREAM_STOP 于 START 事件（不发 HTTP） */
+    cm_mock_server_reset_counts(srv);
+    {
+        cm_content_part_t p; cm_content_part_init(&p, CM_PART_TEXT);
+        p.as.text = CM_STR_LIT("start-stop");
+        cm_message_t m; cm_message_init(&m, CM_ROLE_USER);
+        m.parts = &p; m.part_count = 1;
+        cm_chat_request_t req; cm_chat_request_init(&req);
+        req.model_id = CM_STR_LIT("gpt-ok");
+        req.messages = &m; req.message_count = 1;
+        stream_async_pair_t r_start_stop = { .stream = { .stop_on_start = true } };
+        cm_error_reset(&err);
+        cm_status_t src = cm_chat_stream_async(c, &req, on_async_stream_ev, on_async_stream_done,
+                                               &r_start_stop, NULL, &err);
+        ok = ok && src == CM_ERR_CANCELLED && r_start_stop.stream.got_start &&
+             cm_mock_server_request_count(srv) == 0;
+    }
+
+    /* 异步流式 CM_STREAM_STOP 于 TEXT_DELTA 以及中途协议错误 */
+    stream_async_pair_t r_delta_stop = { .stream = { .stop_on_delta = true } };
+    stream_async_pair_t r_mid_err = {0};
+    {
+        cm_content_part_t p; cm_content_part_init(&p, CM_PART_TEXT);
+        p.as.text = CM_STR_LIT("edge");
+        cm_message_t m; cm_message_init(&m, CM_ROLE_USER);
+        m.parts = &p; m.part_count = 1;
+        cm_chat_request_t req; cm_chat_request_init(&req);
+        req.messages = &m; req.message_count = 1;
+
+        req.model_id = CM_STR_LIT("gpt-ok");
+        if (cm_chat_stream_async(c, &req, on_async_stream_ev, on_async_stream_done,
+                                 &r_delta_stop, NULL, &err) != CM_OK) return 1;
+
+        req.model_id = CM_STR_LIT("stream-mid-error");
+        if (cm_chat_stream_async(c, &req, on_async_stream_ev, on_async_stream_done,
+                                 &r_mid_err, NULL, &err) != CM_OK) return 1;
+    }
+    uv_run(&loop, UV_RUN_DEFAULT);
+    ok = ok && r_delta_stop.done.done_count == 1 &&
+         r_delta_stop.done.status == CM_ERR_CANCELLED &&
+         r_delta_stop.stream.got_start && r_delta_stop.stream.delta_count == 1 &&
+         r_stream.stream.got_start &&
+         r_mid_err.done.done_count == 1 && r_mid_err.done.status == CM_ERR_PROTOCOL;
+
+    /* 并发提交 + 立即取消，压力验证 cancel_head UAF 修复 */
+    for (int i = 0; i < 8; i++) {
+        cm_content_part_t p; cm_content_part_init(&p, CM_PART_TEXT);
+        p.as.text = CM_STR_LIT("race");
+        cm_message_t m; cm_message_init(&m, CM_ROLE_USER);
+        m.parts = &p; m.part_count = 1;
+        cm_chat_request_t req; cm_chat_request_init(&req);
+        req.model_id = CM_STR_LIT("gpt-ok");
+        req.messages = &m; req.message_count = 1;
+        async_res_t r_race = {0};
+        cm_request_t *hr = NULL;
+        if (cm_chat_async(c, &req, on_async_chat_done, &r_race, &hr, &err) != CM_OK) return 1;
+        cm_request_cancel(hr);
+        uv_run(&loop, UV_RUN_DEFAULT);
+        ok = ok && r_race.done_count == 1;
+        cm_request_destroy(hr);
+    }
 
     cm_status_t drc = cm_uv_detach(c, &err);
     if (drc != CM_OK) {

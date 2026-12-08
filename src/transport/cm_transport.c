@@ -28,6 +28,7 @@ typedef struct {
     cm_cancel_token_t *cancel;
     bool aborted;
     bool aborted_by_size; /* 超限/OOM 中止（区别于取消） */
+    cm_status_t stream_err_status; /* stream framer/adapter 回调返回非 CM_OK 时记录 */
     /* 流式 */
     cm_stream_framer_t *framer;
     cm_sse_callback_fn sse_cb;
@@ -176,6 +177,7 @@ static size_t write_stream_cb(char *ptr, size_t size, size_t nmemb, void *ud) {
                                            c->sse_cb, c->sse_userdata);
     if (rc != CM_OK) {
         c->aborted = true;
+        c->stream_err_status = rc;
         return 0;
     }
     return total;
@@ -429,6 +431,13 @@ cm_status_t cm_transport_perform(
 {
     memset(out, 0, sizeof(*out));
     out->http_status = 0;
+    if (req == NULL || req->url == NULL) {
+        if (error != NULL) {
+            error->code = CM_ERR_INVALID_ARGUMENT;
+            cm_error_set_message(error, "http request or url is NULL");
+        }
+        return CM_ERR_INVALID_ARGUMENT;
+    }
 
     cm_curl_pool_t *p = (cm_curl_pool_t *)pool;
     CURL *h = cm_curl_pool_borrow(p, error);
@@ -586,6 +595,11 @@ cm_status_t cm_transport_perform_stream(
         if (error != NULL) {
             error->code = status;
             cm_error_set_message(error, "stream exceeded max total bytes");
+        }
+    } else if (ctx.stream_err_status != CM_OK) {
+        status = ctx.stream_err_status;
+        if (error != NULL && error->code == CM_OK) {
+            error->code = status;
         }
     } else if (rc != CURLE_OK) {
         status = cm_transport_map_curl_error(rc, &sent);

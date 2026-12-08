@@ -82,8 +82,21 @@ static void handle_client(cm_mock_server_t *srv, int cfd) {
                   "{\"data\":[{\"index\":0,\"embedding\":[0.25,0.75]}],"
                   "\"usage\":{\"prompt_tokens\":2,\"total_tokens\":2}}");
     } else if (strncmp(buf, "POST /api/v1/services/rerank/text-rerank/text-rerank", 52) == 0) {
-        send_json(cfd, 200, "OK", "",
-                  "{\"request_id\":\"rr_mock\",\"output\":{\"results\":[{\"index\":1,\"relevance_score\":0.88}]}}");
+        if (strstr(body, "\"query\":\"oob\"") != NULL) {
+            send_json(cfd, 200, "OK", "",
+                      "{\"request_id\":\"rr_oob\",\"output\":{\"results\":[{\"index\":99,\"relevance_score\":0.5}]}}");
+        } else {
+            send_json(cfd, 200, "OK", "",
+                      "{\"request_id\":\"rr_mock\",\"output\":{\"results\":[{\"index\":1,\"relevance_score\":0.88}]}}");
+        }
+    } else if (strstr(body, "\"stream-mid-error\"") != NULL) {
+        const char *hdr =
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+        send_all(cfd, hdr, strlen(hdr));
+        const char *ev1 = "data: {\"id\":\"m1\",\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n";
+        const char *ev2 = "data: {broken_json\n\n";
+        send_all(cfd, ev1, strlen(ev1));
+        send_all(cfd, ev2, strlen(ev2));
     } else if (strstr(body, "\"retry-429\"") != NULL) {
         int seq = atomic_fetch_add(&srv->retry_seq, 1);
         if (seq == 0) {

@@ -37,6 +37,7 @@ struct cm_multi_xfer {
     size_t total_fed;
     bool checked_http;
     bool is_error_body;
+    cm_status_t stream_abort_status;
 
     /* 状态与取消 */
     _Atomic bool cancelled;
@@ -92,6 +93,7 @@ static void xfer_reset_buffers(cm_multi_xfer_t *x) {
     x->total_fed = 0;
     x->checked_http = false;
     x->is_error_body = false;
+    x->stream_abort_status = CM_OK;
     xfer_clear_hdrs(x);
 }
 
@@ -176,7 +178,9 @@ static size_t multi_write_cb(char *ptr, size_t size, size_t nmemb, void *ud) {
         return 0;
     }
     x->total_fed += total;
-    if (cm_stream_framer_feed(x->framer, ptr, total, x->sse_cb, x->sse_userdata) != CM_OK) {
+    cm_status_t frc = cm_stream_framer_feed(x->framer, ptr, total, x->sse_cb, x->sse_userdata);
+    if (frc != CM_OK) {
+        x->stream_abort_status = frc;
         return 0;
     }
     return total;
@@ -342,6 +346,8 @@ static void drain_multi_messages(cm_multi_engine_t *e) {
             status = CM_ERR_CANCELLED;
         } else if (x->aborted_by_size) {
             status = CM_ERR_INTERNAL;
+        } else if (x->stream_abort_status != CM_OK) {
+            status = x->stream_abort_status;
         } else if (rc != CURLE_OK) {
             status = cm_transport_map_curl_error(rc, &sent);
             cerr = curl_easy_strerror(rc);
@@ -546,6 +552,18 @@ void cm_multi_xfer_cancel(cm_multi_engine_t *engine, cm_multi_xfer_t *xfer) {
 
 void cm_multi_xfer_free(cm_multi_engine_t *engine, cm_multi_xfer_t *xfer) {
     if (!engine || !xfer) return;
+    pthread_mutex_lock(&engine->cancel_lock);
+    cm_multi_xfer_t **cp = &engine->cancel_head;
+    while (*cp != NULL) {
+        if (*cp == xfer) {
+            *cp = xfer->cancel_next;
+            xfer->cancel_next = NULL;
+            break;
+        }
+        cp = &(*cp)->cancel_next;
+    }
+    pthread_mutex_unlock(&engine->cancel_lock);
+
     if (xfer->retry_timer && engine->driver.stop_retry_timer) {
         engine->driver.stop_retry_timer(engine->driver.driver_ctx, xfer->retry_timer);
         xfer->retry_timer = NULL;

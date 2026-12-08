@@ -150,10 +150,10 @@ cm_status_t cm_rerank(
 {
     if (response != NULL) *response = NULL;
     if (request == NULL || request->documents == NULL || request->document_count == 0 ||
-        request->query.data == NULL || request->query.len == 0) {
+        request->query.data == NULL || request->query.len == 0 || request->top_n < 0) {
         if (error != NULL) {
             error->code = CM_ERR_INVALID_ARGUMENT;
-            cm_error_set_message(error, "rerank request, query, or documents is NULL/empty");
+            cm_error_set_message(error, "rerank request, query, documents, or top_n is invalid");
         }
         return CM_ERR_INVALID_ARGUMENT;
     }
@@ -170,6 +170,16 @@ cm_status_t cm_rerank(
     if (rc != CM_OK) {
         cm_result_free(&result);
         return rc;
+    }
+    for (size_t i = 0; i < result.rerank_count; i++) {
+        if (result.rerank_results[i].document_index >= request->document_count) {
+            cm_result_free(&result);
+            if (error != NULL) {
+                error->code = CM_ERR_PROTOCOL;
+                cm_error_set_message(error, "rerank result document_index out of range");
+            }
+            return CM_ERR_PROTOCOL;
+        }
     }
 
     if (response != NULL) {

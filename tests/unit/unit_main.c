@@ -5,6 +5,7 @@
 #include "cm_adapter.h"
 #include "cm_response_internal.h"
 #include "cm_error_internal.h"
+#include "cm_credential.h"
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
@@ -325,6 +326,90 @@ static int t_http_status_map(void) {
     return ok ? 0 : 1;
 }
 
+static cm_status_t overflow_cred_fn(void *ud, cm_str_view_t ep,
+                                    char *buf, size_t cap, size_t *out_len) {
+    (void)ud; (void)ep;
+    if (cap > 0) buf[0] = 's';
+    *out_len = cap; /* 故意等于 buf_cap 触发溢出保护 */
+    return CM_OK;
+}
+
+static int t_error_allocator_and_credential_guard(void) {
+    poison_ctx_t pctx = {0};
+    cm_allocator_t alloc = { &pctx, poison_malloc, poison_realloc, poison_free };
+    cm_error_t err;
+    cm_error_init(&err, &alloc);
+    int ok = (cm_error_allocator(&err) == &alloc);
+    ok = ok && (cm_error_allocator(NULL) == cm_default_allocator());
+
+    cm_endpoint_config_t ep;
+    cm_endpoint_config_init(&ep);
+    ep.id = CM_STR_LIT("ep");
+    ep.credential_provider = overflow_cred_fn;
+
+    char sec[16] = {0};
+    size_t slen = 0;
+    cm_status_t rc = cm_credential_fetch(&ep, sec, sizeof(sec), &slen, &err);
+    ok = ok && rc == CM_ERR_NO_MEMORY && slen == 0 && sec[0] == '\0' &&
+         err.code == CM_ERR_NO_MEMORY;
+
+    cm_error_cleanup(&err);
+    return (ok && pctx.live_allocs == 0) ? 0 : 1;
+}
+
+static int t_capability_checks(void) {
+    cm_client_t *c = cm_client_create(NULL, NULL);
+    cm_endpoint_config_t ep;
+    cm_endpoint_config_init(&ep);
+    ep.id = CM_STR_LIT("ep");
+    ep.base_url = CM_STR_LIT("http://127.0.0.1:1");
+    cm_client_add_endpoint(c, &ep, NULL);
+
+    cm_model_config_t m;
+    cm_model_config_init(&m);
+    m.id = CM_STR_LIT("strict-chat");
+    m.endpoint_id = CM_STR_LIT("ep");
+    m.remote_model = CM_STR_LIT("m1");
+    m.capabilities.known = CM_CAP_CHAT | CM_CAP_TOOL_CALL | CM_CAP_VISION | CM_CAP_JSON_SCHEMA;
+    m.capabilities.supported = CM_CAP_CHAT;
+    cm_client_add_model(c, &m, NULL);
+    cm_client_start(c, NULL);
+
+    cm_error_t err;
+    cm_error_init(&err, NULL);
+    cm_content_part_t tp; cm_content_part_init(&tp, CM_PART_TEXT);
+    tp.as.text = CM_STR_LIT("hi");
+    cm_message_t msg; cm_message_init(&msg, CM_ROLE_USER);
+    msg.parts = &tp; msg.part_count = 1;
+
+    cm_tool_t tool; cm_tool_init(&tool); tool.name = CM_STR_LIT("f");
+    cm_chat_request_t req; cm_chat_request_init(&req);
+    req.model_id = CM_STR_LIT("strict-chat");
+    req.messages = &msg; req.message_count = 1;
+    req.tools = &tool; req.tool_count = 1;
+
+    cm_chat_response_t *resp = NULL;
+    int ok = cm_chat(c, &req, NULL, &resp, &err) == CM_ERR_UNSUPPORTED && resp == NULL;
+
+    cm_chat_request_init(&req);
+    req.model_id = CM_STR_LIT("strict-chat");
+    req.messages = &msg; req.message_count = 1;
+    req.response_format_json = CM_STR_LIT("{\"type\":\"json_object\"}");
+    ok = ok && cm_chat(c, &req, NULL, &resp, &err) == CM_ERR_UNSUPPORTED;
+
+    cm_content_part_t ip; cm_content_part_init(&ip, CM_PART_IMAGE_URL);
+    ip.as.media_url.url = CM_STR_LIT("https://img.test/a.png");
+    msg.parts = &ip; msg.part_count = 1;
+    cm_chat_request_init(&req);
+    req.model_id = CM_STR_LIT("strict-chat");
+    req.messages = &msg; req.message_count = 1;
+    ok = ok && cm_chat(c, &req, NULL, &resp, &err) == CM_ERR_UNSUPPORTED;
+
+    cm_error_cleanup(&err);
+    cm_client_destroy(c);
+    return ok ? 0 : 1;
+}
+
 int main(void) {
     cm_str_view_t a = CM_STR_LIT("hello");
     cm_str_view_t b = cm_str_from_cstr("hello");
@@ -348,6 +433,8 @@ int main(void) {
         {"response_deep_copy_and_result_chunks", t_response_deep_copy_and_result_chunks},
         {"client_config_deep_copy", t_client_config_deep_copy},
         {"http_status_map", t_http_status_map},
+        {"error_allocator_and_credential_guard", t_error_allocator_and_credential_guard},
+        {"capability_checks", t_capability_checks},
     };
     for (size_t i = 0; i < sizeof(tests) / sizeof(tests[0]); i++) {
         if (tests[i].fn() != 0) {

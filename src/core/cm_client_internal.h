@@ -23,6 +23,11 @@ cm_status_t cm_client_resolve_target(
     cm_resolved_target_t *out,
     cm_error_t *error);
 
+cm_status_t cm_client_validate_chat_caps(
+    const cm_capabilities_t *caps,
+    const cm_chat_request_t *request,
+    cm_error_t *error);
+
 CM_API bool cm_client_is_started(const cm_client_t *client);
 CM_API const cm_allocator_t *cm_client_allocator(const cm_client_t *client);
 CM_API cm_curl_pool_t *cm_client_pool(const cm_client_t *client);

@@ -163,3 +163,10 @@ void cm_error_set_request_id_n(cm_error_t *error, const char *req_id, size_t len
 void cm_error_set_raw_json_n(cm_error_t *error, const char *json, size_t len) {
     cm_error_set_field(error, &error->raw_error_json, json, len);
 }
+
+const cm_allocator_t *cm_error_allocator(const cm_error_t *error) {
+    if (error != NULL && error->_storage != NULL && error->_storage->allocator != NULL) {
+        return error->_storage->allocator;
+    }
+    return cm_default_allocator();
+}

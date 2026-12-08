@@ -425,6 +425,51 @@ static cm_chat_response_t *build_chat_response(
  * 同步 Chat（带保守重试）
  * ======================================================================== */
 
+cm_status_t cm_client_validate_chat_caps(
+    const cm_capabilities_t *caps,
+    const cm_chat_request_t *request,
+    cm_error_t *error)
+{
+    if (caps == NULL || request == NULL) return CM_OK;
+    if (request->tool_count > 0 && request->tools != NULL &&
+        (caps->known & CM_CAP_TOOL_CALL) != 0 &&
+        (caps->supported & CM_CAP_TOOL_CALL) == 0) {
+        if (error != NULL) {
+            error->code = CM_ERR_UNSUPPORTED;
+            cm_error_set_message(error, "model does not support tool calling");
+        }
+        return CM_ERR_UNSUPPORTED;
+    }
+    if (request->response_format_json.data != NULL &&
+        request->response_format_json.len > 0 &&
+        (caps->known & (CM_CAP_JSON_MODE | CM_CAP_JSON_SCHEMA)) != 0 &&
+        (caps->supported & (CM_CAP_JSON_MODE | CM_CAP_JSON_SCHEMA)) == 0) {
+        if (error != NULL) {
+            error->code = CM_ERR_UNSUPPORTED;
+            cm_error_set_message(error, "model does not support structured JSON output");
+        }
+        return CM_ERR_UNSUPPORTED;
+    }
+    if (request->messages != NULL &&
+        (caps->known & CM_CAP_VISION) != 0 &&
+        (caps->supported & CM_CAP_VISION) == 0) {
+        for (size_t i = 0; i < request->message_count; i++) {
+            const cm_message_t *m = &request->messages[i];
+            for (size_t j = 0; j < m->part_count; j++) {
+                if (m->parts[j].type == CM_PART_IMAGE_URL ||
+                    m->parts[j].type == CM_PART_IMAGE_DATA) {
+                    if (error != NULL) {
+                        error->code = CM_ERR_UNSUPPORTED;
+                        cm_error_set_message(error, "model does not support vision input");
+                    }
+                    return CM_ERR_UNSUPPORTED;
+                }
+            }
+        }
+    }
+    return CM_OK;
+}
+
 cm_status_t cm_client_resolve_target(
     cm_client_t *client,
     cm_str_view_t model_id,
@@ -541,7 +586,10 @@ cm_status_t cm_client_exec_sync(
         for (int attempt = 0; attempt < max_attempts; attempt++) {
             cm_http_request_t http_req;
             rc = r.adapter->encode_request(NULL, op, &cred, &http_req, error);
-            if (rc != CM_OK) goto cleanup_secret;
+            if (rc != CM_OK) {
+                r.adapter->free_http_request(NULL, &http_req);
+                goto cleanup_secret;
+            }
 
             cm_transport_result_t tres;
             rc = cm_transport_perform(client->pool, &http_req,
@@ -553,7 +601,7 @@ cm_status_t cm_client_exec_sync(
             bool retryable = cm_should_retry(rc, tres.http_status,
                                              tres.request_sent, false);
             if (rc == CM_OK || !retryable || attempt == max_attempts - 1) {
-                memset_explicit(secret, sizeof(secret), sizeof(secret));
+                memset_explicit(secret, 0, sizeof(secret));
 
                 if (rc == CM_OK) {
                     memset(out_result, 0, sizeof(*out_result));
@@ -586,7 +634,7 @@ cm_status_t cm_client_exec_sync(
     }
 
 cleanup_secret:
-    memset_explicit(secret, sizeof(secret), sizeof(secret));
+    memset_explicit(secret, 0, sizeof(secret));
     return rc;
 }
 
@@ -606,6 +654,12 @@ cm_status_t cm_chat(
         return CM_ERR_INVALID_ARGUMENT;
     }
 
+    cm_resolved_t r_chk;
+    cm_status_t cap_rc = resolve_by_model_id(client, request->model_id, CM_CAP_CHAT, &r_chk, error);
+    if (cap_rc != CM_OK) return cap_rc;
+    cap_rc = cm_client_validate_chat_caps(&r_chk.model->config.capabilities, request, error);
+    if (cap_rc != CM_OK) return cap_rc;
+
     cm_operation_t op = {
         .op_type = CM_OP_CHAT,
         .chat_request = request,
@@ -616,6 +670,10 @@ cm_status_t cm_chat(
                                          &op, cancel_token, &result, error);
     if (rc == CM_OK && response != NULL) {
         *response = build_chat_response(client->allocator, &result, &rc);
+        if (rc != CM_OK && error != NULL) {
+            error->code = rc;
+            cm_error_set_message(error, "failed to allocate chat response");
+        }
     }
     cm_result_free(&result);
     return rc;
@@ -677,6 +735,8 @@ cm_status_t cm_chat_stream(
     cm_status_t rc = resolve_by_model_id(client, request->model_id,
                                          CM_CAP_CHAT | CM_CAP_STREAM, &r, error);
     if (rc != CM_OK) return rc;
+    rc = cm_client_validate_chat_caps(&r.model->config.capabilities, request, error);
+    if (rc != CM_OK) return rc;
 
     if (callback == NULL) {
         if (error != NULL) {
@@ -715,7 +775,7 @@ cm_status_t cm_chat_stream(
 
         cm_http_request_t http_req;
         rc = r.adapter->encode_request(NULL, &op, &cred, &http_req, error);
-        memset_explicit(secret, sizeof(secret), sizeof(secret));
+        memset_explicit(secret, 0, sizeof(secret));
         if (rc != CM_OK) {
             r.adapter->free_http_request(NULL, &http_req);
             return rc;
@@ -784,16 +844,24 @@ cm_status_t cm_chat_stream(
         cm_stream_framer_destroy(framer);
         r.adapter->free_http_request(NULL, &http_req);
 
-        if (rc == CM_OK && wrap.stop) rc = CM_ERR_CANCELLED;
-        else if (rc == CM_ERR_CANCELLED && actx.rc != CM_OK && !wrap.stop &&
-                 !(cancel_token && cm_cancel_token_is_cancelled(cancel_token))) {
+        if (rc == CM_OK && wrap.stop) {
+            rc = CM_ERR_CANCELLED;
+        } else if (actx.rc != CM_OK && !wrap.stop &&
+                   !(cancel_token && cm_cancel_token_is_cancelled(cancel_token))) {
             rc = actx.rc;
+        } else if (wrap.stop && rc != CM_ERR_CANCELLED &&
+                   !(cancel_token && cm_cancel_token_is_cancelled(cancel_token))) {
+            rc = CM_ERR_CANCELLED;
+        }
+        if (rc == CM_ERR_CANCELLED && error != NULL && error->code == CM_OK) {
+            error->code = CM_ERR_CANCELLED;
+            cm_error_set_message(error, wrap.stop ? "stream stopped by callback" : "cancelled");
         }
         return rc;
     }
 
 cleanup_secret:
-    memset_explicit(secret, sizeof(secret), sizeof(secret));
+    memset_explicit(secret, 0, sizeof(secret));
     return rc;
 }
 

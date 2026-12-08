@@ -7,5 +7,6 @@ target_include_directories(cm_unit_tests PRIVATE
     ${CMODEL_SRC_DIR}/error
     ${CMODEL_SRC_DIR}/stream
     ${CMODEL_SRC_DIR}/transport
-    ${CMODEL_SRC_DIR}/provider)
+    ${CMODEL_SRC_DIR}/provider
+    ${CMODEL_SRC_DIR}/utils)
 add_test(NAME cm_unit_tests COMMAND cm_unit_tests)

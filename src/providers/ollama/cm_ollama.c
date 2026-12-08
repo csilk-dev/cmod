@@ -72,6 +72,7 @@ static cm_status_t ol_encode_request(
             yyjson_mut_arr_add_strcpy(doc, inp, s);
         }
         yyjson_mut_obj_add_val(doc, root, "input", inp);
+        cm_yy_merge_provider_options(doc, root, op->model_provider_options_json, "ollama", &alc);
 
         size_t blen = 0;
         out->body = yyjson_mut_write_opts(doc, 0, &alc, &blen, NULL);
@@ -138,8 +139,7 @@ static cm_status_t ol_encode_request(
         yyjson_mut_val *imgs = NULL;
         for (size_t j = 0; j < m->part_count; j++) {
             const cm_content_part_t *p = &m->parts[j];
-            if (p->type == CM_PART_TEXT) text_total += p->as.text.len;
-            else if (p->type == CM_PART_IMAGE_DATA && p->as.media_data.bytes.data) {
+            if (p->type == CM_PART_IMAGE_DATA && p->as.media_data.bytes.data) {
                 if (!imgs) imgs = yyjson_mut_arr(doc);
                 size_t b64_len = 0;
                 char *b64 = cm_base64_encode(a, p->as.media_data.bytes.data,
@@ -293,7 +293,7 @@ static cm_status_t ol_decode_error(
     (void)adapter_ctx;
     if (!http || !error) return CM_OK;
     cm_status_t status = cm_status_from_http(http->http_status);
-    const cm_allocator_t *a = cm_default_allocator();
+    const cm_allocator_t *a = cm_error_allocator(error);
     yyjson_alc alc = cm_yyjson_alc_from(a);
     yyjson_doc *doc = (http->body && http->body_len > 0)
         ? yyjson_read_opts((char *)(uintptr_t)http->body, http->body_len, 0, &alc, NULL)

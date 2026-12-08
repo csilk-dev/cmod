@@ -217,7 +217,7 @@ void cm_http_request_free_common(cm_http_request_t *req) {
             if (req->headers[i] != NULL) {
                 if (is_sensitive_header(req->headers[i])) {
                     size_t hlen = strlen(req->headers[i]);
-                    memset_explicit(req->headers[i], hlen, hlen);
+                    memset_explicit(req->headers[i], 0, hlen);
                 }
                 a->free_fn(a->ctx, req->headers[i]);
             }

@@ -524,12 +524,121 @@ int test_official_alignment_suite(void) {
     return (ok && pctx.live == 0) ? 0 : 1;
 }
 
+static int test_provider_edge_cases(void) {
+    p_ctx_t pctx = {0};
+    cm_allocator_t alloc = { &pctx, pmalloc, prealloc, pfree };
+    cm_error_t err; cm_error_init(&err, &alloc);
+    int ok = 1;
+
+    /* 1. Anthropic: redacted_thinking stream + empty tool_use input default "{}" */
+    {
+        const cm_protocol_adapter_vtable_t *va = cm_adapter_lookup(CM_PROTOCOL_ANTHROPIC);
+        const char *rb = "{\"id\":\"m1\",\"stop_reason\":\"tool_use\",\"content\":[{\"type\":\"tool_use\",\"id\":\"tu1\",\"name\":\"ping\"}]}";
+        cm_http_response_t hr = { .http_status = 200, .body = rb, .body_len = strlen(rb) };
+        cm_result_t res = {0};
+        if (va->decode_response(NULL, &hr, &res, &alloc, &err) != CM_OK) return 1;
+        ok = ok && res.tool_call_count == 1 && strcmp(res.tool_calls[0].arguments_json.data, "{}") == 0;
+        cm_result_free(&res);
+
+        void *st = NULL;
+        if (va->stream_state_create(NULL, &alloc, &st, &err) != CM_OK) return 1;
+        acc_t acc = {0};
+        bridge_t br = { va, st, &acc, &err };
+        cm_sse_event_t ev = { .event = (char *)"content_block_start",
+                              .data = (char *)"{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"redacted_thinking\",\"data\":\"red_sig_1\"}}" };
+        ok = ok && on_frame(&ev, &br) == CM_OK && strcmp(acc.signature, "red_sig_1") == 0;
+        va->stream_state_destroy(NULL, st);
+    }
+
+    /* 2. Gemini: models/ prefix normalization + thinking text + signature + tool_calls + trailing usage */
+    {
+        const cm_protocol_adapter_vtable_t *vg = cm_adapter_lookup(CM_PROTOCOL_GEMINI);
+        cm_content_part_t th; cm_content_part_init(&th, CM_PART_THINKING);
+        th.as.thinking.text = CM_STR_LIT("step");
+        th.as.thinking.signature = CM_STR_LIT("sig_fc");
+        cm_tool_call_t tc = { .id = CM_STR_LIT("gemini_call_0"), .name = CM_STR_LIT("f1"), .arguments_json = CM_STR_LIT("{}") };
+        cm_message_t msg; cm_message_init(&msg, CM_ROLE_ASSISTANT);
+        msg.parts = &th; msg.part_count = 1;
+        msg.tool_calls = &tc; msg.tool_call_count = 1;
+        cm_chat_request_t req; cm_chat_request_init(&req);
+        req.messages = &msg; req.message_count = 1;
+        cm_operation_t op = {
+            .op_type = CM_OP_CHAT, .chat_request = &req,
+            .base_url = CM_STR_LIT("https://generativelanguage.googleapis.com"),
+            .remote_model = CM_STR_LIT("models/gemini-2.5-pro"),
+            .allocator = &alloc,
+        };
+        cm_http_request_t hreq;
+        if (vg->encode_request(NULL, &op, NULL, &hreq, &err) != CM_OK) return 1;
+        ok = ok && strcmp(hreq.url, "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:generateContent") == 0;
+        yyjson_doc *doc = yyjson_read(hreq.body, hreq.body_len, 0);
+        if (doc) {
+            yyjson_val *parts = yyjson_obj_get(yyjson_arr_get(yyjson_obj_get(yyjson_doc_get_root(doc), "contents"), 0), "parts");
+            yyjson_val *p0 = yyjson_arr_get(parts, 0);
+            yyjson_val *p1 = yyjson_arr_get(parts, 1);
+            ok = ok && yyjson_get_bool(yyjson_obj_get(p0, "thought")) == true &&
+                 yyjson_obj_get(p0, "thoughtSignature") == NULL &&
+                 strcmp(yyjson_get_str(yyjson_obj_get(p1, "thoughtSignature")), "sig_fc") == 0;
+            yyjson_doc_free(doc);
+        }
+        vg->free_http_request(NULL, &hreq);
+
+        /* promptFeedback blockReason */
+        const char *blk = "{\"promptFeedback\":{\"blockReason\":\"SAFETY\"}}";
+        cm_http_response_t brsp = { .http_status = 200, .body = blk, .body_len = strlen(blk) };
+        cm_result_t res = {0};
+        if (vg->decode_response(NULL, &brsp, &res, &alloc, &err) != CM_OK) return 1;
+        ok = ok && res.finish_reason == CM_FINISH_CONTENT_FILTER;
+        cm_result_free(&res);
+
+        /* trailing usageMetadata without finishReason */
+        void *st = NULL;
+        if (vg->stream_state_create(NULL, &alloc, &st, &err) != CM_OK) return 1;
+        acc_t acc = {0};
+        bridge_t br = { vg, st, &acc, &err };
+        cm_sse_event_t ev1 = { .data = (char *)"{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"hi\"}]}}]}" };
+        cm_sse_event_t ev2 = { .data = (char *)"{\"usageMetadata\":{\"promptTokenCount\":3,\"candidatesTokenCount\":5,\"totalTokenCount\":8}}" };
+        ok = ok && on_frame(&ev1, &br) == CM_OK && on_frame(&ev2, &br) == CM_OK;
+        ok = ok && vg->stream_state_finish(NULL, st, on_ev, &acc, &err) == CM_OK;
+        ok = ok && acc.got_usage && acc.usage.total_tokens == 8 && strcmp(acc.text, "hi") == 0;
+        vg->stream_state_destroy(NULL, st);
+    }
+
+    /* 3. DashScope: embedding provider_options_json */
+    {
+        const cm_protocol_adapter_vtable_t *vd = cm_adapter_lookup(CM_PROTOCOL_DASHSCOPE);
+        const char *ein[] = { "vec" };
+        cm_embedding_request_t ereq; cm_embedding_request_init(&ereq);
+        ereq.inputs = ein; ereq.input_count = 1;
+        cm_operation_t op = {
+            .op_type = CM_OP_EMBEDDING, .embedding_request = &ereq,
+            .base_url = CM_STR_LIT("https://dashscope.aliyuncs.com"),
+            .remote_model = CM_STR_LIT("text-embedding-v3"),
+            .model_provider_options_json = CM_STR_LIT("{\"dashscope\":{\"dimension\":512}}"),
+            .allocator = &alloc,
+        };
+        cm_http_request_t hreq;
+        if (vd->encode_request(NULL, &op, NULL, &hreq, &err) != CM_OK) return 1;
+        yyjson_doc *doc = yyjson_read(hreq.body, hreq.body_len, 0);
+        if (doc) {
+            yyjson_val *params = yyjson_obj_get(yyjson_doc_get_root(doc), "parameters");
+            ok = ok && params && yyjson_get_int(yyjson_obj_get(params, "dimension")) == 512;
+            yyjson_doc_free(doc);
+        }
+        vd->free_http_request(NULL, &hreq);
+    }
+
+    cm_error_cleanup(&err);
+    return (ok && pctx.live == 0) ? 0 : 1;
+}
+
 int main(void) {
     if (test_anthropic() != 0) { fprintf(stderr, "anthropic test failed\n"); return 1; }
     if (test_gemini() != 0) { fprintf(stderr, "gemini test failed\n"); return 1; }
     if (test_dashscope() != 0) { fprintf(stderr, "dashscope test failed\n"); return 1; }
     if (test_ollama() != 0) { fprintf(stderr, "ollama test failed\n"); return 1; }
     if (test_official_alignment_suite() != 0) { fprintf(stderr, "official alignment suite failed\n"); return 1; }
+    if (test_provider_edge_cases() != 0) { fprintf(stderr, "provider edge cases failed\n"); return 1; }
     printf("test_all_providers: all 5 protocol suites passed\n");
     return 0;
 }

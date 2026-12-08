@@ -43,6 +43,8 @@ struct cm_request {
     void *stream_state;
     cm_event_callback_fn stream_cb;
     bool stream_stopped;
+    cm_error_t stream_err;
+    bool has_stream_err;
 
     cm_async_callback_fn done_cb;
     void *userdata;
@@ -99,6 +101,7 @@ static void request_free_storage(cm_request_t *req) {
         cm_stream_framer_destroy(req->framer);
         req->framer = NULL;
     }
+    cm_error_cleanup(&req->stream_err);
     if (req->msgs_copy) {
         for (size_t i = 0; i < req->req_copy.message_count; i++) {
             if (req->msgs_copy[i].parts) a->free_fn(a->ctx, (void *)req->msgs_copy[i].parts);
@@ -247,7 +250,7 @@ static cm_status_t async_encode_current(cm_request_t *req, cm_http_request_t *ht
     cm_status_t rc = cm_client_fetch_credential(req->target.endpoint, secret,
                                                 sizeof(secret), &secret_len, err);
     if (rc != CM_OK) {
-        memset_explicit(secret, sizeof(secret), sizeof(secret));
+        memset_explicit(secret, 0, sizeof(secret));
         return rc;
     }
     cm_credential_t cred = { .raw_secret = secret, .raw_secret_len = secret_len };
@@ -262,7 +265,7 @@ static cm_status_t async_encode_current(cm_request_t *req, cm_http_request_t *ht
         .allocator = req->allocator,
     };
     rc = req->target.adapter->encode_request(NULL, &op, &cred, http_req, err);
-    memset_explicit(secret, sizeof(secret), sizeof(secret));
+    memset_explicit(secret, 0, sizeof(secret));
     return rc;
 }
 
@@ -277,10 +280,12 @@ static cm_stream_action_t async_emit_trampoline(const cm_event_t *ev, void *ctx)
 static cm_status_t async_framer_cb(const cm_sse_event_t *sse, void *ud) {
     cm_request_t *req = (cm_request_t *)ud;
     if (req->stream_stopped) return CM_ERR_CANCELLED;
-    cm_error_t err; cm_error_init(&err, req->allocator);
+    cm_error_reset(&req->stream_err);
     cm_status_t rc = req->target.adapter->decode_stream_event(
-        NULL, req->stream_state, sse, async_emit_trampoline, req, &err);
-    cm_error_cleanup(&err);
+        NULL, req->stream_state, sse, async_emit_trampoline, req, &req->stream_err);
+    if (rc != CM_OK) {
+        req->has_stream_err = true;
+    }
     return rc;
 }
 
@@ -368,12 +373,22 @@ static void on_multi_done(cm_multi_xfer_t *xfer,
             }
             cm_result_free(&res);
         }
+    } else if (req->stream && req->has_stream_err && !req->stream_stopped &&
+               status != CM_ERR_CANCELLED) {
+        if (req->stream_err.code == CM_OK) req->stream_err.code = status;
+        finish_and_notify(req, status, NULL, &req->stream_err);
+        cm_error_cleanup(&err);
+        return;
     } else {
         err.code = status;
         err.http_status = http_status;
         err.retry_after_ms = retry_after_ms;
         err.retryable = retryable;
-        if (curl_err_msg) cm_error_set_message(&err, curl_err_msg);
+        if (status == CM_ERR_CANCELLED && req->stream_stopped) {
+            cm_error_set_message(&err, "stream stopped by callback");
+        } else if (curl_err_msg) {
+            cm_error_set_message(&err, curl_err_msg);
+        }
         if (http_status >= 400 && req->target.adapter->decode_error) {
             req->target.adapter->decode_error(NULL, http_resp, &err);
         }
@@ -422,6 +437,8 @@ static cm_status_t submit_async_common(
     cm_capability_bits_t caps = CM_CAP_CHAT | (stream ? CM_CAP_STREAM : 0);
     cm_status_t rc = cm_client_resolve_target(client, request->model_id, caps, &target, error);
     if (rc != CM_OK) return rc;
+    rc = cm_client_validate_chat_caps(&target.model->capabilities, request, error);
+    if (rc != CM_OK) return rc;
 
     const cm_allocator_t *a = cm_client_allocator(client);
     cm_request_t *req = a->malloc_fn(a->ctx, sizeof(*req));
@@ -442,6 +459,9 @@ static cm_status_t submit_async_common(
     req->max_attempts = stream ? 1 : 3;
     pthread_mutex_init(&req->lock, NULL);
     atomic_init(&req->ref_count, out_request ? 2 : 1);
+    if (stream) {
+        cm_error_init(&req->stream_err, a);
+    }
 
     if (!clone_chat_request(req, request)) {
         request_free_storage(req);
@@ -463,6 +483,16 @@ static cm_status_t submit_async_common(
         if (rc != CM_OK) {
             request_free_storage(req);
             return rc;
+        }
+        cm_event_t start_ev = {0};
+        start_ev.type = CM_EVENT_START;
+        if (async_emit_trampoline(&start_ev, req) == CM_STREAM_STOP) {
+            request_free_storage(req);
+            if (error) {
+                error->code = CM_ERR_CANCELLED;
+                cm_error_set_message(error, "stopped at START event");
+            }
+            return CM_ERR_CANCELLED;
         }
     }
 

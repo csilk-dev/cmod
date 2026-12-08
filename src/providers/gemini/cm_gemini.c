@@ -6,6 +6,7 @@
 #include "cm_gemini.h"
 #include "cm_adapter.h"
 #include "cm_provider_common.h"
+#include "cm_error_internal.h"
 #include "cm_transport.h"
 #include <yyjson.h>
 #include <string.h>
@@ -18,6 +19,8 @@ typedef struct {
     size_t req_id_len;
     size_t synth_call_seq;
     bool emitted_tool;
+    bool usage_emitted;
+    cm_usage_t last_usage;
 } gemini_stream_state_t;
 
 static cm_str_view_t gy_v(yyjson_val *n) {
@@ -26,8 +29,16 @@ static cm_str_view_t gy_v(yyjson_val *n) {
     return s ? (cm_str_view_t){ .data = s, .len = yyjson_get_len(n) } : (cm_str_view_t){0};
 }
 
+static cm_str_view_t strip_models_prefix(cm_str_view_t model) {
+    if (model.data != NULL && model.len > 7 && memcmp(model.data, "models/", 7) == 0) {
+        return (cm_str_view_t){ .data = model.data + 7, .len = model.len - 7 };
+    }
+    return model;
+}
+
 static char *gemini_build_url(const cm_allocator_t *a, cm_str_view_t base,
                               cm_str_view_t model, const char *action) {
+    model = strip_models_prefix(model);
     size_t blen = base.data ? base.len : 0;
     while (blen > 0 && base.data[blen - 1] == '/') blen--;
     bool has_v1beta = (blen >= 7 && memcmp(base.data + blen - 7, "/v1beta", 7) == 0);
@@ -120,10 +131,12 @@ static cm_status_t gem_encode_request(
             yyjson_mut_arr_add_val(parts, p);
             yyjson_mut_obj_add_val(doc, content, "parts", parts);
             yyjson_mut_obj_add_val(doc, root, "content", content);
+            cm_yy_merge_provider_options(doc, root, op->model_provider_options_json, "gemini", &alc);
         } else {
+            cm_str_view_t clean_model = strip_models_prefix(op->remote_model);
             char *model_path = cm_str_cat_n(a, "models/", 7,
-                                            op->remote_model.data ? op->remote_model.data : "",
-                                            op->remote_model.len);
+                                            clean_model.data ? clean_model.data : "",
+                                            clean_model.len);
             yyjson_mut_val *reqs = yyjson_mut_arr(doc);
             for (size_t i = 0; i < op->embedding_request->input_count; i++) {
                 const char *txt = op->embedding_request->inputs[i] ? op->embedding_request->inputs[i] : "";
@@ -136,6 +149,7 @@ static cm_status_t gem_encode_request(
                 yyjson_mut_arr_add_val(parts, p);
                 yyjson_mut_obj_add_val(doc, content, "parts", parts);
                 yyjson_mut_obj_add_val(doc, r, "content", content);
+                cm_yy_merge_provider_options(doc, r, op->model_provider_options_json, "gemini", &alc);
                 yyjson_mut_arr_add_val(reqs, r);
             }
             if (model_path) a->free_fn(a->ctx, model_path);
@@ -263,16 +277,21 @@ static cm_status_t gem_encode_request(
                 cm_yy_add_view(doc, po, "text", p->as.text);
                 yyjson_mut_arr_add_val(parts, po);
             } else if (p->type == CM_PART_THINKING) {
-                if (p->as.thinking.text.len == 0 && p->as.thinking.signature.data &&
-                    p->as.thinking.signature.len > 0 && m->role == CM_ROLE_ASSISTANT &&
-                    m->tool_call_count > 0) {
+                bool attach_to_fc = (p->as.thinking.signature.data &&
+                                     p->as.thinking.signature.len > 0 &&
+                                     m->role == CM_ROLE_ASSISTANT &&
+                                     m->tool_call_count > 0);
+                if (attach_to_fc) {
                     fc_sig = p->as.thinking.signature;
-                    continue;
+                    if (p->as.thinking.text.len == 0) {
+                        continue;
+                    }
                 }
                 yyjson_mut_val *po = yyjson_mut_obj(doc);
                 yyjson_mut_obj_add_bool(doc, po, "thought", true);
                 cm_yy_add_view(doc, po, "text", p->as.thinking.text);
-                if (p->as.thinking.signature.data && p->as.thinking.signature.len > 0) {
+                if (!attach_to_fc && p->as.thinking.signature.data &&
+                    p->as.thinking.signature.len > 0) {
                     cm_yy_add_view(doc, po, "thoughtSignature", p->as.thinking.signature);
                 }
                 yyjson_mut_arr_add_val(parts, po);
@@ -463,7 +482,7 @@ static cm_status_t gem_decode_error(
     (void)adapter_ctx;
     if (!http || !error) return CM_OK;
     cm_status_t status = cm_status_from_http(http->http_status);
-    const cm_allocator_t *a = cm_default_allocator();
+    const cm_allocator_t *a = cm_error_allocator(error);
     yyjson_alc alc = cm_yyjson_alc_from(a);
     yyjson_doc *doc = (http->body && http->body_len > 0)
         ? yyjson_read_opts((char *)(uintptr_t)http->body, http->body_len, 0, &alc, NULL)
@@ -663,6 +682,11 @@ static cm_status_t gem_decode_response(
             }
         }
         out->finish_reason = map_gem_finish(fr, out->tool_call_count > 0);
+    } else {
+        yyjson_val *pf = yyjson_obj_get(root, "promptFeedback");
+        if (pf && yyjson_is_obj(pf) && yyjson_obj_get(pf, "blockReason") != NULL) {
+            out->finish_reason = CM_FINISH_CONTENT_FILTER;
+        }
     }
 
     yyjson_doc_free(doc);
@@ -724,6 +748,22 @@ static cm_status_t gem_decode_stream_event(
     }
     cm_str_view_t req_id_v = st->req_id_len > 0
         ? (cm_str_view_t){ .data = st->req_id, .len = st->req_id_len } : (cm_str_view_t){0};
+
+    yyjson_val *um_root = yyjson_obj_get(root, "usageMetadata");
+    if (um_root && yyjson_is_obj(um_root)) {
+        yyjson_val *pt = yyjson_obj_get(um_root, "promptTokenCount");
+        yyjson_val *ct = yyjson_obj_get(um_root, "candidatesTokenCount");
+        yyjson_val *tt = yyjson_obj_get(um_root, "totalTokenCount");
+        yyjson_val *rt = yyjson_obj_get(um_root, "thoughtsTokenCount");
+        yyjson_val *cc = yyjson_obj_get(um_root, "cachedContentTokenCount");
+        st->last_usage.input_tokens = pt ? yyjson_get_uint(pt) : 0;
+        st->last_usage.output_tokens = ct ? yyjson_get_uint(ct) : 0;
+        st->last_usage.total_tokens = tt ? yyjson_get_uint(tt)
+            : (st->last_usage.input_tokens + st->last_usage.output_tokens);
+        st->last_usage.reasoning_tokens = rt ? yyjson_get_uint(rt) : 0;
+        st->last_usage.cached_tokens = cc ? yyjson_get_uint(cc) : 0;
+        st->last_usage.available = true;
+    }
 
     yyjson_val *cands = yyjson_obj_get(root, "candidates");
     if (yyjson_is_arr(cands) && yyjson_arr_size(cands) > 0) {
@@ -794,20 +834,10 @@ static cm_status_t gem_decode_stream_event(
         }
         const char *fr = yyjson_get_str(yyjson_obj_get(c0, "finishReason"));
         if (fr && fr[0] != '\0') {
-            yyjson_val *um = yyjson_obj_get(root, "usageMetadata");
-            if (um && yyjson_is_obj(um)) {
+            if (st->last_usage.available && !st->usage_emitted) {
                 cm_event_t uev = { .type = CM_EVENT_USAGE, .request_id = req_id_v };
-                yyjson_val *pt = yyjson_obj_get(um, "promptTokenCount");
-                yyjson_val *ct = yyjson_obj_get(um, "candidatesTokenCount");
-                yyjson_val *tt = yyjson_obj_get(um, "totalTokenCount");
-                yyjson_val *rt = yyjson_obj_get(um, "thoughtsTokenCount");
-                yyjson_val *cc = yyjson_obj_get(um, "cachedContentTokenCount");
-                uev.as.usage.input_tokens = pt ? yyjson_get_uint(pt) : 0;
-                uev.as.usage.output_tokens = ct ? yyjson_get_uint(ct) : 0;
-                uev.as.usage.total_tokens = tt ? yyjson_get_uint(tt) : (uev.as.usage.input_tokens + uev.as.usage.output_tokens);
-                uev.as.usage.reasoning_tokens = rt ? yyjson_get_uint(rt) : 0;
-                uev.as.usage.cached_tokens = cc ? yyjson_get_uint(cc) : 0;
-                uev.as.usage.available = true;
+                uev.as.usage = st->last_usage;
+                st->usage_emitted = true;
                 if (emit && emit(&uev, emit_ctx) == CM_STREAM_STOP) {
                     yyjson_doc_free(doc); return CM_ERR_CANCELLED;
                 }
@@ -828,7 +858,19 @@ static cm_status_t gem_stream_state_finish(
     void *adapter_ctx, void *stream_state,
     cm_event_emit_fn emit, void *emit_ctx, cm_error_t *error)
 {
-    (void)adapter_ctx; (void)stream_state; (void)emit; (void)emit_ctx; (void)error;
+    (void)adapter_ctx; (void)error;
+    gemini_stream_state_t *st = (gemini_stream_state_t *)stream_state;
+    if (!st) return CM_OK;
+    if (st->last_usage.available && !st->usage_emitted) {
+        cm_str_view_t req_id_v = st->req_id_len > 0
+            ? (cm_str_view_t){ .data = st->req_id, .len = st->req_id_len } : (cm_str_view_t){0};
+        cm_event_t uev = { .type = CM_EVENT_USAGE, .request_id = req_id_v };
+        uev.as.usage = st->last_usage;
+        st->usage_emitted = true;
+        if (emit && emit(&uev, emit_ctx) == CM_STREAM_STOP) {
+            return CM_ERR_CANCELLED;
+        }
+    }
     return CM_OK;
 }
 

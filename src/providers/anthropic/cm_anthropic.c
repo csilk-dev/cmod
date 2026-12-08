@@ -404,7 +404,7 @@ static cm_status_t ant_decode_error(
     (void)adapter_ctx;
     if (http == NULL || error == NULL) return CM_OK;
     cm_status_t status = cm_status_from_http(http->http_status);
-    const cm_allocator_t *a = cm_default_allocator();
+    const cm_allocator_t *a = cm_error_allocator(error);
     yyjson_alc alc = cm_yyjson_alc_from(a);
     yyjson_doc *doc = (http->body && http->body_len > 0)
         ? yyjson_read_opts((char *)(uintptr_t)http->body, http->body_len, 0, &alc, NULL)
@@ -550,6 +550,8 @@ static cm_status_t ant_decode_response(
                             out->tool_calls[idx].arguments_json = cm_result_store_str(out, j, jlen);
                             out->allocator->free_fn(out->allocator->ctx, j);
                         }
+                    } else {
+                        out->tool_calls[idx].arguments_json = cm_result_store_str(out, "{}", 2);
                     }
                     idx++;
                 }
@@ -672,6 +674,16 @@ static cm_status_t ant_decode_stream_event(
                 }
             } else if (bt && strcmp(bt, "thinking") == 0) {
                 st->blocks[idx].kind = BLK_THINKING;
+            } else if (bt && strcmp(bt, "redacted_thinking") == 0) {
+                st->blocks[idx].kind = BLK_THINKING;
+                cm_str_view_t rdata = yy_v(yyjson_obj_get(cb, "data"));
+                if (rdata.data && rdata.len > 0) {
+                    cm_event_t ev = { .type = CM_EVENT_THINKING_SIGNATURE, .request_id = req_id_v };
+                    ev.as.text = rdata;
+                    if (emit && emit(&ev, emit_ctx) == CM_STREAM_STOP) {
+                        yyjson_doc_free(doc); return CM_ERR_CANCELLED;
+                    }
+                }
             } else {
                 st->blocks[idx].kind = BLK_TEXT;
             }
