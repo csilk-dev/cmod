@@ -1,0 +1,35 @@
+@PACKAGE_INIT@
+
+include(CMakeFindDependencyMacro)
+find_dependency(CURL REQUIRED)
+find_dependency(yyjson REQUIRED CONFIG)
+find_dependency(Threads REQUIRED)
+
+set(CMODEL_WITH_LIBUV @CMODEL_WITH_LIBUV@)
+if(CMODEL_WITH_LIBUV AND NOT TARGET LibUV::LibUV)
+    find_package(LibUV QUIET)
+    if(NOT TARGET LibUV::LibUV)
+        find_package(PkgConfig QUIET)
+        if(PkgConfig_FOUND)
+            pkg_check_modules(LIBUV QUIET IMPORTED_TARGET libuv)
+        endif()
+        if(TARGET PkgConfig::LIBUV)
+            add_library(LibUV::LibUV INTERFACE IMPORTED)
+            set_target_properties(LibUV::LibUV PROPERTIES
+                INTERFACE_LINK_LIBRARIES PkgConfig::LIBUV
+            )
+        else()
+            find_path(LIBUV_INCLUDE_DIR NAMES uv.h REQUIRED)
+            find_library(LIBUV_LIBRARY NAMES uv libuv REQUIRED)
+            add_library(LibUV::LibUV UNKNOWN IMPORTED)
+            set_target_properties(LibUV::LibUV PROPERTIES
+                IMPORTED_LOCATION "${LIBUV_LIBRARY}"
+                INTERFACE_INCLUDE_DIRECTORIES "${LIBUV_INCLUDE_DIR}"
+            )
+        endif()
+    endif()
+endif()
+
+include("${CMAKE_CURRENT_LIST_DIR}/cmodelTargets.cmake")
+
+check_required_components(cmodel)

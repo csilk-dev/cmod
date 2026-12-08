@@ -8,12 +8,14 @@ set(CMODEL_VERSION_MAJOR 1)
 set(CMODEL_VERSION_MINOR 1)
 set(CMODEL_VERSION_PATCH 0)
 
-# C 标准：内部实现 C23，公共头文件保持 C11 兼容
+# C 标准：内部实现 C23，公共头文件保持 C11/C++11 兼容
 if(NOT CMAKE_C_STANDARD)
     set(CMAKE_C_STANDARD 23)
 endif()
 set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_C_EXTENSIONS OFF)
+
+set(CMAKE_INSTALL_RPATH_USE_LINK_PATH TRUE)
 
 set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/lib)
 set(CMAKE_LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/lib)
@@ -29,6 +31,8 @@ option(CMODEL_BUILD_OLLAMA "Build Ollama adapter" ON)
 option(CMODEL_WITH_LIBUV "Enable libuv integration" OFF)
 option(CMODEL_BUILD_TESTS "Build tests" ON)
 option(CMODEL_BUILD_EXAMPLES "Build examples" ON)
+option(CMODEL_BUILD_BENCHMARKS "Build micro-benchmarks" OFF)
+option(CMODEL_ENABLE_FUZZ "Build libFuzzer harnesses (requires Clang)" OFF)
 option(CMODEL_ENABLE_ASAN "Enable AddressSanitizer" OFF)
 option(CMODEL_ENABLE_UBSAN "Enable UndefinedBehaviorSanitizer" OFF)
 option(CMODEL_ENABLE_TSAN "Enable ThreadSanitizer" OFF)
@@ -64,7 +68,10 @@ if(CMODEL_WITH_LIBUV)
             pkg_check_modules(LIBUV QUIET IMPORTED_TARGET libuv)
         endif()
         if(TARGET PkgConfig::LIBUV)
-            add_library(LibUV::LibUV ALIAS PkgConfig::LIBUV)
+            add_library(LibUV::LibUV INTERFACE IMPORTED)
+            set_target_properties(LibUV::LibUV PROPERTIES
+                INTERFACE_LINK_LIBRARIES PkgConfig::LIBUV
+            )
         else()
             find_path(LIBUV_INCLUDE_DIR NAMES uv.h REQUIRED)
             find_library(LIBUV_LIBRARY NAMES uv libuv REQUIRED)
@@ -80,6 +87,7 @@ endif()
 set(CMOD_HAVE_LIBUV ${CMODEL_WITH_LIBUV})
 
 include(GNUInstallDirs)
+include(CMakePackageConfigHelpers)
 
 configure_file(
     "${CMAKE_CURRENT_SOURCE_DIR}/include/cmodel/cm_config.h.in"
@@ -128,69 +136,111 @@ if(CMODEL_BUILD_OLLAMA)
     list(APPEND CMODEL_SOURCES src/providers/ollama/cm_ollama.c)
 endif()
 
+set(CMODEL_PRIVATE_DEFS)
+set(CMODEL_PRIVATE_INCLUDES
+    src/core src/error src/utils src/transport src/stream src/provider src/providers/common
+)
+if(CMODEL_BUILD_OPENAI)
+    list(APPEND CMODEL_PRIVATE_DEFS CMODEL_HAVE_OPENAI_CHAT=1)
+    list(APPEND CMODEL_PRIVATE_INCLUDES src/providers/openai_chat)
+endif()
+if(CMODEL_BUILD_ANTHROPIC)
+    list(APPEND CMODEL_PRIVATE_DEFS CMODEL_HAVE_ANTHROPIC=1)
+    list(APPEND CMODEL_PRIVATE_INCLUDES src/providers/anthropic)
+endif()
+if(CMODEL_BUILD_GEMINI)
+    list(APPEND CMODEL_PRIVATE_DEFS CMODEL_HAVE_GEMINI=1)
+    list(APPEND CMODEL_PRIVATE_INCLUDES src/providers/gemini)
+endif()
+if(CMODEL_BUILD_DASHSCOPE)
+    list(APPEND CMODEL_PRIVATE_DEFS CMODEL_HAVE_DASHSCOPE=1)
+    list(APPEND CMODEL_PRIVATE_INCLUDES src/providers/dashscope)
+endif()
+if(CMODEL_BUILD_OLLAMA)
+    list(APPEND CMODEL_PRIVATE_DEFS CMODEL_HAVE_OLLAMA=1)
+    list(APPEND CMODEL_PRIVATE_INCLUDES src/providers/ollama)
+endif()
+
+if(CMODEL_BUILD_SHARED OR CMODEL_BUILD_STATIC)
+    add_library(cmodel_objs OBJECT ${CMODEL_SOURCES})
+    set_target_properties(cmodel_objs PROPERTIES
+        POSITION_INDEPENDENT_CODE ON
+        C_VISIBILITY_PRESET hidden
+        VISIBILITY_INLINES_HIDDEN ON
+    )
+    target_include_directories(cmodel_objs
+        PUBLIC
+            $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+            $<BUILD_INTERFACE:${CMAKE_CURRENT_BINARY_DIR}/include>
+            $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include/cmodel>
+            $<BUILD_INTERFACE:${CMAKE_CURRENT_BINARY_DIR}/include/cmodel>
+        PRIVATE
+            ${CMODEL_PRIVATE_INCLUDES}
+    )
+    target_compile_definitions(cmodel_objs PRIVATE ${CMODEL_PRIVATE_DEFS})
+    target_link_libraries(cmodel_objs PUBLIC CURL::libcurl yyjson::yyjson Threads::Threads)
+endif()
+
 if(CMODEL_BUILD_SHARED)
-    add_library(cmodel SHARED ${CMODEL_SOURCES})
+    add_library(cmodel SHARED $<TARGET_OBJECTS:cmodel_objs>)
     target_compile_definitions(cmodel PRIVATE CMODEL_BUILDING_DLL)
-    set_target_properties(cmodel PROPERTIES VERSION ${PROJECT_VERSION} SOVERSION ${CMODEL_VERSION_MAJOR})
+    set_target_properties(cmodel PROPERTIES
+        VERSION ${PROJECT_VERSION}
+        SOVERSION ${CMODEL_VERSION_MAJOR}
+        C_VISIBILITY_PRESET hidden
+        VISIBILITY_INLINES_HIDDEN ON
+    )
 endif()
 
 if(CMODEL_BUILD_STATIC)
-    add_library(cmodel_static STATIC ${CMODEL_SOURCES})
+    add_library(cmodel_static STATIC $<TARGET_OBJECTS:cmodel_objs>)
     set_target_properties(cmodel_static PROPERTIES OUTPUT_NAME cmodel)
 endif()
 
 foreach(tgt cmodel cmodel_static)
     if(TARGET ${tgt})
         target_include_directories(${tgt} PUBLIC
+            $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+            $<BUILD_INTERFACE:${CMAKE_CURRENT_BINARY_DIR}/include>
             $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include/cmodel>
             $<BUILD_INTERFACE:${CMAKE_CURRENT_BINARY_DIR}/include/cmodel>
-            $<INSTALL_INTERFACE:include/cmodel>
-        )
-        target_include_directories(${tgt} PRIVATE
-            src/core src/error src/utils src/transport src/stream src/provider src/providers/common
+            $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
+            $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}/cmodel>
         )
         target_link_libraries(${tgt} PUBLIC CURL::libcurl yyjson::yyjson Threads::Threads)
-        if(CMODEL_BUILD_OPENAI)
-            target_compile_definitions(${tgt} PRIVATE CMODEL_HAVE_OPENAI_CHAT=1)
-            target_include_directories(${tgt} PRIVATE src/providers/openai_chat)
-        endif()
-        if(CMODEL_BUILD_ANTHROPIC)
-            target_compile_definitions(${tgt} PRIVATE CMODEL_HAVE_ANTHROPIC=1)
-            target_include_directories(${tgt} PRIVATE src/providers/anthropic)
-        endif()
-        if(CMODEL_BUILD_GEMINI)
-            target_compile_definitions(${tgt} PRIVATE CMODEL_HAVE_GEMINI=1)
-            target_include_directories(${tgt} PRIVATE src/providers/gemini)
-        endif()
-        if(CMODEL_BUILD_DASHSCOPE)
-            target_compile_definitions(${tgt} PRIVATE CMODEL_HAVE_DASHSCOPE=1)
-            target_include_directories(${tgt} PRIVATE src/providers/dashscope)
-        endif()
-        if(CMODEL_BUILD_OLLAMA)
-            target_compile_definitions(${tgt} PRIVATE CMODEL_HAVE_OLLAMA=1)
-            target_include_directories(${tgt} PRIVATE src/providers/ollama)
-        endif()
-        if(CMODEL_WITH_LIBUV)
-            target_compile_definitions(${tgt} PRIVATE CMODEL_HAVE_LIBUV=1 CMOD_HAVE_LIBUV=1)
-            target_link_libraries(${tgt} PUBLIC LibUV::LibUV)
-        endif()
     endif()
 endforeach()
 
 # 测试/示例默认链接目标：优先 shared，关闭 shared 时回退 static；
 # 两者都关时不构建测试与示例
-if(CMODEL_BUILD_SHARED)
+if(TARGET cmodel)
     set(CMODEL_LIB_TARGET cmodel)
-elseif(CMODEL_BUILD_STATIC)
+elseif(TARGET cmodel_static)
     set(CMODEL_LIB_TARGET cmodel_static)
 endif()
 
-# libuv 适配模块（可选独立目标）
+# 白盒单元测试需要访问非导出内部符号，优先链接 static 或直接使用对象库
+if(TARGET cmodel_static)
+    set(CMODEL_INTERNAL_TEST_LIBS cmodel_static)
+elseif(TARGET cmodel_objs)
+    set(CMODEL_INTERNAL_TEST_LIBS cmodel_objs)
+endif()
+
+# libuv 适配模块（可选独立目标，核心库不链接 LibUV）
 if(CMODEL_WITH_LIBUV AND CMODEL_LIB_TARGET)
     add_library(cmodel_uv STATIC adapters/libuv/cm_uv.c)
+    set_target_properties(cmodel_uv PROPERTIES
+        POSITION_INDEPENDENT_CODE ON
+        C_VISIBILITY_PRESET hidden
+        VISIBILITY_INLINES_HIDDEN ON
+    )
     target_include_directories(cmodel_uv PUBLIC
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_BINARY_DIR}/include>
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include/cmodel>
         $<BUILD_INTERFACE:${CMAKE_CURRENT_BINARY_DIR}/include/cmodel>
+        $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
+        $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}/cmodel>
     )
     target_include_directories(cmodel_uv PRIVATE src/core src/transport src/error src/provider src/stream)
     target_compile_definitions(cmodel_uv PRIVATE CMODEL_HAVE_LIBUV=1 CMOD_HAVE_LIBUV=1)
@@ -200,16 +250,26 @@ endif()
 if(CMODEL_BUILD_TESTS AND CMODEL_LIB_TARGET)
     enable_testing()
     add_subdirectory(tests/unit)
+    add_subdirectory(tests/compat)
     add_subdirectory(tests/integration)
     add_subdirectory(tests/providers)
     add_subdirectory(tests/concurrency)
+    add_subdirectory(tests/fixtures)
+endif()
+
+if(CMODEL_BUILD_BENCHMARKS AND CMODEL_LIB_TARGET)
+    add_subdirectory(tests/benchmark)
+endif()
+
+if(CMODEL_ENABLE_FUZZ AND CMODEL_LIB_TARGET)
+    add_subdirectory(tests/fuzz)
 endif()
 
 if(CMODEL_BUILD_EXAMPLES AND CMODEL_LIB_TARGET)
     add_subdirectory(examples)
 endif()
 
-# ==================== 安装 ====================
+# ==================== 安装与包导出 ====================
 
 set(CMODEL_INSTALL_TARGETS)
 if(TARGET cmodel)
@@ -218,17 +278,84 @@ endif()
 if(TARGET cmodel_static)
     list(APPEND CMODEL_INSTALL_TARGETS cmodel_static)
 endif()
+if(TARGET cmodel_uv)
+    list(APPEND CMODEL_INSTALL_TARGETS cmodel_uv)
+endif()
 
-install(TARGETS ${CMODEL_INSTALL_TARGETS}
-    ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
-    LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
-    RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
-)
+if(CMODEL_INSTALL_TARGETS)
+    install(TARGETS ${CMODEL_INSTALL_TARGETS}
+        EXPORT cmodelTargets
+        ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
+        LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
+        RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
+    )
 
-install(DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/include/cmodel/
-    DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/cmodel
-    FILES_MATCHING PATTERN "*.h" PATTERN "*.in" EXCLUDE
-)
-install(FILES ${CMAKE_CURRENT_BINARY_DIR}/include/cmodel/cm_config.h
-    DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/cmodel
-)
+    install(DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/include/cmodel/
+        DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/cmodel
+        FILES_MATCHING PATTERN "*.h" PATTERN "*.in" EXCLUDE
+    )
+    install(FILES ${CMAKE_CURRENT_BINARY_DIR}/include/cmodel/cm_config.h
+        DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/cmodel
+    )
+
+    install(EXPORT cmodelTargets
+        FILE cmodelTargets.cmake
+        NAMESPACE cmodel::
+        DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/cmodel
+    )
+
+    configure_package_config_file(
+        "${CMAKE_CURRENT_SOURCE_DIR}/cmake/cmodelConfig.cmake.in"
+        "${CMAKE_CURRENT_BINARY_DIR}/cmodelConfig.cmake"
+        INSTALL_DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/cmodel
+    )
+    write_basic_package_version_file(
+        "${CMAKE_CURRENT_BINARY_DIR}/cmodelConfigVersion.cmake"
+        VERSION ${PROJECT_VERSION}
+        COMPATIBILITY SameMajorVersion
+    )
+    install(FILES
+        "${CMAKE_CURRENT_BINARY_DIR}/cmodelConfig.cmake"
+        "${CMAKE_CURRENT_BINARY_DIR}/cmodelConfigVersion.cmake"
+        DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/cmodel
+    )
+
+    set(_yyjson_loc "")
+    foreach(_prop IMPORTED_LOCATION_RELEASE IMPORTED_LOCATION_RELWITHDEBINFO IMPORTED_LOCATION_DEBUG IMPORTED_LOCATION)
+        get_target_property(_cand yyjson::yyjson ${_prop})
+        if(_cand)
+            set(_yyjson_loc "${_cand}")
+            break()
+        endif()
+    endforeach()
+    if(_yyjson_loc)
+        get_filename_component(_yyjson_dir "${_yyjson_loc}" DIRECTORY)
+        if(_yyjson_dir STREQUAL "/usr/lib" OR _yyjson_dir STREQUAL "/usr/lib64" OR _yyjson_dir STREQUAL "/lib" OR _yyjson_dir STREQUAL "/lib64")
+            set(CMODEL_PC_YYJSON_LIBS "-lyyjson")
+        else()
+            set(CMODEL_PC_YYJSON_LIBS "-L${_yyjson_dir} -lyyjson")
+        endif()
+    else()
+        set(CMODEL_PC_YYJSON_LIBS "-lyyjson")
+    endif()
+
+    configure_file(
+        "${CMAKE_CURRENT_SOURCE_DIR}/cmake/cmodel.pc.in"
+        "${CMAKE_CURRENT_BINARY_DIR}/cmodel.pc"
+        @ONLY
+    )
+    install(FILES "${CMAKE_CURRENT_BINARY_DIR}/cmodel.pc"
+        DESTINATION ${CMAKE_INSTALL_LIBDIR}/pkgconfig
+    )
+
+    if(TARGET cmodel_uv)
+        configure_file(
+            "${CMAKE_CURRENT_SOURCE_DIR}/cmake/cmodel-uv.pc.in"
+            "${CMAKE_CURRENT_BINARY_DIR}/cmodel-uv.pc"
+            @ONLY
+        )
+        install(FILES "${CMAKE_CURRENT_BINARY_DIR}/cmodel-uv.pc"
+            DESTINATION ${CMAKE_INSTALL_LIBDIR}/pkgconfig
+        )
+    endif()
+endif()

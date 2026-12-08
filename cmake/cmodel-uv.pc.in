@@ -1,0 +1,12 @@
+prefix=@CMAKE_INSTALL_PREFIX@
+exec_prefix=${prefix}
+libdir=${prefix}/@CMAKE_INSTALL_LIBDIR@
+includedir=${prefix}/@CMAKE_INSTALL_INCLUDEDIR@
+
+Name: cmodel-uv
+Description: Optional libuv event loop bridge for cmodel
+Version: @PROJECT_VERSION@
+Requires: cmodel
+Requires.private: libuv
+Libs: -L${libdir} -lcmodel_uv
+Cflags: -I${includedir} -I${includedir}/cmodel
