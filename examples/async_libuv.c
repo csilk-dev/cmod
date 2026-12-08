@@ -28,9 +28,13 @@ static void on_async_done(cm_request_t *request,
     (*pending)--;
     if (status == CM_OK && response) {
         const cm_message_t *m = cm_chat_response_get_message(response);
-        if (m && m->part_count > 0 && m->parts[0].type == CM_PART_TEXT) {
-            printf("async reply: %.*s\n",
-                   (int)m->parts[0].as.text.len, m->parts[0].as.text.data);
+        if (m) {
+            for (size_t i = 0; i < m->part_count; i++) {
+                if (m->parts[i].type == CM_PART_TEXT && m->parts[i].as.text.data) {
+                    printf("async reply: %.*s\n",
+                           (int)m->parts[i].as.text.len, m->parts[i].as.text.data);
+                }
+            }
         }
     } else {
         fprintf(stderr, "async error (%s): %.*s\n", cm_status_str(status),
