@@ -1,7 +1,13 @@
+/**
+ * @file cm_uv.c
+ * @brief libuv event-loop adapter bridging cm_multi_engine to uv_loop_t handles.
+ */
+
 #define _POSIX_C_SOURCE 200809L
 /*
- * libuv 事件循环桥接模块（Phase 5）
- * 将 curl_multi 的 socket/timer/wakeup 事件映射到 uv_poll_t / uv_timer_t / uv_async_t。
+ * libuv event-loop bridge module (Phase 5):
+ * Maps curl_multi socket, timer, and cross-thread wakeup events onto
+ * uv_poll_t, uv_timer_t, and uv_async_t handles.
  */
 #include "cm_uv.h"
 #include <uv.h>
@@ -10,36 +16,58 @@
 #include <string.h>
 #include <stdlib.h>
 
+/**
+ * @brief Per-socket libuv poll wrapper stored as libcurl's socket_ctx.
+ */
 typedef struct {
-    uv_poll_t poll;
-    curl_socket_t sockfd;
-    struct cm_uv_ctx *ctx;
+    uv_poll_t poll;       /**< libuv poll handle watching sockfd. */
+    curl_socket_t sockfd; /**< Underlying socket descriptor registered by libcurl. */
+    struct cm_uv_ctx *ctx; /**< Back-pointer to owning adapter context. */
 } cm_uv_poll_ctx_t;
 
+/**
+ * @brief Per-retry libuv timer wrapper returned to cm_multi_engine as timer_handle.
+ */
 typedef struct {
-    uv_timer_t timer;
-    void (*on_fire)(void *);
-    void *arg;
-    struct cm_uv_ctx *ctx;
-    bool closed;
+    uv_timer_t timer;       /**< One-shot libuv timer handle. */
+    void (*on_fire)(void *); /**< Engine callback invoked when timer expires. */
+    void *arg;              /**< Opaque argument forwarded to on_fire. */
+    struct cm_uv_ctx *ctx;  /**< Back-pointer to owning adapter context. */
+    bool closed;            /**< Guard preventing double uv_close() on the timer. */
 } cm_uv_retry_timer_t;
 
+/**
+ * @brief Adapter context binding one cm_client_t / cm_multi_engine_t to a uv_loop_t.
+ *
+ * Context memory is freed only once @c detaching is true, @c engine is NULL,
+ * and @c open_handles reaches 0 after all asynchronous uv_close() callbacks finish.
+ */
 typedef struct cm_uv_ctx {
-    const cm_allocator_t *allocator;
-    uv_loop_t *loop;
-    uv_timer_t multi_timer;
-    uv_async_t wake_async;
-    cm_multi_engine_t *engine;
-    int open_handles;
-    bool detaching;
+    const cm_allocator_t *allocator; /**< Allocator owning ctx and child handle structs. */
+    uv_loop_t *loop;                 /**< Attached libuv event loop (not owned). */
+    uv_timer_t multi_timer;          /**< Shared timer driving libcurl's multi timeout. */
+    uv_async_t wake_async;           /**< Unref'd async handle for cross-thread cancel wakeups. */
+    cm_multi_engine_t *engine;       /**< Multi engine driven by this adapter (NULL once detached). */
+    int open_handles;                /**< Reference count of active/closing libuv handles on ctx. */
+    bool detaching;                  /**< True once teardown has begun; blocks new handle creation. */
 } cm_uv_ctx_t;
 
+/**
+ * @brief Free @p ctx once detaching is in progress, engine is destroyed, and all handles closed.
+ *
+ * @param ctx Adapter context.
+ */
 static void maybe_free_uv_ctx(cm_uv_ctx_t *ctx) {
     if (ctx->detaching && ctx->open_handles == 0 && ctx->engine == NULL) {
         ctx->allocator->free_fn(ctx->allocator->ctx, ctx);
     }
 }
 
+/**
+ * @brief uv_close callback for multi_timer and wake_async core handles.
+ *
+ * @param h Closed libuv handle whose data points to cm_uv_ctx_t.
+ */
 static void on_core_handle_closed(uv_handle_t *h) {
     cm_uv_ctx_t *ctx = (cm_uv_ctx_t *)h->data;
     if (!ctx) return;
@@ -47,6 +75,11 @@ static void on_core_handle_closed(uv_handle_t *h) {
     maybe_free_uv_ctx(ctx);
 }
 
+/**
+ * @brief uv_close callback freeing a per-socket cm_uv_poll_ctx_t and releasing its handle ref.
+ *
+ * @param h Closed uv_poll_t handle whose data points to cm_uv_poll_ctx_t.
+ */
 static void on_poll_closed(uv_handle_t *h) {
     cm_uv_poll_ctx_t *p = (cm_uv_poll_ctx_t *)h->data;
     if (!p) return;
@@ -56,6 +89,13 @@ static void on_poll_closed(uv_handle_t *h) {
     maybe_free_uv_ctx(ctx);
 }
 
+/**
+ * @brief libuv poll readiness callback translating UV_* events into curl_multi_socket_action.
+ *
+ * @param handle Poll handle that fired.
+ * @param status libuv status (< 0 indicates socket error).
+ * @param events Bitmask of UV_READABLE / UV_WRITABLE.
+ */
 static void on_uv_poll(uv_poll_t *handle, int status, int events) {
     cm_uv_poll_ctx_t *p = (cm_uv_poll_ctx_t *)handle->data;
     if (!p || !p->ctx || !p->ctx->engine) return;
@@ -69,6 +109,18 @@ static void on_uv_poll(uv_poll_t *handle, int status, int events) {
     cm_multi_engine_socket_action(p->ctx->engine, p->sockfd, flags);
 }
 
+/**
+ * @brief Loop driver watch_socket implementation managing uv_poll_t handles for libcurl.
+ *
+ * Allocates and initializes a uv_poll_t on first interest, updates readiness
+ * masks on changes, and stops + asynchronously closes it on CURL_POLL_REMOVE.
+ *
+ * @param driver_ctx Pointer to cm_uv_ctx_t.
+ * @param s          Socket file descriptor.
+ * @param what       CURL_POLL_* action bitmask.
+ * @param socket_ctx In/out pointer holding cm_uv_poll_ctx_t*.
+ * @return 0 on success, non-zero on initialization or uv_poll_start error.
+ */
 static int uv_driver_watch_socket(void *driver_ctx, curl_socket_t s,
                                   int what, void **socket_ctx) {
     cm_uv_ctx_t *ctx = (cm_uv_ctx_t *)driver_ctx;
@@ -84,6 +136,7 @@ static int uv_driver_watch_socket(void *driver_ctx, curl_socket_t s,
     }
 
     if (ctx->detaching) {
+        /* Reject new poll allocations once detach teardown has started. */
         return 0;
     }
 
@@ -108,6 +161,11 @@ static int uv_driver_watch_socket(void *driver_ctx, curl_socket_t s,
     return uv_poll_start(&p->poll, uv_events, on_uv_poll);
 }
 
+/**
+ * @brief libuv timer callback invoked when multi_timer expires.
+ *
+ * @param timer Multi timer handle whose data points to cm_uv_ctx_t.
+ */
 static void on_multi_timer(uv_timer_t *timer) {
     cm_uv_ctx_t *ctx = (cm_uv_ctx_t *)timer->data;
     if (ctx && ctx->engine) {
@@ -115,6 +173,16 @@ static void on_multi_timer(uv_timer_t *timer) {
     }
 }
 
+/**
+ * @brief Loop driver set_timer implementation driving ctx->multi_timer.
+ *
+ * Clamps 0-ms requests to 1 ms to ensure asynchronous next-tick execution
+ * rather than synchronous spin inside libuv timer scheduling.
+ *
+ * @param driver_ctx Pointer to cm_uv_ctx_t.
+ * @param timeout_ms Delay in ms (< 0 stops the timer).
+ * @return 0 on success, non-zero on libuv error.
+ */
 static int uv_driver_set_timer(void *driver_ctx, long timeout_ms) {
     cm_uv_ctx_t *ctx = (cm_uv_ctx_t *)driver_ctx;
     if (ctx->detaching) return 0;
@@ -126,6 +194,11 @@ static int uv_driver_set_timer(void *driver_ctx, long timeout_ms) {
     return uv_timer_start(&ctx->multi_timer, on_multi_timer, ms, 0);
 }
 
+/**
+ * @brief libuv async callback processing cross-thread cancellations on the loop thread.
+ *
+ * @param async Async handle whose data points to cm_uv_ctx_t.
+ */
 static void on_wake_async(uv_async_t *async) {
     cm_uv_ctx_t *ctx = (cm_uv_ctx_t *)async->data;
     if (ctx && ctx->engine) {
@@ -133,6 +206,11 @@ static void on_wake_async(uv_async_t *async) {
     }
 }
 
+/**
+ * @brief Loop driver wake_loop implementation signaling ctx->wake_async from any thread.
+ *
+ * @param driver_ctx Pointer to cm_uv_ctx_t.
+ */
 static void uv_driver_wake_loop(void *driver_ctx) {
     cm_uv_ctx_t *ctx = (cm_uv_ctx_t *)driver_ctx;
     if (ctx && !ctx->detaching) {
@@ -140,6 +218,11 @@ static void uv_driver_wake_loop(void *driver_ctx) {
     }
 }
 
+/**
+ * @brief uv_close callback freeing a retry timer wrapper and releasing its handle ref.
+ *
+ * @param h Closed uv_timer_t handle whose data points to cm_uv_retry_timer_t.
+ */
 static void on_retry_timer_closed(uv_handle_t *h) {
     cm_uv_retry_timer_t *rt = (cm_uv_retry_timer_t *)h->data;
     if (!rt) return;
@@ -149,6 +232,11 @@ static void on_retry_timer_closed(uv_handle_t *h) {
     maybe_free_uv_ctx(ctx);
 }
 
+/**
+ * @brief libuv timer callback forwarding retry timer expiration to the engine.
+ *
+ * @param t Retry timer handle whose data points to cm_uv_retry_timer_t.
+ */
 static void on_retry_timer_cb(uv_timer_t *t) {
     cm_uv_retry_timer_t *rt = (cm_uv_retry_timer_t *)t->data;
     if (rt && rt->on_fire) {
@@ -156,6 +244,16 @@ static void on_retry_timer_cb(uv_timer_t *t) {
     }
 }
 
+/**
+ * @brief Loop driver start_retry_timer implementation allocating a one-shot uv_timer_t.
+ *
+ * @param driver_ctx   Pointer to cm_uv_ctx_t.
+ * @param delay_ms     Backoff delay in milliseconds (clamped to >= 1 ms).
+ * @param on_fire      Callback invoked on expiration.
+ * @param arg          Opaque argument passed to @p on_fire.
+ * @param timer_handle Output receiving the allocated cm_uv_retry_timer_t*.
+ * @return 0 on success, -1 on failure (closing any initialized handle asynchronously).
+ */
 static int uv_driver_start_retry_timer(void *driver_ctx, int64_t delay_ms,
                                        void (*on_fire)(void *), void *arg,
                                        void **timer_handle) {
@@ -183,6 +281,14 @@ static int uv_driver_start_retry_timer(void *driver_ctx, int64_t delay_ms,
     return 0;
 }
 
+/**
+ * @brief Loop driver stop_retry_timer implementation stopping and closing a retry timer.
+ *
+ * Guarded by rt->closed to prevent double uv_close().
+ *
+ * @param driver_ctx   Pointer to cm_uv_ctx_t (unused).
+ * @param timer_handle Pointer to cm_uv_retry_timer_t returned by start_retry_timer().
+ */
 static void uv_driver_stop_retry_timer(void *driver_ctx, void *timer_handle) {
     (void)driver_ctx;
     cm_uv_retry_timer_t *rt = (cm_uv_retry_timer_t *)timer_handle;
@@ -192,10 +298,16 @@ static void uv_driver_stop_retry_timer(void *driver_ctx, void *timer_handle) {
     uv_close((uv_handle_t *)&rt->timer, on_retry_timer_closed);
 }
 
+/**
+ * @brief Client destruction hook automatically detaching the libuv bridge.
+ *
+ * @param client Client being destroyed.
+ */
 static void uv_client_cleanup_hook(cm_client_t *client) {
     cm_uv_detach(client, NULL);
 }
 
+/** @brief Attach a started client to a libuv event loop and wire the multi-engine bridge. */
 cm_status_t cm_uv_attach(cm_client_t *client, uv_loop_t *loop, cm_error_t *error) {
     if (!cm_client_is_started(client) || loop == NULL) {
         if (error) {
@@ -237,6 +349,7 @@ cm_status_t cm_uv_attach(cm_client_t *client, uv_loop_t *loop, cm_error_t *error
         return CM_ERR_INTERNAL;
     }
     ctx->wake_async.data = ctx;
+    /* Unref wake_async so an idle client does not keep uv_run() alive indefinitely. */
     uv_unref((uv_handle_t *)&ctx->wake_async);
     ctx->open_handles++;
 
@@ -261,6 +374,14 @@ cm_status_t cm_uv_attach(cm_client_t *client, uv_loop_t *loop, cm_error_t *error
     return CM_OK;
 }
 
+/**
+ * @brief Detach a client from its libuv event loop and begin asynchronous handle teardown.
+ *
+ * Fails with CM_ERR_INVALID_ARGUMENT if any asynchronous requests are still active.
+ * Destroys the multi engine before closing multi_timer and wake_async so libcurl's
+ * cleanup callbacks cannot trigger after handle count drops to zero; ctx itself is
+ * freed lazily in maybe_free_uv_ctx() once all uv_close() callbacks complete.
+ */
 cm_status_t cm_uv_detach(cm_client_t *client, cm_error_t *error) {
     if (client == NULL) {
         if (error) {
@@ -284,7 +405,7 @@ cm_status_t cm_uv_detach(cm_client_t *client, cm_error_t *error) {
 
     cm_client_set_loop_bridge(client, NULL, NULL, NULL);
     ctx->detaching = true;
-    /* 先销毁 CURLM 引擎，避免在 handle 归零后由 cleanup 回调触发新 poll 分配 */
+    /* Destroy the CURLM engine first so cleanup callbacks cannot fire after handles reach zero or allocate new polls. */
     if (ctx->engine) {
         cm_multi_engine_t *eng = ctx->engine;
         ctx->engine = NULL;

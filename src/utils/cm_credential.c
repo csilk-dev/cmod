@@ -1,12 +1,13 @@
+/**
+ * @file cm_credential.c
+ * @brief Credential provider invocation and secure buffer scrubbing.
+ */
+
 #include "cm_client.h"
 #include "cm_error.h"
 #include <string.h>
 
-/*
- * 凭证获取：调用 endpoint 的 credential_provider 回调，
- * 将原始密钥写入临时缓冲。调用方（Core）在 Header 构造完成后
- * 必须使用 memset_explicit 擦除该缓冲。
- */
+/** @brief Invokes the endpoint's credential_provider callback into a temporary buffer and scrubs on error. */
 cm_status_t cm_credential_fetch(
     const cm_endpoint_config_t *endpoint,
     char *out_buf,
@@ -36,9 +37,11 @@ cm_status_t cm_credential_fetch(
         buf_cap,
         out_len);
     if (rc != CM_OK) {
+        /* Scrub any partial secret bytes written before the provider failed. */
         memset_explicit(out_buf, 0, buf_cap);
         *out_len = 0;
         if (error != NULL) {
+            /* Preserve an explicit code/message if the callback already set one. */
             if (error->code == CM_OK) error->code = rc;
             if (error->message.data == NULL) {
                 cm_error_set_message(error, "credential_provider failed");
@@ -46,6 +49,7 @@ cm_status_t cm_credential_fetch(
         }
         return rc;
     }
+    /* Require strictly less than buf_cap so callers can safely NUL-terminate. */
     if (*out_len >= buf_cap) {
         memset_explicit(out_buf, 0, buf_cap);
         *out_len = 0;

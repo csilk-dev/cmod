@@ -1,7 +1,13 @@
-/*
- * DashScope Native 协议适配器
- * 端点：POST /api/v1/services/aigc/text-generation/generation
- * 认证：Authorization: Bearer <secret>（流式附加 X-DashScope-SSE: enable）
+/**
+ * @file cm_dashscope.c
+ * @brief Alibaba DashScope Native protocol adapter implementation.
+ *
+ * Endpoints:
+ * - Text generation: POST /api/v1/services/aigc/text-generation/generation
+ * - Multimodal generation: POST /api/v1/services/aigc/multimodal-generation/generation
+ * - Text embedding: POST /api/v1/services/embeddings/text-embedding/text-embedding
+ * - Text rerank: POST /api/v1/services/rerank/text-rerank/text-rerank
+ * Authentication: @c Authorization: Bearer `<secret>` (with @c X-DashScope-SSE: enable for streaming)
  */
 #include "cm_dashscope.h"
 #include "cm_adapter.h"
@@ -12,33 +18,61 @@
 #include <string.h>
 #include <stdio.h>
 
+/* -------------------------------------------------------------------------- */
+/* Protocol Constants and Stream State                                        */
+/* -------------------------------------------------------------------------- */
+
+/** @brief DashScope text-only chat generation endpoint path. */
 #define CM_DASHSCOPE_CHAT_PATH "/api/v1/services/aigc/text-generation/generation"
+/** @brief DashScope multimodal chat generation endpoint path (used when images are present). */
 #define CM_DASHSCOPE_MM_PATH   "/api/v1/services/aigc/multimodal-generation/generation"
+/** @brief Maximum number of parallel tool calls tracked in a DashScope SSE stream. */
 #define CM_DS_MAX_PARALLEL_TOOLS 16
 
+/**
+ * @brief Per-stream decoder state for DashScope Native SSE responses.
+ */
 typedef struct {
-    const cm_allocator_t *allocator;
-    yyjson_alc alc;
-    char req_id[256];
-    size_t req_id_len;
-    bool usage_emitted;
-    cm_usage_t last_usage;
+    const cm_allocator_t *allocator; /**< Allocator used for stream buffers and tool call slots. */
+    yyjson_alc alc;                  /**< yyjson allocator bridged from @p allocator. */
+    char req_id[256];                /**< Cached request_id captured from the first stream chunk. */
+    size_t req_id_len;               /**< Byte length of @p req_id. */
+    bool usage_emitted;              /**< True once CM_EVENT_USAGE has been emitted. */
+    cm_usage_t last_usage;           /**< Latest usage snapshot deferred until finish/EOF. */
+
+    /** @brief Per-index accumulator for streamed parallel tool calls. */
     struct {
-        char *id;
-        char *name;
-        char *args;
-        size_t args_len;
-        bool started_emitted;
+        char *id;                    /**< Tool call ID. */
+        char *name;                  /**< Tool function name. */
+        char *args;                  /**< Accumulated JSON arguments string. */
+        size_t args_len;             /**< Byte length of @p args. */
+        bool started_emitted;        /**< True once CM_EVENT_TOOL_CALL_START has been emitted. */
     } tools[CM_DS_MAX_PARALLEL_TOOLS];
-    size_t tool_count;
+    size_t tool_count;               /**< High-water mark of initialized slots in @p tools. */
 } ds_stream_state_t;
 
+/* -------------------------------------------------------------------------- */
+/* Internal Helpers                                                           */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * @brief Extracts a length-delimited string view from a yyjson string node.
+ *
+ * @param n JSON value node (may be NULL or non-string).
+ * @return String view referencing @p n's internal buffer, or empty view if invalid.
+ */
 static cm_str_view_t ds_v(yyjson_val *n) {
     if (!n) return (cm_str_view_t){0};
     const char *s = yyjson_get_str(n);
     return s ? (cm_str_view_t){ .data = s, .len = yyjson_get_len(n) } : (cm_str_view_t){0};
 }
 
+/**
+ * @brief Maps a DashScope finish_reason string to the unified cm_finish_reason_t enum.
+ *
+ * @param f DashScope finish_reason value (e.g., "stop", "length", "tool_calls", "content_filter").
+ * @return Mapped finish reason, defaulting to CM_FINISH_STOP.
+ */
 static cm_finish_reason_t map_ds_finish(const char *f) {
     if (!f) return CM_FINISH_STOP;
     if (strcmp(f, "length") == 0) return CM_FINISH_LENGTH;
@@ -47,6 +81,12 @@ static cm_finish_reason_t map_ds_finish(const char *f) {
     return CM_FINISH_STOP;
 }
 
+/**
+ * @brief Checks whether any message in a chat request contains image content parts.
+ *
+ * @param req Chat request to inspect.
+ * @return true if at least one CM_PART_IMAGE_URL or CM_PART_IMAGE_DATA part is present.
+ */
 static bool ds_req_has_images(const cm_chat_request_t *req) {
     if (!req || !req->messages) return false;
     for (size_t i = 0; i < req->message_count; i++) {
@@ -58,12 +98,23 @@ static bool ds_req_has_images(const cm_chat_request_t *req) {
     return false;
 }
 
+/**
+ * @brief Encodes a unified message into DashScope Native message JSON format.
+ *
+ * @param doc        Target mutable yyjson document.
+ * @param arr        Target "messages" array to append to.
+ * @param m          Source unified message.
+ * @param a          Allocator for concatenated text and data URI construction.
+ * @param multimodal When true, encodes non-tool message content as an array of text/image objects.
+ * @return true on success, false on memory allocation failure.
+ */
 static bool encode_ds_message(yyjson_mut_doc *doc, yyjson_mut_val *arr,
                               const cm_message_t *m, const cm_allocator_t *a,
                               bool multimodal) {
     yyjson_mut_val *obj = yyjson_mut_obj(doc);
     if (!obj) return false;
     const char *role = cm_role_name(m->role);
+    /* DashScope Native maps developer instructions to the standard "system" role. */
     if (m->role == CM_ROLE_DEVELOPER) role = "system";
     yyjson_mut_obj_add_strcpy(doc, obj, "role", role);
 
@@ -75,6 +126,7 @@ static bool encode_ds_message(yyjson_mut_doc *doc, yyjson_mut_val *arr,
         yyjson_mut_obj_add_strncpy(doc, obj, "content", tbuf, tlen);
         a->free_fn(a->ctx, tbuf);
     } else if (multimodal && m->part_count > 0) {
+        /* Multimodal endpoint expects content as an array of {"text": ...} and {"image": ...} items. */
         yyjson_mut_val *carr = yyjson_mut_arr(doc);
         for (size_t i = 0; i < m->part_count; i++) {
             const cm_content_part_t *p = &m->parts[i];
@@ -125,6 +177,20 @@ static bool encode_ds_message(yyjson_mut_doc *doc, yyjson_mut_val *arr,
     return true;
 }
 
+/* -------------------------------------------------------------------------- */
+/* Request Encoding                                                           */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * @brief Encodes a unified chat, embedding, or rerank operation into a DashScope HTTP request.
+ *
+ * @param adapter_ctx Adapter context (unused).
+ * @param op          Operation descriptor (CM_OP_CHAT, CM_OP_EMBEDDING, or CM_OP_RERANK).
+ * @param cred        Resolved credential providing the Bearer secret.
+ * @param out         Output HTTP request populated on success.
+ * @param error       Optional error object populated on failure.
+ * @return CM_OK on success, or an error status code.
+ */
 static cm_status_t ds_encode_request(
     void *adapter_ctx, const cm_operation_t *op, const cm_credential_t *cred,
     cm_http_request_t *out, cm_error_t *error)
@@ -139,6 +205,7 @@ static cm_status_t ds_encode_request(
     const cm_allocator_t *a = cm_resolve_allocator(op->allocator);
     yyjson_alc alc = cm_yyjson_alc_from(a);
 
+    /* Handle text embedding and text rerank operations on their dedicated DashScope paths. */
     if (op->op_type == CM_OP_EMBEDDING || op->op_type == CM_OP_RERANK) {
         const char *path = (op->op_type == CM_OP_EMBEDDING)
             ? "/api/v1/services/embeddings/text-embedding/text-embedding"
@@ -208,6 +275,7 @@ static cm_status_t ds_encode_request(
         if (!out->body) { cm_http_request_free_common(out); if (error) error->code = CM_ERR_NO_MEMORY; return CM_ERR_NO_MEMORY; }
         out->body_len = blen;
 
+        /* Inject Content-Type and optional Authorization: Bearer header for embedding/rerank. */
         bool has_auth = (cred && cred->raw_secret && cred->raw_secret_len > 0);
         size_t hcnt = has_auth ? 2 : 1;
         out->headers = (char **)a->malloc_fn(a->ctx, sizeof(char *) * hcnt);
@@ -232,6 +300,7 @@ static cm_status_t ds_encode_request(
         }
         return CM_ERR_UNSUPPORTED;
     }
+    /* Select multimodal-generation endpoint when any message includes images. */
     bool multimodal = ds_req_has_images(op->chat_request);
     out->url = cm_url_join(a, op->base_url,
                            multimodal ? CM_DASHSCOPE_MM_PATH : CM_DASHSCOPE_CHAT_PATH);
@@ -269,6 +338,7 @@ static cm_status_t ds_encode_request(
     yyjson_mut_obj_add_val(doc, input, "messages", msgs);
     yyjson_mut_obj_add_val(doc, root, "input", input);
 
+    /* DashScope requires result_format="message" for structured choices; incremental_output enables delta streaming. */
     yyjson_mut_val *params = yyjson_mut_obj(doc);
     yyjson_mut_obj_add_strcpy(doc, params, "result_format", "message");
     if (op->stream) yyjson_mut_obj_add_bool(doc, params, "incremental_output", true);
@@ -351,6 +421,7 @@ static cm_status_t ds_encode_request(
     }
     out->body_len = body_len;
 
+    /* Inject Content-Type, Authorization: Bearer, and X-DashScope-SSE: enable (for streaming). */
     bool has_auth = (cred && cred->raw_secret && cred->raw_secret_len > 0);
     size_t hcount = 1 + (has_auth ? 1 : 0) + (op->stream ? 1 : 0);
     out->headers = (char **)a->malloc_fn(a->ctx, sizeof(char *) * hcount);
@@ -381,11 +452,29 @@ static cm_status_t ds_encode_request(
     return CM_OK;
 }
 
+/**
+ * @brief Releases an HTTP request previously encoded by ds_encode_request().
+ *
+ * @param adapter_ctx Adapter context (unused).
+ * @param req         HTTP request to free and scrub.
+ */
 static void ds_free_http_request(void *adapter_ctx, cm_http_request_t *req) {
     (void)adapter_ctx;
     cm_http_request_free_common(req);
 }
 
+/* -------------------------------------------------------------------------- */
+/* Error and Response Decoding                                                */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * @brief Decodes a DashScope HTTP error payload into a unified cm_error_t.
+ *
+ * @param adapter_ctx Adapter context (unused).
+ * @param http        HTTP response containing status code and optional JSON error body.
+ * @param error       Output error struct to populate.
+ * @return Mapped cm_status_t derived from the HTTP status code.
+ */
 static cm_status_t ds_decode_error(
     void *adapter_ctx, const cm_http_response_t *http, cm_error_t *error)
 {
@@ -413,6 +502,16 @@ static cm_status_t ds_decode_error(
     return status;
 }
 
+/**
+ * @brief Decodes a non-streaming DashScope chat, embedding, or rerank JSON response into cm_result_t.
+ *
+ * @param adapter_ctx Adapter context (unused).
+ * @param http        HTTP response returned by the transport layer.
+ * @param out         Output unified result structure.
+ * @param allocator   Allocator for result strings, embeddings, rerank results, and tool calls.
+ * @param error       Optional error object populated on protocol or provider failure.
+ * @return CM_OK on success, or an error status code.
+ */
 static cm_status_t ds_decode_response(
     void *adapter_ctx, const cm_http_response_t *http,
     cm_result_t *out, const cm_allocator_t *allocator, cm_error_t *error)
@@ -442,6 +541,7 @@ static cm_status_t ds_decode_response(
         return CM_ERR_PROTOCOL;
     }
 
+    /* DashScope signals application errors with top-level "code" and no "output" object. */
     if (yyjson_obj_get(root, "code") != NULL && yyjson_obj_get(root, "output") == NULL) {
         yyjson_doc_free(doc);
         ds_decode_error(NULL, http, error);
@@ -471,6 +571,7 @@ static cm_status_t ds_decode_response(
         out->usage.available = true;
     }
 
+    /* Decode text embedding vectors indexed by text_index to preserve input order. */
     yyjson_val *output = yyjson_obj_get(root, "output");
     yyjson_val *embs = output ? yyjson_obj_get(output, "embeddings") : NULL;
     if (embs && yyjson_is_arr(embs)) {
@@ -500,6 +601,7 @@ static cm_status_t ds_decode_response(
         return CM_OK;
     }
 
+    /* Decode text rerank results containing document index and relevance_score. */
     yyjson_val *rr_arr = output ? yyjson_obj_get(output, "results") : NULL;
     if (rr_arr && yyjson_is_arr(rr_arr)) {
         out->op_type = CM_OP_RERANK;
@@ -527,6 +629,7 @@ static cm_status_t ds_decode_response(
         out->finish_reason = map_ds_finish(yyjson_get_str(yyjson_obj_get(c0, "finish_reason")));
         yyjson_val *msg = yyjson_obj_get(c0, "message");
         if (msg && yyjson_is_obj(msg)) {
+            /* Multimodal responses return content as an array of {"text": ...} blocks rather than a string. */
             yyjson_val *cv = yyjson_obj_get(msg, "content");
             if (cv && yyjson_is_str(cv)) {
                 cm_str_view_t content = ds_v(cv);
@@ -582,6 +685,19 @@ static cm_status_t ds_decode_response(
     return CM_OK;
 }
 
+/* -------------------------------------------------------------------------- */
+/* SSE Streaming State and Event Decoding                                     */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * @brief Allocates and initializes per-stream state for DashScope SSE decoding.
+ *
+ * @param adapter_ctx      Adapter context (unused).
+ * @param allocator        Allocator for stream state and tool call buffers.
+ * @param out_stream_state Output pointer receiving the allocated state handle.
+ * @param error            Optional error object populated on allocation failure.
+ * @return CM_OK on success, or CM_ERR_NO_MEMORY on allocation failure.
+ */
 static cm_status_t ds_stream_state_create(
     void *adapter_ctx, const cm_allocator_t *allocator,
     void **out_stream_state, cm_error_t *error)
@@ -600,6 +716,12 @@ static cm_status_t ds_stream_state_create(
     return CM_OK;
 }
 
+/**
+ * @brief Frees accumulated tool call buffers and destroys a DashScope stream state handle.
+ *
+ * @param adapter_ctx  Adapter context (unused).
+ * @param stream_state Stream state handle created by ds_stream_state_create().
+ */
 static void ds_stream_state_destroy(void *adapter_ctx, void *stream_state) {
     (void)adapter_ctx;
     ds_stream_state_t *st = (ds_stream_state_t *)stream_state;
@@ -613,6 +735,17 @@ static void ds_stream_state_destroy(void *adapter_ctx, void *stream_state) {
     a->free_fn(a->ctx, st);
 }
 
+/**
+ * @brief Decodes a single DashScope SSE event frame and emits unified stream events.
+ *
+ * @param adapter_ctx  Adapter context (unused).
+ * @param stream_state Stream state created by ds_stream_state_create().
+ * @param sse          Parsed SSE frame containing optional event name and JSON payload.
+ * @param emit         Callback invoked for each decoded unified stream event.
+ * @param emit_ctx     Caller context forwarded to @p emit.
+ * @param error        Optional error object populated on parse or mid-stream provider errors.
+ * @return CM_OK on success, CM_ERR_CANCELLED if @p emit stops the stream, or an error code.
+ */
 static cm_status_t ds_decode_stream_event(
     void *adapter_ctx, void *stream_state, const cm_sse_event_t *sse,
     cm_event_emit_fn emit, void *emit_ctx, cm_error_t *error)
@@ -632,6 +765,7 @@ static cm_status_t ds_decode_stream_event(
     yyjson_val *root = yyjson_doc_get_root(doc);
     if (!yyjson_is_obj(root)) { yyjson_doc_free(doc); return CM_OK; }
 
+    /* Detect mid-stream errors sent either via SSE event:error or via code-without-output JSON. */
     if ((sse->event && strcmp(sse->event, "error") == 0) ||
         (yyjson_obj_get(root, "code") != NULL && yyjson_obj_get(root, "output") == NULL)) {
         cm_str_view_t pcode = ds_v(yyjson_obj_get(root, "code"));
@@ -707,6 +841,7 @@ static cm_status_t ds_decode_stream_event(
                     yyjson_doc_free(doc); return CM_ERR_CANCELLED;
                 }
             }
+            /* Accumulate streamed parallel tool call deltas keyed by tool call index. */
             yyjson_val *tcs = yyjson_obj_get(msg, "tool_calls");
             if (yyjson_is_arr(tcs)) {
                 size_t n = yyjson_arr_size(tcs);
@@ -781,6 +916,16 @@ static cm_status_t ds_decode_stream_event(
     return CM_OK;
 }
 
+/**
+ * @brief Flushes deferred usage metadata and emits READY events for all streamed tool calls at EOF.
+ *
+ * @param adapter_ctx  Adapter context (unused).
+ * @param stream_state Stream state created by ds_stream_state_create().
+ * @param emit         Event emission callback.
+ * @param emit_ctx     Caller context forwarded to @p emit.
+ * @param error        Optional error object (unused).
+ * @return CM_OK on success, or CM_ERR_CANCELLED if @p emit stops the stream.
+ */
 static cm_status_t ds_stream_state_finish(
     void *adapter_ctx, void *stream_state,
     cm_event_emit_fn emit, void *emit_ctx, cm_error_t *error)
@@ -814,8 +959,18 @@ static cm_status_t ds_stream_state_finish(
     return CM_OK;
 }
 
+/**
+ * @brief Destroys adapter-level resources (no-op for stateless DashScope adapter).
+ *
+ * @param adapter_ctx Adapter context (unused).
+ */
 static void ds_destroy(void *adapter_ctx) { (void)adapter_ctx; }
 
+/* -------------------------------------------------------------------------- */
+/* Adapter VTable and Registration                                            */
+/* -------------------------------------------------------------------------- */
+
+/** @brief Protocol adapter virtual table for Alibaba DashScope Native. */
 static const cm_protocol_adapter_vtable_t g_dashscope_vtable = {
     .abi_version = 3,
     .name = { .data = "dashscope", .len = 9 },
@@ -832,6 +987,9 @@ static const cm_protocol_adapter_vtable_t g_dashscope_vtable = {
     .destroy = ds_destroy,
 };
 
+/**
+ * @brief Registers the DashScope Native adapter with the global registry.
+ */
 void cm_dashscope_adapter_register(void) {
     cm_adapter_register(&g_dashscope_vtable);
 }

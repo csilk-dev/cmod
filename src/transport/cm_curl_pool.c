@@ -1,30 +1,46 @@
+/**
+ * @file cm_curl_pool.c
+ * @brief Thread-safe libcurl easy handle pool with locked CURLSH session sharing.
+ */
+
 #define _POSIX_C_SOURCE 200809L
 /*
- * 线程安全的 curl easy handle 池（配合带锁 CURLSH 共享 DNS 与 SSL session）。
- * 每个并发请求从池中独占借出一个 handle，归还前执行 curl_easy_reset()，
- * 杜绝多线程并发操作同一 handle，同时避免每次请求重新 TLS 握手。
+ * Thread-safe curl easy handle pool paired with a mutex-protected CURLSH for
+ * sharing DNS entries and SSL/TLS sessions. Each concurrent request borrows an
+ * exclusive handle and runs curl_easy_reset() on return, preventing concurrent
+ * multi-threaded access to a single easy handle while avoiding redundant TLS
+ * handshakes across requests.
  */
 #include "cm_curl_pool.h"
 #include <string.h>
 #include <pthread.h>
 #include <stdatomic.h>
 
+/**
+ * @brief Internal representation of a libcurl easy handle pool.
+ */
 struct cm_curl_pool {
-    const cm_allocator_t *allocator;
-    size_t max_idle;
-    CURLSH *share;
-    pthread_mutex_t share_locks[CURL_LOCK_DATA_LAST];
-    CURL **idle;          /* 空闲 handle 数组 */
-    size_t idle_count;
-    size_t idle_cap;
-    pthread_mutex_t lock;
+    const cm_allocator_t *allocator;          /**< Allocator used for pool structures. */
+    size_t max_idle;                          /**< Maximum number of cached idle handles. */
+    CURLSH *share;                            /**< Shared DNS and SSL session cache handle. */
+    pthread_mutex_t share_locks[CURL_LOCK_DATA_LAST]; /**< Per-data-type locks for CURLSH callbacks. */
+    CURL **idle;                              /**< LIFO stack of idle easy handles, guarded by lock. */
+    size_t idle_count;                        /**< Current number of handles stored in idle. */
+    size_t idle_cap;                          /**< Allocated capacity of the idle array. */
+    pthread_mutex_t lock;                     /**< Mutex protecting idle and idle_count. */
 };
 
-/* 进程级 curl 全局引用计数：curl_global_init/cleanup 是模块级 API，
- * 多客户端并存时不能在第一个客户端销毁时 cleanup */
+/*
+ * Process-wide curl global reference counter: curl_global_init/cleanup are
+ * module-level APIs, so when multiple clients coexist we must not call
+ * curl_global_cleanup() when the first client is destroyed.
+ */
 static int s_curl_global_refs = 0;
 static pthread_mutex_t s_curl_global_lock = PTHREAD_MUTEX_INITIALIZER;
 
+/**
+ * @brief Increment the global curl reference count and initialize libcurl on first user.
+ */
 static void cm_curl_pool_ref_acquire(void) {
     pthread_mutex_lock(&s_curl_global_lock);
     if (s_curl_global_refs == 0) {
@@ -34,6 +50,9 @@ static void cm_curl_pool_ref_acquire(void) {
     pthread_mutex_unlock(&s_curl_global_lock);
 }
 
+/**
+ * @brief Decrement the global curl reference count and clean up libcurl when zero.
+ */
 static void cm_curl_pool_ref_release(void) {
     pthread_mutex_lock(&s_curl_global_lock);
     if (s_curl_global_refs > 0) {
@@ -45,6 +64,14 @@ static void cm_curl_pool_ref_release(void) {
     pthread_mutex_unlock(&s_curl_global_lock);
 }
 
+/**
+ * @brief libcurl CURLSHOPT_LOCKFUNC callback synchronizing shared cache access.
+ *
+ * @param handle  Easy handle requesting the lock (unused).
+ * @param data    Share data category being locked (DNS, SSL session, etc.).
+ * @param access  Requested access mode (shared/single; mapped to exclusive mutex).
+ * @param userptr Pointer to the owning cm_curl_pool_t.
+ */
 static void curl_share_lock_cb(CURL *handle, curl_lock_data data,
                                curl_lock_access access, void *userptr) {
     (void)handle;
@@ -55,6 +82,13 @@ static void curl_share_lock_cb(CURL *handle, curl_lock_data data,
     }
 }
 
+/**
+ * @brief libcurl CURLSHOPT_UNLOCKFUNC callback releasing a shared cache lock.
+ *
+ * @param handle  Easy handle releasing the lock (unused).
+ * @param data    Share data category being unlocked.
+ * @param userptr Pointer to the owning cm_curl_pool_t.
+ */
 static void curl_share_unlock_cb(CURL *handle, curl_lock_data data,
                                  void *userptr) {
     (void)handle;
@@ -136,7 +170,7 @@ CURL *cm_curl_pool_borrow(cm_curl_pool_t *pool, cm_error_t *error) {
             curl_easy_setopt(h, CURLOPT_SHARE, pool->share);
         }
     } else if (pool->share != NULL) {
-        /* curl_easy_reset() 会清空 CURLOPT_SHARE，归还后重新借出须重新挂载 */
+        /* curl_easy_reset() clears CURLOPT_SHARE, so re-attach it when reusing an idle handle. */
         curl_easy_setopt(h, CURLOPT_SHARE, pool->share);
     }
     if (h == NULL && error != NULL) {
@@ -149,13 +183,15 @@ CURL *cm_curl_pool_borrow(cm_curl_pool_t *pool, cm_error_t *error) {
 void cm_curl_pool_return(cm_curl_pool_t *pool, CURL *handle) {
     if (pool == NULL || handle == NULL) return;
 
-    curl_easy_reset(handle); /* 清空上一请求的所有 option，连接仍可复用 */
+    /* Clear all per-request options while keeping underlying connections reusable. */
+    curl_easy_reset(handle);
 
     pthread_mutex_lock(&pool->lock);
     if (pool->idle_count < pool->max_idle) {
         pool->idle[pool->idle_count++] = handle;
         pthread_mutex_unlock(&pool->lock);
     } else {
+        /* Pool is full: release lock before destroying the excess handle. */
         pthread_mutex_unlock(&pool->lock);
         curl_easy_cleanup(handle);
     }

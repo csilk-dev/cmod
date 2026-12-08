@@ -1,3 +1,8 @@
+/**
+ * @file cm_multi_engine.c
+ * @brief Asynchronous HTTP transfer engine backed by libcurl multi and loop drivers.
+ */
+
 #define _POSIX_C_SOURCE 200809L
 #include "cm_multi_engine.h"
 #include "cm_error.h"
@@ -12,74 +17,88 @@
 #define CM_MULTI_DEFAULT_MAX_STREAM (256u * 1024u * 1024u)
 #define CM_MULTI_STREAM_ERR_MAX     (64u * 1024u)
 
+/**
+ * @brief State for a single asynchronous HTTP request and its retry lifecycle.
+ */
 struct cm_multi_xfer {
-    cm_multi_engine_t *engine;
-    CURL *easy;
-    struct curl_slist *headers;
-    char *post_body;
-    char *ca_dup;
-    char *proxy_dup;
+    cm_multi_engine_t *engine;    /**< Owning multi engine instance. */
+    CURL *easy;                   /**< Borrowed libcurl easy handle (NULL when detached). */
+    struct curl_slist *headers;   /**< Request headers passed to CURLOPT_HTTPHEADER. */
+    char *post_body;              /**< Owned copy of request body kept alive during transfer. */
+    char *ca_dup;                 /**< Owned CA bundle path kept alive during transfer. */
+    char *proxy_dup;              /**< Owned proxy URL kept alive during transfer. */
 
-    /* 响应体与头 */
-    char *buf;
-    size_t len;
-    size_t cap;
-    size_t max_bytes;
-    bool aborted_by_size;
+    /* Response body and header capture */
+    char *buf;                    /**< Dynamically grown response or error body buffer. */
+    size_t len;                   /**< Current buffered body length in bytes (excluding NUL). */
+    size_t cap;                   /**< Allocated capacity of buf in bytes. */
+    size_t max_bytes;             /**< Max response size (or error body size when stream fails). */
+    bool aborted_by_size;         /**< True if body/stream exceeded max_bytes or OOM occurred. */
 
-    char **resp_hdrs;
-    size_t resp_hdr_count;
-    size_t resp_hdr_cap;
+    char **resp_hdrs;             /**< Array of NUL-terminated captured response header lines. */
+    size_t resp_hdr_count;        /**< Number of captured header lines. */
+    size_t resp_hdr_cap;          /**< Allocated slot capacity of resp_hdrs. */
 
-    /* 流式 */
-    bool stream;
-    cm_stream_framer_t *framer;
-    cm_sse_callback_fn sse_cb;
-    void *sse_userdata;
-    size_t total_fed;
-    bool checked_http;
-    bool is_error_body;
-    cm_status_t stream_abort_status;
+    /* Streaming state */
+    bool stream;                  /**< True for SSE streaming mode, false for buffered mode. */
+    cm_stream_framer_t *framer;   /**< Stream framer fed on HTTP < 400 stream chunks. */
+    cm_sse_callback_fn sse_cb;    /**< SSE event callback invoked by framer. */
+    void *sse_userdata;           /**< Opaque userdata passed to sse_cb. */
+    size_t total_fed;             /**< Cumulative payload bytes fed into framer. */
+    bool checked_http;            /**< True after checking HTTP status on first stream chunk. */
+    bool is_error_body;           /**< True if stream got HTTP >= 400 and switched to 64 KiB error capture. */
+    cm_status_t stream_abort_status; /**< Non-CM_OK status returned by framer/callback. */
 
-    /* 状态与取消 */
-    _Atomic bool cancelled;
-    bool in_multi;
-    bool finished;
-    void *retry_timer;
+    /* Transfer lifecycle and cross-thread cancellation */
+    _Atomic bool cancelled;       /**< Set atomically from any thread; polled in write/retry paths. */
+    bool in_multi;                /**< True while easy handle is registered in engine->multi. */
+    bool finished;                /**< Guard preventing duplicate on_done() completion calls. */
+    void *retry_timer;            /**< Opaque driver timer handle when awaiting retry backoff. */
 
-    cm_multi_done_fn on_done;
-    cm_multi_retry_fn on_retry;
-    void *userdata;
+    cm_multi_done_fn on_done;     /**< Completion callback invoked on loop thread. */
+    cm_multi_retry_fn on_retry;   /**< Retry callback invoked when retry_timer fires. */
+    void *userdata;               /**< Opaque caller userdata for on_done and on_retry. */
 
-    struct cm_multi_xfer *next;
-    struct cm_multi_xfer *cancel_next;
+    struct cm_multi_xfer *next;        /**< Intrusive link in engine->xfers active list. */
+    struct cm_multi_xfer *cancel_next; /**< Intrusive link in engine->cancel_head wakeup queue. */
 };
 
+/**
+ * @brief Software timer node used when the engine runs in standalone builtin_poll mode.
+ */
 typedef struct cm_builtin_timer {
-    int64_t fire_at_ms;
-    void (*on_fire)(void *);
-    void *arg;
-    struct cm_builtin_timer *next;
+    int64_t fire_at_ms;           /**< Monotonic deadline in milliseconds. */
+    void (*on_fire)(void *);      /**< Timer expiration callback. */
+    void *arg;                    /**< Argument passed to on_fire. */
+    struct cm_builtin_timer *next; /**< Next timer in engine->timers list. */
 } cm_builtin_timer_t;
 
+/**
+ * @brief Internal state for the asynchronous libcurl multi engine.
+ */
 struct cm_multi_engine {
-    CURLM *multi;
-    cm_curl_pool_t *pool;
-    const cm_allocator_t *allocator;
-    cm_loop_driver_vtable_t driver;
-    bool builtin_poll;
-    cm_builtin_timer_t *timers;
+    CURLM *multi;                      /**< Underlying libcurl multi handle. */
+    cm_curl_pool_t *pool;              /**< Shared easy handle pool. */
+    const cm_allocator_t *allocator;   /**< Allocator used for engine, xfers, and timers. */
+    cm_loop_driver_vtable_t driver;    /**< Loop driver callbacks (external or builtin). */
+    bool builtin_poll;                 /**< True when using curl_multi_poll/wakeup instead of libuv. */
+    cm_builtin_timer_t *timers;        /**< Active retry timers for builtin_poll mode. */
 
-    cm_multi_xfer_t *xfers;
-    size_t active_count;
+    cm_multi_xfer_t *xfers;            /**< Singly-linked list of active/retry-pending xfers. */
+    size_t active_count;               /**< Number of entries currently in xfers. */
 
-    pthread_mutex_t cancel_lock;
-    cm_multi_xfer_t *cancel_head;
+    pthread_mutex_t cancel_lock;       /**< Protects cancel_head across caller and loop threads. */
+    cm_multi_xfer_t *cancel_head;      /**< Intrusive MPSC queue of xfers awaiting cancellation on loop. */
 
-    int in_dispatch;
-    bool pending_destroy;
+    int in_dispatch;                   /**< Reentrancy depth counter for loop dispatch functions. */
+    bool pending_destroy;              /**< Set if destroy() is called while in_dispatch > 0. */
 };
 
+/**
+ * @brief Return current monotonic clock timestamp in milliseconds.
+ *
+ * @return Monotonic milliseconds (falls back to TIME_UTC if CLOCK_MONOTONIC fails).
+ */
 static int64_t me_monotonic_ms(void) {
     struct timespec ts = {0};
     if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0) {
@@ -89,13 +108,29 @@ static int64_t me_monotonic_ms(void) {
     return (int64_t)ts.tv_sec * 1000LL + (int64_t)(ts.tv_nsec / 1000000L);
 }
 
+/**
+ * @brief Builtin driver wake_loop callback interrupting curl_multi_poll() from any thread.
+ *
+ * @param driver_ctx Pointer to cm_multi_engine_t.
+ */
 static void builtin_wake_loop(void *driver_ctx) {
     cm_multi_engine_t *e = (cm_multi_engine_t *)driver_ctx;
     if (e && e->multi) {
+        /* curl_multi_wakeup is thread-safe and unblocks curl_multi_poll. */
         curl_multi_wakeup(e->multi);
     }
 }
 
+/**
+ * @brief Builtin driver start_retry_timer callback creating a monotonic timer node.
+ *
+ * @param driver_ctx   Pointer to cm_multi_engine_t.
+ * @param delay_ms     Delay in milliseconds (clamped to >= 0).
+ * @param on_fire      Callback invoked when timer expires.
+ * @param arg          Argument passed to @p on_fire.
+ * @param timer_handle Output receiving the allocated cm_builtin_timer_t*.
+ * @return 0 on success, -1 on invalid arguments or OOM.
+ */
 static int builtin_start_retry_timer(void *driver_ctx, int64_t delay_ms,
                                      void (*on_fire)(void *), void *arg,
                                      void **timer_handle) {
@@ -113,6 +148,12 @@ static int builtin_start_retry_timer(void *driver_ctx, int64_t delay_ms,
     return 0;
 }
 
+/**
+ * @brief Builtin driver stop_retry_timer callback unlinking and freeing a timer node.
+ *
+ * @param driver_ctx   Pointer to cm_multi_engine_t.
+ * @param timer_handle Pointer to cm_builtin_timer_t to cancel and free.
+ */
 static void builtin_stop_retry_timer(void *driver_ctx, void *timer_handle) {
     cm_multi_engine_t *e = (cm_multi_engine_t *)driver_ctx;
     cm_builtin_timer_t *target = (cm_builtin_timer_t *)timer_handle;
@@ -128,11 +169,22 @@ static void builtin_stop_retry_timer(void *driver_ctx, void *timer_handle) {
     e->allocator->free_fn(e->allocator->ctx, target);
 }
 
+/**
+ * @brief Validate allocator table and fall back to cm_default_allocator() if incomplete.
+ *
+ * @param a Candidate allocator pointer (may be NULL).
+ * @return Valid non-NULL allocator pointer.
+ */
 static const cm_allocator_t *me_alloc(const cm_allocator_t *a) {
     return (a && a->malloc_fn && a->realloc_fn && a->free_fn)
         ? a : cm_default_allocator();
 }
 
+/**
+ * @brief Free all captured response header strings on @p x, keeping slot array for reuse.
+ *
+ * @param x Transfer handle.
+ */
 static void xfer_clear_hdrs(cm_multi_xfer_t *x) {
     const cm_allocator_t *a = x->engine->allocator;
     if (x->resp_hdrs) {
@@ -143,6 +195,11 @@ static void xfer_clear_hdrs(cm_multi_xfer_t *x) {
     }
 }
 
+/**
+ * @brief Release per-attempt request/response buffers so @p x can be freed or resubmitted.
+ *
+ * @param x Transfer handle.
+ */
 static void xfer_reset_buffers(cm_multi_xfer_t *x) {
     const cm_allocator_t *a = x->engine->allocator;
     if (x->headers) { curl_slist_free_all(x->headers); x->headers = NULL; }
@@ -159,6 +216,13 @@ static void xfer_reset_buffers(cm_multi_xfer_t *x) {
     xfer_clear_hdrs(x);
 }
 
+/**
+ * @brief Grow x->buf exponentially up to x->max_bytes to fit at least @p need bytes.
+ *
+ * @param x    Transfer handle.
+ * @param need Minimum required buffer size in bytes.
+ * @return true on success, false (setting x->aborted_by_size) on size limit or OOM.
+ */
 static bool xfer_grow(cm_multi_xfer_t *x, size_t need) {
     if (need <= x->cap) return true;
     if (need > x->max_bytes) { x->aborted_by_size = true; return false; }
@@ -177,12 +241,25 @@ static bool xfer_grow(cm_multi_xfer_t *x, size_t need) {
     return true;
 }
 
+/**
+ * @brief libcurl CURLOPT_HEADERFUNCTION callback capturing final response headers.
+ *
+ * Resets previously stored headers whenever a new "HTTP/" status line appears
+ * (e.g. across redirects) and appends non-empty header lines best-effort.
+ *
+ * @param buffer Header line bytes.
+ * @param size   Element size (always 1).
+ * @param nmemb  Byte count of the header line.
+ * @param ud     Pointer to cm_multi_xfer_t.
+ * @return Total bytes consumed (@p size * @p nmemb).
+ */
 static size_t multi_header_cb(const char *buffer, size_t size, size_t nmemb, void *ud) {
     cm_multi_xfer_t *x = (cm_multi_xfer_t *)ud;
     size_t total = size * nmemb;
     size_t len = total;
     while (len > 0 && (buffer[len - 1] == '\r' || buffer[len - 1] == '\n')) len--;
     if (len >= 5 && memcmp(buffer, "HTTP/", 5) == 0) {
+        /* New HTTP response hop (redirect): discard prior hop headers. */
         xfer_clear_hdrs(x);
         return total;
     }
@@ -205,9 +282,23 @@ static size_t multi_header_cb(const char *buffer, size_t size, size_t nmemb, voi
     return total;
 }
 
+/**
+ * @brief libcurl CURLOPT_WRITEFUNCTION callback for buffered and streaming multi transfers.
+ *
+ * Checks atomic cancellation first. In streaming mode, inspects HTTP status on
+ * the first chunk and switches HTTP >= 400 responses into a 64 KiB bounded error
+ * body buffer instead of feeding the SSE stream framer.
+ *
+ * @param ptr   Incoming response payload chunk.
+ * @param size  Element size.
+ * @param nmemb Number of elements.
+ * @param ud    Pointer to cm_multi_xfer_t.
+ * @return Bytes consumed, or 0 to abort the easy transfer.
+ */
 static size_t multi_write_cb(char *ptr, size_t size, size_t nmemb, void *ud) {
     cm_multi_xfer_t *x = (cm_multi_xfer_t *)ud;
     size_t total = size * nmemb;
+    /* Fast atomic check so cross-thread cancellation aborts I/O immediately. */
     if (atomic_load(&x->cancelled)) return 0;
 
     if (!x->stream) {
@@ -223,11 +314,13 @@ static size_t multi_write_cb(char *ptr, size_t size, size_t nmemb, void *ud) {
         long code = 0;
         curl_easy_getinfo(x->easy, CURLINFO_RESPONSE_CODE, &code);
         if (code >= 400) {
+            /* Non-2xx/3xx streaming response: switch to bounded error body capture. */
             x->is_error_body = true;
             x->max_bytes = CM_MULTI_STREAM_ERR_MAX;
         }
     }
     if (x->is_error_body) {
+        /* Cap error body at 64 KiB while still returning total to drain socket cleanly. */
         if (x->len + total + 1 <= x->max_bytes && xfer_grow(x, x->len + total + 1)) {
             memcpy(x->buf + x->len, ptr, total);
             x->len += total;
@@ -248,6 +341,16 @@ static size_t multi_write_cb(char *ptr, size_t size, size_t nmemb, void *ud) {
     return total;
 }
 
+/**
+ * @brief libcurl CURLMOPT_SOCKETFUNCTION callback forwarding socket watch updates to driver.
+ *
+ * @param easy    Easy handle associated with @p s (unused).
+ * @param s       Socket file descriptor.
+ * @param what    CURL_POLL_* action bitmask.
+ * @param userp   Pointer to cm_multi_engine_t.
+ * @param socketp Existing per-socket context stored via curl_multi_assign().
+ * @return Always 0.
+ */
 static int multi_socket_cb(CURL *easy, curl_socket_t s, int what, void *userp, void *socketp) {
     (void)easy;
     cm_multi_engine_t *e = (cm_multi_engine_t *)userp;
@@ -269,6 +372,14 @@ static int multi_socket_cb(CURL *easy, curl_socket_t s, int what, void *userp, v
     return 0;
 }
 
+/**
+ * @brief libcurl CURLMOPT_TIMERFUNCTION callback forwarding timeout updates to driver.
+ *
+ * @param multi      CURLM handle (unused).
+ * @param timeout_ms Requested delay in ms (-1 cancels timer).
+ * @param userp      Pointer to cm_multi_engine_t.
+ * @return Driver set_timer return code, or 0 if unset.
+ */
 static int multi_timer_cb(CURLM *multi, long timeout_ms, void *userp) {
     (void)multi;
     cm_multi_engine_t *e = (cm_multi_engine_t *)userp;
@@ -365,6 +476,7 @@ bool cm_multi_engine_is_builtin(const cm_multi_engine_t *engine) {
 void cm_multi_engine_destroy(cm_multi_engine_t *engine) {
     if (!engine) return;
     if (engine->in_dispatch > 0) {
+        /* Defer cleanup until the active dispatch frame finishes unwinding. */
         engine->pending_destroy = true;
         return;
     }
@@ -382,6 +494,12 @@ size_t cm_multi_engine_active_count(const cm_multi_engine_t *engine) {
     return engine ? engine->active_count : 0;
 }
 
+/**
+ * @brief Remove @p x's easy handle from engine->multi (if attached) and return it to the pool.
+ *
+ * @param e Multi engine.
+ * @param x Transfer handle.
+ */
 static void detach_and_return_easy(cm_multi_engine_t *e, cm_multi_xfer_t *x) {
     if (x->in_multi && x->easy) {
         curl_multi_remove_handle(e->multi, x->easy);
@@ -393,6 +511,12 @@ static void detach_and_return_easy(cm_multi_engine_t *e, cm_multi_xfer_t *x) {
     }
 }
 
+/**
+ * @brief Unlink @p x from engine->xfers and decrement active_count.
+ *
+ * @param e Multi engine.
+ * @param x Transfer handle to remove.
+ */
 static void remove_xfer_from_list(cm_multi_engine_t *e, cm_multi_xfer_t *x) {
     cm_multi_xfer_t **pp = &e->xfers;
     while (*pp) {
@@ -405,6 +529,17 @@ static void remove_xfer_from_list(cm_multi_engine_t *e, cm_multi_xfer_t *x) {
     }
 }
 
+/**
+ * @brief Finalize a transfer once, unlink it from active tracking, and invoke on_done.
+ *
+ * @param e              Multi engine.
+ * @param x              Transfer handle.
+ * @param status         Unified completion status.
+ * @param http_status    HTTP response code (0 if none).
+ * @param retry_after_ms Parsed Retry-After delay in ms.
+ * @param sent           True if request reached/connected to peer.
+ * @param curl_err       Optional libcurl error message string.
+ */
 static void complete_xfer(cm_multi_engine_t *e, cm_multi_xfer_t *x,
                           cm_status_t status, long http_status,
                           int64_t retry_after_ms, bool sent,
@@ -425,6 +560,13 @@ static void complete_xfer(cm_multi_engine_t *e, cm_multi_xfer_t *x,
     }
 }
 
+/**
+ * @brief Drain completed CURLMSG_DONE messages from engine->multi and dispatch completions.
+ *
+ * Stops early if a callback triggers deferred engine destruction (pending_destroy).
+ *
+ * @param e Multi engine.
+ */
 static void drain_multi_messages(cm_multi_engine_t *e) {
     int msgs_left = 0;
     CURLMsg *msg;
@@ -470,6 +612,7 @@ static void drain_multi_messages(cm_multi_engine_t *e) {
         } else {
             status = CM_OK;
             if (x->stream && x->framer) {
+                /* Flush any trailing SSE event buffered without a final blank line. */
                 cm_status_t frc = cm_stream_framer_flush(x->framer, x->sse_cb, x->sse_userdata);
                 if (frc != CM_OK) status = frc;
             }
@@ -478,6 +621,19 @@ static void drain_multi_messages(cm_multi_engine_t *e) {
     }
 }
 
+/**
+ * @brief Borrow an easy handle, configure options from @p req / @p ep, and add it to multi.
+ *
+ * Schedules a 0-ms driver timer so curl_multi_socket_action runs on the next
+ * event-loop tick, avoiding synchronous reentrancy inside submit/resubmit.
+ *
+ * @param e     Multi engine.
+ * @param x     Transfer slot to configure.
+ * @param req   HTTP request descriptor.
+ * @param ep    Endpoint transport configuration.
+ * @param error Optional error output on pool, allocation, or curl_multi failure.
+ * @return CM_OK on success, or CM_ERR_* on failure.
+ */
 static cm_status_t setup_easy_for_xfer(cm_multi_engine_t *e, cm_multi_xfer_t *x,
                                        const cm_http_request_t *req,
                                        const cm_endpoint_config_t *ep,
@@ -535,7 +691,7 @@ static cm_status_t setup_easy_for_xfer(cm_multi_engine_t *e, cm_multi_xfer_t *x,
         return CM_ERR_INTERNAL;
     }
     x->in_multi = true;
-    /* 触发事件循环在下一 tick 执行 curl_multi_socket_action，避免 submit 内同步重入 */
+    /* Trigger the loop to run curl_multi_socket_action on next tick, avoiding synchronous reentrancy in submit. */
     if (e->driver.set_timer) {
         e->driver.set_timer(e->driver.driver_ctx, 0);
     }
@@ -576,7 +732,7 @@ cm_multi_xfer_t *cm_multi_engine_submit(
     engine->active_count++;
 
     if (setup_easy_for_xfer(engine, x, submit->http_req, submit->endpoint, error) != CM_OK) {
-        /* 注意：setup_easy_for_xfer 中若 curl_multi_socket_action 立即完成则会走 complete_xfer */
+        /* Guard against immediate completion if a driver synchronously ran curl_multi_socket_action. */
         if (!x->finished) {
             remove_xfer_from_list(engine, x);
             cm_multi_xfer_free(engine, x);
@@ -604,6 +760,11 @@ cm_status_t cm_multi_xfer_resubmit(
     return setup_easy_for_xfer(engine, xfer, http_req, endpoint, error);
 }
 
+/**
+ * @brief Loop-thread callback invoked when a transfer's retry backoff timer fires.
+ *
+ * @param arg Pointer to cm_multi_xfer_t.
+ */
 static void on_retry_timer_fire(void *arg) {
     cm_multi_xfer_t *x = (cm_multi_xfer_t *)arg;
     cm_multi_engine_t *e = x->engine;
@@ -631,7 +792,7 @@ cm_status_t cm_multi_xfer_schedule_retry(
         complete_xfer(engine, xfer, CM_ERR_CANCELLED, 0, 0, false, NULL);
         return CM_ERR_CANCELLED;
     }
-    /* 保持在 active 链表中直至重试完成 */
+    /* Keep xfer in the active list until the retry timer fires or is cancelled. */
     xfer->finished = false;
     xfer->next = engine->xfers;
     engine->xfers = xfer;
@@ -648,7 +809,9 @@ cm_status_t cm_multi_xfer_schedule_retry(
 
 void cm_multi_xfer_cancel(cm_multi_engine_t *engine, cm_multi_xfer_t *xfer) {
     if (!engine || !xfer) return;
+    /* Set atomic flag first so concurrent callbacks observe cancellation immediately. */
     atomic_store(&xfer->cancelled, true);
+    /* Enqueue onto the loop wakeup list (deduplicated) under cancel_lock. */
     pthread_mutex_lock(&engine->cancel_lock);
     bool queued = false;
     for (cm_multi_xfer_t *p = engine->cancel_head; p != NULL; p = p->cancel_next) {
@@ -666,6 +829,7 @@ void cm_multi_xfer_cancel(cm_multi_engine_t *engine, cm_multi_xfer_t *xfer) {
 
 void cm_multi_xfer_free(cm_multi_engine_t *engine, cm_multi_xfer_t *xfer) {
     if (!engine || !xfer) return;
+    /* Ensure xfer is unlinked from cancel_head before freeing to avoid dangling pointers. */
     pthread_mutex_lock(&engine->cancel_lock);
     cm_multi_xfer_t **cp = &engine->cancel_head;
     while (*cp != NULL) {
@@ -718,6 +882,7 @@ void cm_multi_engine_timeout(cm_multi_engine_t *engine) {
 void cm_multi_engine_process_wakeups(cm_multi_engine_t *engine) {
     if (!engine || engine->pending_destroy) return;
     engine->in_dispatch++;
+    /* Steal the pending cancel list atomically under lock so loop callbacks don't hold cancel_lock. */
     pthread_mutex_lock(&engine->cancel_lock);
     cm_multi_xfer_t *list = engine->cancel_head;
     engine->cancel_head = NULL;
@@ -730,7 +895,7 @@ void cm_multi_engine_process_wakeups(cm_multi_engine_t *engine) {
 
         if (engine->pending_destroy) continue;
 
-        /* 仅处理当前仍活跃的 xfer */
+        /* Only cancel transfers that are still present and unfinished in engine->xfers. */
         bool active = false;
         for (cm_multi_xfer_t *p = engine->xfers; p != NULL; p = p->next) {
             if (p == x) { active = true; break; }
@@ -750,6 +915,14 @@ void cm_multi_engine_process_wakeups(cm_multi_engine_t *engine) {
     }
 }
 
+/**
+ * @brief Fire all expired builtin retry timers up to the current monotonic time.
+ *
+ * Re-scans from the head on each iteration because a timer callback may mutate
+ * engine->timers (e.g. cancelling or scheduling timers) or trigger pending_destroy.
+ *
+ * @param e Multi engine running in builtin_poll mode.
+ */
 static void builtin_fire_due_timers(cm_multi_engine_t *e) {
     while (!e->pending_destroy) {
         int64_t now = me_monotonic_ms();
@@ -771,6 +944,13 @@ static void builtin_fire_due_timers(cm_multi_engine_t *e) {
     }
 }
 
+/**
+ * @brief Compute the effective poll timeout clamped by the earliest pending retry timer.
+ *
+ * @param e          Multi engine running in builtin_poll mode.
+ * @param timeout_ms Caller-requested timeout in ms (< 0 defaults to 1000 ms).
+ * @return Effective non-negative wait duration in milliseconds for curl_multi_poll().
+ */
 static int builtin_compute_wait_ms(cm_multi_engine_t *e, int timeout_ms) {
     int wait_ms = (timeout_ms < 0) ? 1000 : timeout_ms;
     int64_t now = me_monotonic_ms();

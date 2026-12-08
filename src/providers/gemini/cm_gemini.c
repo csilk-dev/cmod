@@ -1,7 +1,11 @@
-/*
- * Google Gemini GenerateContent 协议适配器
- * 端点：POST /v1beta/models/{model}:generateContent (流式 :streamGenerateContent?alt=sse)
- * 认证：x-goog-api-key: <secret>
+/**
+ * @file cm_gemini.c
+ * @brief Google Gemini GenerateContent protocol adapter implementation.
+ *
+ * Endpoints:
+ * - Chat: POST /v1beta/models/{model}:generateContent (streaming :streamGenerateContent?alt=sse)
+ * - Embedding: POST /v1beta/models/{model}:embedContent or :batchEmbedContents
+ * Authentication: @c x-goog-api-key: `<secret>`
  */
 #include "cm_gemini.h"
 #include "cm_adapter.h"
@@ -12,23 +16,46 @@
 #include <string.h>
 #include <stdio.h>
 
+/* -------------------------------------------------------------------------- */
+/* Stream State                                                               */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * @brief Per-stream decoder state for Google Gemini SSE responses.
+ */
 typedef struct {
-    const cm_allocator_t *allocator;
-    yyjson_alc alc;
-    char req_id[256];
-    size_t req_id_len;
-    size_t synth_call_seq;
-    bool emitted_tool;
-    bool usage_emitted;
-    cm_usage_t last_usage;
+    const cm_allocator_t *allocator; /**< Allocator used for yyjson parsing and temporary buffers. */
+    yyjson_alc alc;                  /**< yyjson allocator bridged from @p allocator. */
+    char req_id[256];                /**< Cached responseId captured from the first stream chunk. */
+    size_t req_id_len;               /**< Byte length of @p req_id. */
+    size_t synth_call_seq;           /**< Monotonic counter for synthetic tool call IDs when omitted. */
+    bool emitted_tool;               /**< True if at least one functionCall was emitted in the stream. */
+    bool usage_emitted;              /**< True once CM_EVENT_USAGE has been emitted. */
+    cm_usage_t last_usage;           /**< Latest usageMetadata snapshot deferred until finish/EOF. */
 } gemini_stream_state_t;
 
+/* -------------------------------------------------------------------------- */
+/* Internal Helpers                                                           */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * @brief Extracts a length-delimited string view from a yyjson string node.
+ *
+ * @param n JSON value node (may be NULL or non-string).
+ * @return String view referencing @p n's internal buffer, or empty view if invalid.
+ */
 static cm_str_view_t gy_v(yyjson_val *n) {
     if (!n) return (cm_str_view_t){0};
     const char *s = yyjson_get_str(n);
     return s ? (cm_str_view_t){ .data = s, .len = yyjson_get_len(n) } : (cm_str_view_t){0};
 }
 
+/**
+ * @brief Strips a leading "models/" resource prefix from a Gemini model name if present.
+ *
+ * @param model Model identifier view.
+ * @return Subview without the leading "models/" prefix.
+ */
 static cm_str_view_t strip_models_prefix(cm_str_view_t model) {
     if (model.data != NULL && model.len > 7 && memcmp(model.data, "models/", 7) == 0) {
         return (cm_str_view_t){ .data = model.data + 7, .len = model.len - 7 };
@@ -36,11 +63,21 @@ static cm_str_view_t strip_models_prefix(cm_str_view_t model) {
     return model;
 }
 
+/**
+ * @brief Constructs a Gemini REST endpoint URL for a model and action suffix.
+ *
+ * @param a      Allocator for the resulting URL string.
+ * @param base   Base URL configured for the provider.
+ * @param model  Remote model identifier (with or without "models/" prefix).
+ * @param action Gemini action suffix (e.g., ":generateContent", ":embedContent").
+ * @return Newly allocated URL string, or NULL on allocation failure.
+ */
 static char *gemini_build_url(const cm_allocator_t *a, cm_str_view_t base,
                               cm_str_view_t model, const char *action) {
     model = strip_models_prefix(model);
     size_t blen = base.data ? base.len : 0;
     while (blen > 0 && base.data[blen - 1] == '/') blen--;
+    /* Avoid duplicating /v1beta if the caller already included it in base_url. */
     bool has_v1beta = (blen >= 7 && memcmp(base.data + blen - 7, "/v1beta", 7) == 0);
     const char *prefix = has_v1beta ? "/models/" : "/v1beta/models/";
     size_t plen = strlen(prefix);
@@ -58,6 +95,14 @@ static char *gemini_build_url(const cm_allocator_t *a, cm_str_view_t base,
     return url;
 }
 
+/**
+ * @brief Infers a MIME type for Gemini fileData parts from detail metadata or URL extension.
+ *
+ * @param type   Unified media URL part type.
+ * @param url    Media or file URI.
+ * @param detail Optional detail string (treated as an explicit MIME type if it contains '/').
+ * @return Inferred MIME type string view.
+ */
 static cm_str_view_t infer_gemini_mime(cm_part_type_t type,
                                        cm_str_view_t url, cm_str_view_t detail) {
     if (detail.data && detail.len > 0 && memchr(detail.data, '/', detail.len) != NULL) {
@@ -65,6 +110,7 @@ static cm_str_view_t infer_gemini_mime(cm_part_type_t type,
     }
     if (url.data && url.len > 0) {
         size_t len = url.len;
+        /* Ignore query parameters when matching file extension. */
         const char *q = memchr(url.data, '?', len);
         if (q) len = (size_t)(q - url.data);
         if (len >= 4 && memcmp(url.data + len - 4, ".png", 4) == 0) return CM_STR_LIT("image/png");
@@ -81,10 +127,25 @@ static cm_str_view_t infer_gemini_mime(cm_part_type_t type,
     return CM_STR_LIT("image/jpeg");
 }
 
+/**
+ * @brief Checks whether a tool call ID was synthetically generated by this adapter.
+ *
+ * @param id Tool call identifier view.
+ * @return true if @p id starts with "gemini_call_", false otherwise.
+ */
 static bool is_synth_gemini_id(cm_str_view_t id) {
     return id.data && id.len >= 12 && memcmp(id.data, "gemini_call_", 12) == 0;
 }
+
+/**
+ * @brief Maps a Gemini finishReason string and tool-call state to cm_finish_reason_t.
+ *
+ * @param s         Gemini finishReason string (e.g., "STOP", "MAX_TOKENS", "SAFETY").
+ * @param has_tools Whether any functionCall parts were produced in the response.
+ * @return Mapped finish reason.
+ */
 static cm_finish_reason_t map_gem_finish(const char *s, bool has_tools) {
+    /* Gemini reports finishReason="STOP" even for tool calls; prioritize tool call signal. */
     if (has_tools) return CM_FINISH_TOOL_CALL;
     if (!s) return CM_FINISH_STOP;
     if (strcmp(s, "MAX_TOKENS") == 0) return CM_FINISH_LENGTH;
@@ -94,6 +155,20 @@ static cm_finish_reason_t map_gem_finish(const char *s, bool has_tools) {
     return CM_FINISH_STOP;
 }
 
+/* -------------------------------------------------------------------------- */
+/* Request Encoding                                                           */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * @brief Encodes a unified chat or embedding operation into a Gemini HTTP request.
+ *
+ * @param adapter_ctx Adapter context (unused).
+ * @param op          Operation descriptor (CM_OP_CHAT or CM_OP_EMBEDDING).
+ * @param cred        Resolved credential providing the API key for x-goog-api-key header.
+ * @param out         Output HTTP request populated on success.
+ * @param error       Optional error object populated on failure.
+ * @return CM_OK on success, or an error status code.
+ */
 static cm_status_t gem_encode_request(
     void *adapter_ctx,
     const cm_operation_t *op,
@@ -111,6 +186,7 @@ static cm_status_t gem_encode_request(
     const cm_allocator_t *a = cm_resolve_allocator(op->allocator);
     yyjson_alc alc = cm_yyjson_alc_from(a);
 
+    /* Handle embedding requests via :embedContent (single) or :batchEmbedContents (multi-input). */
     if (op->op_type == CM_OP_EMBEDDING) {
         if (!op->embedding_request || !op->embedding_request->inputs ||
             op->embedding_request->input_count == 0) {
@@ -140,6 +216,7 @@ static cm_status_t gem_encode_request(
             yyjson_mut_obj_add_val(doc, root, "content", content);
             cm_yy_merge_provider_options(doc, root, op->model_provider_options_json, "gemini", &alc);
         } else {
+            /* Batch embedding requires each request item to carry an explicit "models/<id>" field. */
             cm_str_view_t clean_model = strip_models_prefix(op->remote_model);
             char *model_path = cm_str_cat_n(a, "models/", 7,
                                             clean_model.data ? clean_model.data : "",
@@ -169,6 +246,7 @@ static cm_status_t gem_encode_request(
         if (!out->body) { cm_http_request_free_common(out); if (error) error->code = CM_ERR_NO_MEMORY; return CM_ERR_NO_MEMORY; }
         out->body_len = blen;
 
+        /* Inject Content-Type and optional x-goog-api-key header for embedding requests. */
         bool has_key = (cred && cred->raw_secret && cred->raw_secret_len > 0);
         size_t hcnt = has_key ? 2 : 1;
         out->headers = (char **)a->malloc_fn(a->ctx, sizeof(char *) * hcnt);
@@ -217,6 +295,7 @@ static cm_status_t gem_encode_request(
 
     for (size_t i = 0; i < req->message_count; i++) {
         const cm_message_t *m = &req->messages[i];
+        /* Extract system/developer messages into Gemini's top-level systemInstruction. */
         if (m->role == CM_ROLE_SYSTEM || m->role == CM_ROLE_DEVELOPER) {
             for (size_t j = 0; j < m->part_count; j++) {
                 if (m->parts[j].type == CM_PART_TEXT && m->parts[j].as.text.data) {
@@ -229,7 +308,7 @@ static cm_status_t gem_encode_request(
         }
 
         if (m->role == CM_ROLE_TOOL) {
-            /* 同轮并行工具结果合并进同一条 user content 的 parts 数组 */
+            /* Merge parallel tool results from the same turn into a single user content parts array. */
             yyjson_mut_val *c = yyjson_mut_obj(doc);
             yyjson_mut_obj_add_strcpy(doc, c, "role", "user");
             yyjson_mut_val *parts = yyjson_mut_arr(doc);
@@ -239,12 +318,14 @@ static cm_status_t gem_encode_request(
                 yyjson_mut_val *fr = yyjson_mut_obj(doc);
                 cm_str_view_t fn_name = (tm->name.data && tm->name.len > 0) ? tm->name : tm->tool_call_id;
                 cm_yy_add_view(doc, fr, "name", fn_name);
+                /* Only forward non-synthetic tool call IDs so Gemini doesn't reject adapter-generated IDs. */
                 if (tm->name.data && tm->name.len > 0 &&
                     tm->tool_call_id.data && tm->tool_call_id.len > 0 &&
                     !is_synth_gemini_id(tm->tool_call_id)) {
                     cm_yy_add_view(doc, fr, "id", tm->tool_call_id);
                 }
 
+                /* Parse JSON object tool output directly into "response"; wrap scalars/text in {"result": ...}. */
                 size_t tlen = 0;
                 char *tbuf = cm_msg_concat_text(a, tm, &tlen);
                 yyjson_mut_val *resp_obj = NULL;
@@ -265,7 +346,7 @@ static cm_status_t gem_encode_request(
                 yyjson_mut_arr_add_val(parts, po);
                 i++;
             }
-            i--;
+            i--; /* Outer loop advances past the last merged tool message. */
             yyjson_mut_obj_add_val(doc, c, "parts", parts);
             yyjson_mut_arr_add_val(contents, c);
             continue;
@@ -284,6 +365,10 @@ static cm_status_t gem_encode_request(
                 cm_yy_add_view(doc, po, "text", p->as.text);
                 yyjson_mut_arr_add_val(parts, po);
             } else if (p->type == CM_PART_THINKING) {
+                /*
+                 * For Gemini 2.5+ thinking models with tool calls, thoughtSignature must be
+                 * attached to the first functionCall part rather than an empty thought part.
+                 */
                 bool attach_to_fc = (p->as.thinking.signature.data &&
                                      p->as.thinking.signature.len > 0 &&
                                      m->role == CM_ROLE_ASSISTANT &&
@@ -304,6 +389,7 @@ static cm_status_t gem_encode_request(
                 yyjson_mut_arr_add_val(parts, po);
             } else if ((p->type == CM_PART_IMAGE_DATA || p->type == CM_PART_AUDIO_DATA ||
                         p->type == CM_PART_FILE_DATA) && p->as.media_data.bytes.data) {
+                /* Inline binary media is base64-encoded inside a Gemini inlineData part. */
                 size_t b64_len = 0;
                 char *b64 = cm_base64_encode(a, p->as.media_data.bytes.data,
                                              p->as.media_data.bytes.len, &b64_len);
@@ -328,6 +414,7 @@ static cm_status_t gem_encode_request(
             } else if ((p->type == CM_PART_IMAGE_URL || p->type == CM_PART_AUDIO_URL ||
                         p->type == CM_PART_VIDEO_URL || p->type == CM_PART_FILE_URL) &&
                        p->as.media_url.url.data) {
+                /* URL-backed media uses Gemini fileData with an inferred or explicit MIME type. */
                 cm_str_view_t mime = infer_gemini_mime(p->type, p->as.media_url.url, p->as.media_url.detail);
                 yyjson_mut_val *po = yyjson_mut_obj(doc);
                 yyjson_mut_val *fd = yyjson_mut_obj(doc);
@@ -352,6 +439,7 @@ static cm_status_t gem_encode_request(
                 if (!args) args = yyjson_mut_obj(doc);
                 yyjson_mut_obj_add_val(doc, fc, "args", args);
                 yyjson_mut_obj_add_val(doc, po, "functionCall", fc);
+                /* Attach deferred thoughtSignature to the first functionCall part of the model turn. */
                 if (j == 0 && fc_sig.data && fc_sig.len > 0) {
                     cm_yy_add_view(doc, po, "thoughtSignature", fc_sig);
                 }
@@ -459,6 +547,7 @@ static cm_status_t gem_encode_request(
     }
     out->body_len = body_len;
 
+    /* Inject Content-Type and optional x-goog-api-key authentication header. */
     bool has_key = (cred && cred->raw_secret && cred->raw_secret_len > 0);
     size_t hcount = has_key ? 2 : 1;
     out->headers = (char **)a->malloc_fn(a->ctx, sizeof(char *) * hcount);
@@ -484,11 +573,29 @@ static cm_status_t gem_encode_request(
     return CM_OK;
 }
 
+/**
+ * @brief Releases an HTTP request previously encoded by gem_encode_request().
+ *
+ * @param adapter_ctx Adapter context (unused).
+ * @param req         HTTP request to free and scrub.
+ */
 static void gem_free_http_request(void *adapter_ctx, cm_http_request_t *req) {
     (void)adapter_ctx;
     cm_http_request_free_common(req);
 }
 
+/* -------------------------------------------------------------------------- */
+/* Error and Response Decoding                                                */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * @brief Decodes a Gemini HTTP error payload into a unified cm_error_t.
+ *
+ * @param adapter_ctx Adapter context (unused).
+ * @param http        HTTP response containing status code and optional JSON error body.
+ * @param error       Output error struct to populate.
+ * @return Mapped cm_status_t derived from the HTTP status code.
+ */
 static cm_status_t gem_decode_error(
     void *adapter_ctx, const cm_http_response_t *http, cm_error_t *error)
 {
@@ -518,6 +625,16 @@ static cm_status_t gem_decode_error(
     return status;
 }
 
+/**
+ * @brief Decodes a non-streaming Gemini chat or embedding JSON response into cm_result_t.
+ *
+ * @param adapter_ctx Adapter context (unused).
+ * @param http        HTTP response returned by the transport layer.
+ * @param out         Output unified result structure.
+ * @param allocator   Allocator for result buffers, embeddings, and tool calls.
+ * @param error       Optional error object populated on protocol or provider failure.
+ * @return CM_OK on success, or an error status code.
+ */
 static cm_status_t gem_decode_response(
     void *adapter_ctx,
     const cm_http_response_t *http,
@@ -550,6 +667,7 @@ static cm_status_t gem_decode_response(
         return CM_ERR_PROTOCOL;
     }
 
+    /* Dispatch to error decoder if Gemini returned an error object inside the JSON payload. */
     if (yyjson_obj_get(root, "error") != NULL) {
         yyjson_doc_free(doc);
         gem_decode_error(NULL, http, error);
@@ -583,6 +701,7 @@ static cm_status_t gem_decode_response(
         out->usage.available = true;
     }
 
+    /* Decode single (:embedContent) or batch (:batchEmbedContents) embedding payloads. */
     yyjson_val *single_emb = yyjson_obj_get(root, "embedding");
     yyjson_val *batch_emb = yyjson_obj_get(root, "embeddings");
     if (single_emb && yyjson_is_obj(single_emb)) {
@@ -662,6 +781,7 @@ static cm_status_t gem_decode_response(
                 out->thinking_text = cm_result_store_str(out, think_buf, think_len);
                 out->allocator->free_fn(out->allocator->ctx, think_buf);
             }
+            /* Synthesize a local tool call ID when Gemini omits functionCall.id. */
             if (tc_count > 0) {
                 out->tool_calls = out->allocator->malloc_fn(
                     out->allocator->ctx, sizeof(cm_tool_call_t) * tc_count);
@@ -699,6 +819,7 @@ static cm_status_t gem_decode_response(
         }
         out->finish_reason = map_gem_finish(fr, out->tool_call_count > 0);
     } else {
+        /* Map prompt-level safety blocks (no candidates) to CM_FINISH_CONTENT_FILTER. */
         yyjson_val *pf = yyjson_obj_get(root, "promptFeedback");
         if (pf && yyjson_is_obj(pf) && yyjson_obj_get(pf, "blockReason") != NULL) {
             out->finish_reason = CM_FINISH_CONTENT_FILTER;
@@ -709,6 +830,19 @@ static cm_status_t gem_decode_response(
     return CM_OK;
 }
 
+/* -------------------------------------------------------------------------- */
+/* SSE Streaming State and Event Decoding                                     */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * @brief Allocates and initializes per-stream state for Gemini SSE decoding.
+ *
+ * @param adapter_ctx      Adapter context (unused).
+ * @param allocator        Allocator for stream state and yyjson parsing.
+ * @param out_stream_state Output pointer receiving the allocated state handle.
+ * @param error            Optional error object populated on allocation failure.
+ * @return CM_OK on success, or CM_ERR_NO_MEMORY on allocation failure.
+ */
 static cm_status_t gem_stream_state_create(
     void *adapter_ctx, const cm_allocator_t *allocator,
     void **out_stream_state, cm_error_t *error)
@@ -727,6 +861,12 @@ static cm_status_t gem_stream_state_create(
     return CM_OK;
 }
 
+/**
+ * @brief Destroys a Gemini stream state handle.
+ *
+ * @param adapter_ctx  Adapter context (unused).
+ * @param stream_state Stream state handle created by gem_stream_state_create().
+ */
 static void gem_stream_state_destroy(void *adapter_ctx, void *stream_state) {
     (void)adapter_ctx;
     gemini_stream_state_t *st = (gemini_stream_state_t *)stream_state;
@@ -734,6 +874,17 @@ static void gem_stream_state_destroy(void *adapter_ctx, void *stream_state) {
     st->allocator->free_fn(st->allocator->ctx, st);
 }
 
+/**
+ * @brief Decodes a single Gemini SSE JSON chunk and emits unified stream events.
+ *
+ * @param adapter_ctx  Adapter context (unused).
+ * @param stream_state Stream state created by gem_stream_state_create().
+ * @param sse          Parsed SSE frame carrying a GenerateContentResponse JSON chunk.
+ * @param emit         Callback invoked for each decoded unified stream event.
+ * @param emit_ctx     Caller context forwarded to @p emit.
+ * @param error        Optional error object populated on parse or mid-stream provider errors.
+ * @return CM_OK on success, CM_ERR_CANCELLED if @p emit stops the stream, or an error code.
+ */
 static cm_status_t gem_decode_stream_event(
     void *adapter_ctx, void *stream_state, const cm_sse_event_t *sse,
     cm_event_emit_fn emit, void *emit_ctx, cm_error_t *error)
@@ -753,6 +904,7 @@ static cm_status_t gem_decode_stream_event(
     yyjson_val *root = yyjson_doc_get_root(doc);
     if (!yyjson_is_obj(root)) { yyjson_doc_free(doc); return CM_OK; }
 
+    /* Detect mid-stream error payloads emitted inside SSE data frames. */
     yyjson_val *err_obj = yyjson_obj_get(root, "error");
     if (err_obj != NULL && !yyjson_is_null(err_obj)) {
         cm_str_view_t msg = {0}, pcode = {0};
@@ -781,6 +933,7 @@ static cm_status_t gem_decode_stream_event(
     cm_str_view_t req_id_v = st->req_id_len > 0
         ? (cm_str_view_t){ .data = st->req_id, .len = st->req_id_len } : (cm_str_view_t){0};
 
+    /* Cache the latest usageMetadata; emitted once finishReason arrives or at stream EOF. */
     yyjson_val *um_root = yyjson_obj_get(root, "usageMetadata");
     if (um_root && yyjson_is_obj(um_root)) {
         yyjson_val *pt = yyjson_obj_get(um_root, "promptTokenCount");
@@ -828,6 +981,7 @@ static cm_status_t gem_decode_stream_event(
                     size_t jlen = 0;
                     char *j = args ? yyjson_val_write_opts(args, 0, &st->alc, &jlen, NULL) : NULL;
 
+                    /* Gemini delivers complete functionCall args per part; emit START then READY immediately. */
                     cm_event_t sev = { .type = CM_EVENT_TOOL_CALL_START, .request_id = req_id_v };
                     sev.as.tool_call.id = cid;
                     sev.as.tool_call.name = nm;
@@ -886,6 +1040,16 @@ static cm_status_t gem_decode_stream_event(
     return CM_OK;
 }
 
+/**
+ * @brief Flushes deferred usage metadata if the Gemini SSE stream ends without a finishReason chunk.
+ *
+ * @param adapter_ctx  Adapter context (unused).
+ * @param stream_state Stream state created by gem_stream_state_create().
+ * @param emit         Event emission callback.
+ * @param emit_ctx     Caller context forwarded to @p emit.
+ * @param error        Optional error object (unused).
+ * @return CM_OK on success, or CM_ERR_CANCELLED if @p emit stops the stream.
+ */
 static cm_status_t gem_stream_state_finish(
     void *adapter_ctx, void *stream_state,
     cm_event_emit_fn emit, void *emit_ctx, cm_error_t *error)
@@ -906,8 +1070,18 @@ static cm_status_t gem_stream_state_finish(
     return CM_OK;
 }
 
+/**
+ * @brief Destroys adapter-level resources (no-op for stateless Gemini adapter).
+ *
+ * @param adapter_ctx Adapter context (unused).
+ */
 static void gem_destroy(void *adapter_ctx) { (void)adapter_ctx; }
 
+/* -------------------------------------------------------------------------- */
+/* Adapter VTable and Registration                                            */
+/* -------------------------------------------------------------------------- */
+
+/** @brief Protocol adapter virtual table for Google Gemini GenerateContent. */
 static const cm_protocol_adapter_vtable_t g_gemini_vtable = {
     .abi_version = 3,
     .name = { .data = "gemini", .len = 6 },
@@ -924,6 +1098,9 @@ static const cm_protocol_adapter_vtable_t g_gemini_vtable = {
     .destroy = gem_destroy,
 };
 
+/**
+ * @brief Registers the Google Gemini adapter with the global registry.
+ */
 void cm_gemini_adapter_register(void) {
     cm_adapter_register(&g_gemini_vtable);
 }

@@ -1,7 +1,10 @@
-/*
- * OpenAI Chat Completions 兼容适配器
- * 目标协议：OpenAI Chat Completions / NewAPI / DeepSeek / Qwen / vLLM
- * 认证：Authorization: Bearer <secret>
+/**
+ * @file cm_openai_chat.c
+ * @brief OpenAI Chat Completions (and compatible providers) protocol adapter.
+ *
+ * Targets OpenAI Chat Completions, NewAPI, DeepSeek, Qwen, and vLLM
+ * (`/chat/completions` and `/embeddings`) using Bearer token authentication
+ * and SSE streaming framing.
  */
 #include "cm_openai_chat.h"
 #include "cm_adapter.h"
@@ -17,27 +20,37 @@
 #define CM_OPENAI_CHAT_PATH "/chat/completions"
 #define CM_OPENAI_MAX_PARALLEL_TOOLS 16
 
+/**
+ * @brief Per-stream state for decoding OpenAI Chat Completions SSE chunks.
+ */
 typedef struct {
-    const cm_allocator_t *allocator;
-    yyjson_alc alc;
-    cm_event_emit_fn emit;
-    void *emit_ctx;
+    const cm_allocator_t *allocator; /**< Allocator for tool buffers and this state struct. */
+    yyjson_alc alc;                  /**< yyjson allocator bridged from @c allocator. */
+    cm_event_emit_fn emit;           /**< Event callback supplied on the current decode/finish call. */
+    void *emit_ctx;                  /**< Opaque caller context forwarded to @c emit. */
 
+    /** Parallel tool-call accumulation slots indexed by @c delta.tool_calls[].index. */
     struct {
-        char *id;
-        char *name;
-        char *args;
-        size_t args_len;
-        bool has_id;
-        bool started_emitted;
+        char *id;               /**< Accumulated tool call ID. */
+        char *name;             /**< Function name. */
+        char *args;             /**< Dynamically grown JSON arguments buffer. */
+        size_t args_len;        /**< Current byte length of @c args. */
+        bool has_id;            /**< True once a non-empty @c id chunk was observed. */
+        bool started_emitted;   /**< True once @c CM_EVENT_TOOL_CALL_START has been emitted. */
     } tools[CM_OPENAI_MAX_PARALLEL_TOOLS];
-    size_t tool_count;
+    size_t tool_count;          /**< High-water count of initialized slots in @c tools. */
 
-    bool usage_emitted;
-    char req_id[256];
-    size_t req_id_len;
+    bool usage_emitted;         /**< Guards against duplicate @c CM_EVENT_USAGE emission. */
+    char req_id[256];           /**< Captured response ID from the first SSE chunk carrying @c id. */
+    size_t req_id_len;          /**< Byte length of @c req_id. */
 } openai_stream_state_t;
 
+/**
+ * @brief Convert a yyjson string node to a @c cm_str_view_t (zero-copy).
+ *
+ * @param node Parsed yyjson value (may be NULL or non-string).
+ * @return View pointing into @p node's document buffer, or empty view.
+ */
 static cm_str_view_t yy_to_view(yyjson_val *node) {
     if (node == NULL) return (cm_str_view_t){ .data = NULL, .len = 0 };
     const char *val = yyjson_get_str(node);
@@ -45,6 +58,15 @@ static cm_str_view_t yy_to_view(yyjson_val *node) {
     return (cm_str_view_t){ .data = val, .len = yyjson_get_len(node) };
 }
 
+/**
+ * @brief Return true when model name @p m belongs to OpenAI reasoning families.
+ *
+ * Reasoning models (@c o1, @c o3, @c o4, @c gpt-5) require
+ * @c max_completion_tokens instead of the legacy @c max_tokens parameter.
+ *
+ * @param m Resolved remote model name view.
+ * @return True if @p m matches a known reasoning model prefix.
+ */
 static bool openai_is_reasoning_model(cm_str_view_t m) {
     if (m.data == NULL || m.len == 0) return false;
     static const char *const prefixes[] = { "o1", "o3", "o4", "gpt-5" };
@@ -58,6 +80,14 @@ static bool openai_is_reasoning_model(cm_str_view_t m) {
     return false;
 }
 
+/**
+ * @brief Check whether @p opts_json defines @p key inside the @c "openai" namespace.
+ *
+ * @param opts_json Serialized provider options JSON string.
+ * @param key       Key name to look up under @c root.openai.
+ * @param alc       yyjson allocator for temporary parsing.
+ * @return True if `root.openai.<key>` exists.
+ */
 static bool openai_opts_has_key(cm_str_view_t opts_json, const char *key,
                                 const yyjson_alc *alc) {
     yyjson_doc *d = cm_yy_read_view(opts_json, alc);
@@ -69,6 +99,20 @@ static bool openai_opts_has_key(cm_str_view_t opts_json, const char *key,
     return found;
 }
 
+/**
+ * @brief Encode one @c cm_message_t into an OpenAI Chat Completions message object.
+ *
+ * Handles tool result messages (@c tool_call_id + flattened text), plain-text
+ * messages (collapsed to a single string when no rich media is present),
+ * multimodal content arrays (@c text, @c image_url, @c input_audio, @c file),
+ * and assistant @c tool_calls.
+ *
+ * @param doc Target mutable JSON document.
+ * @param arr Target @c messages mutable JSON array.
+ * @param msg Input message to encode.
+ * @param a   Allocator used for temporary text/Base64/data-URI staging.
+ * @return True on success, false on allocation failure.
+ */
 static bool encode_message(yyjson_mut_doc *doc, yyjson_mut_val *arr,
                            const cm_message_t *msg, const cm_allocator_t *a) {
     yyjson_mut_val *obj = yyjson_mut_obj(doc);
@@ -79,6 +123,7 @@ static bool encode_message(yyjson_mut_doc *doc, yyjson_mut_val *arr,
     }
 
     if (msg->role == CM_ROLE_TOOL || msg->tool_call_id.data != NULL) {
+        /* Tool response turns require tool_call_id and a plain string content body. */
         if (msg->tool_call_id.data != NULL && msg->tool_call_id.len > 0) {
             cm_yy_add_view(doc, obj, "tool_call_id", msg->tool_call_id);
         }
@@ -88,6 +133,8 @@ static bool encode_message(yyjson_mut_doc *doc, yyjson_mut_val *arr,
         yyjson_mut_obj_add_strncpy(doc, obj, "content", tbuf, tlen);
         a->free_fn(a->ctx, tbuf);
     } else if (msg->part_count > 0) {
+        /* Collapse text-only parts into a scalar string for broad backend compatibility;
+         * switch to a typed part array whenever image, audio, or file parts appear. */
         bool has_rich_media = false;
         size_t text_parts = 0;
         for (size_t i = 0; i < msg->part_count; i++) {
@@ -183,6 +230,7 @@ static bool encode_message(yyjson_mut_doc *doc, yyjson_mut_val *arr,
     }
 
     if (msg->role == CM_ROLE_ASSISTANT && msg->tool_call_count > 0) {
+        /* Re-emit prior assistant tool calls alongside message content for multi-turn state. */
         yyjson_mut_val *tc_arr = yyjson_mut_arr(doc);
         for (size_t i = 0; i < msg->tool_call_count; i++) {
             const cm_tool_call_t *tc = &msg->tool_calls[i];
@@ -202,6 +250,20 @@ static bool encode_message(yyjson_mut_doc *doc, yyjson_mut_val *arr,
     return true;
 }
 
+/**
+ * @brief Encode a chat or embedding @c cm_operation_t into an HTTP POST request.
+ *
+ * Builds the JSON payload using @c yyjson_alc bound to the operation allocator,
+ * merges request- and model-level @c "openai" provider options without
+ * overwriting core fields, and injects the @c Authorization: Bearer header.
+ *
+ * @param adapter_ctx Unused stateless adapter context.
+ * @param op          Operation descriptor (@c CM_OP_CHAT or @c CM_OP_EMBEDDING).
+ * @param cred        Optional ephemeral credential injected into @c Authorization.
+ * @param out         Output HTTP request struct.
+ * @param error       Optional error sink on validation or allocation failure.
+ * @return @c CM_OK on success or an error status code.
+ */
 static cm_status_t openai_encode_request(
     void *adapter_ctx,
     const cm_operation_t *op,
@@ -314,6 +376,7 @@ static cm_status_t openai_encode_request(
     yyjson_mut_obj_add_val(doc, root, "messages", msgs);
 
     if (op->stream) {
+        /* Request final chunk usage stats so CM_EVENT_USAGE is emitted before stream end. */
         yyjson_mut_obj_add_bool(doc, root, "stream", true);
         yyjson_mut_val *so = yyjson_mut_obj(doc);
         yyjson_mut_obj_add_bool(doc, so, "include_usage", true);
@@ -324,6 +387,7 @@ static cm_status_t openai_encode_request(
     if (o->has_temperature) yyjson_mut_obj_add_real(doc, root, "temperature", o->temperature);
     if (o->has_top_p) yyjson_mut_obj_add_real(doc, root, "top_p", o->top_p);
     if (o->has_max_output_tokens) {
+        /* Skip if user/model provider options explicitly specify max_completion_tokens. */
         bool has_mct = openai_opts_has_key(req->provider_options_json, "max_completion_tokens", &alc) ||
                        openai_opts_has_key(op->model_provider_options_json, "max_completion_tokens", &alc);
         if (!has_mct) {
@@ -402,6 +466,8 @@ static cm_status_t openai_encode_request(
         if (rf != NULL) yyjson_mut_obj_add_val(doc, root, "response_format", rf);
     }
 
+    /* Request-level options are merged before model-level defaults because
+     * cm_yy_merge_provider_options skips keys that already exist on root. */
     cm_yy_merge_provider_options(doc, root, req->provider_options_json, "openai", &alc);
     cm_yy_merge_provider_options(doc, root, op->model_provider_options_json, "openai", &alc);
 
@@ -433,6 +499,7 @@ static cm_status_t openai_encode_request(
         return CM_ERR_NO_MEMORY;
     }
     if (has_auth) {
+        /* Inject Bearer credential into a heap-allocated header scrubbed on free. */
         static const char bearer_prefix[] = "Authorization: Bearer ";
         out->headers[1] = cm_str_cat_n(a, bearer_prefix, sizeof(bearer_prefix) - 1,
                                        cred->raw_secret, cred->raw_secret_len);
@@ -446,11 +513,27 @@ static cm_status_t openai_encode_request(
     return CM_OK;
 }
 
+/**
+ * @brief Release encoded HTTP request buffers and scrub sensitive headers.
+ *
+ * @param adapter_ctx Unused adapter context.
+ * @param out         HTTP request populated by @c openai_encode_request().
+ */
 static void openai_free_http_request(void *adapter_ctx, cm_http_request_t *out) {
     (void)adapter_ctx;
     cm_http_request_free_common(out);
 }
 
+/**
+ * @brief Parse an OpenAI HTTP error JSON body into @p error.
+ *
+ * Extracts @c error.message and @c error.code (falling back to @c error.type).
+ *
+ * @param adapter_ctx Unused adapter context.
+ * @param http        HTTP error response.
+ * @param error       Target error object to populate.
+ * @return Mapped @c cm_status_t corresponding to @c http->http_status.
+ */
 static cm_status_t openai_decode_error(
     void *adapter_ctx,
     const cm_http_response_t *http,
@@ -493,6 +576,12 @@ static cm_status_t openai_decode_error(
     return status;
 }
 
+/**
+ * @brief Map an OpenAI @c finish_reason string to @c cm_finish_reason_t.
+ *
+ * @param f Wire finish reason string (may be NULL).
+ * @return Normalized @c cm_finish_reason_t (defaults to @c CM_FINISH_STOP).
+ */
 static cm_finish_reason_t map_openai_finish(const char *f) {
     if (f == NULL) return CM_FINISH_STOP;
     if (strcmp(f, "length") == 0) return CM_FINISH_LENGTH;
@@ -501,6 +590,22 @@ static cm_finish_reason_t map_openai_finish(const char *f) {
     return CM_FINISH_STOP;
 }
 
+/**
+ * @brief Decode a non-streaming OpenAI Chat Completions or Embeddings response.
+ *
+ * Parses the response JSON using @c yyjson_alc bound to @c out->allocator,
+ * detects embedded @c error objects even on HTTP 200 responses, populates
+ * request ID / metadata / token usage, and dispatches either embedding vectors
+ * (when @c data[] is present) or chat choice content, reasoning, refusal, and
+ * tool calls.
+ *
+ * @param adapter_ctx Unused adapter context.
+ * @param http        Raw HTTP response from transport.
+ * @param out         Decoded result structure (owned by caller until @c cm_result_free()).
+ * @param allocator   Client allocator for result buffers.
+ * @param error       Optional error sink on protocol or provider error.
+ * @return @c CM_OK on success or an error status code.
+ */
 static cm_status_t openai_decode_response(
     void *adapter_ctx,
     const cm_http_response_t *http,
@@ -538,6 +643,7 @@ static cm_status_t openai_decode_response(
 
     yyjson_val *err = yyjson_obj_get(root, "error");
     if (err != NULL && !yyjson_is_null(err)) {
+        /* Some OpenAI-compatible gateways return HTTP 200 with a top-level error object. */
         yyjson_doc_free(doc);
         openai_decode_error(NULL, http, error);
         if (error != NULL && error->code == CM_OK) error->code = CM_ERR_PROVIDER;
@@ -578,6 +684,7 @@ static cm_status_t openai_decode_response(
 
     yyjson_val *data_arr = yyjson_obj_get(root, "data");
     if (yyjson_is_arr(data_arr)) {
+        /* Embeddings response: place each vector at its reported index (or array position). */
         out->op_type = CM_OP_EMBEDDING;
         size_t n = yyjson_arr_size(data_arr);
         if (n > 0) {
@@ -629,6 +736,7 @@ static cm_status_t openai_decode_response(
                     }
                 }
             } else if (cv != NULL && yyjson_is_arr(cv)) {
+                /* Concatenate structured content array segments carrying "text" fields. */
                 size_t tlen = 0;
                 size_t cn = yyjson_arr_size(cv);
                 for (size_t ci = 0; ci < cn; ci++) {
@@ -643,6 +751,7 @@ static cm_status_t openai_decode_response(
                     out->message_text = (cm_str_view_t){ .data = out->text_buf, .len = tlen };
                 }
             }
+            /* DeepSeek/Qwen-compatible reasoning_content maps to thinking_text. */
             cm_str_view_t rc = yy_to_view(yyjson_obj_get(message, "reasoning_content"));
             if (rc.data != NULL && rc.len > 0) {
                 out->thinking_text = cm_result_store_str(out, rc.data, rc.len);
@@ -683,6 +792,15 @@ static cm_status_t openai_decode_response(
     return CM_OK;
 }
 
+/**
+ * @brief Allocate and initialize per-stream state for OpenAI Chat SSE decoding.
+ *
+ * @param adapter_ctx      Unused adapter context.
+ * @param allocator        Allocator for stream state and yyjson scratch memory.
+ * @param out_stream_state Receives the newly allocated @c openai_stream_state_t.
+ * @param error            Optional error sink on OOM.
+ * @return @c CM_OK on success or @c CM_ERR_NO_MEMORY.
+ */
 static cm_status_t openai_stream_state_create(
     void *adapter_ctx,
     const cm_allocator_t *allocator,
@@ -703,6 +821,12 @@ static cm_status_t openai_stream_state_create(
     return CM_OK;
 }
 
+/**
+ * @brief Free per-stream state and any accumulated parallel tool-call buffers.
+ *
+ * @param adapter_ctx  Unused adapter context.
+ * @param stream_state Stream state pointer (safe to pass NULL).
+ */
 static void openai_stream_state_destroy(void *adapter_ctx, void *stream_state) {
     (void)adapter_ctx;
     openai_stream_state_t *st = (openai_stream_state_t *)stream_state;
@@ -716,6 +840,13 @@ static void openai_stream_state_destroy(void *adapter_ctx, void *stream_state) {
     a->free_fn(a->ctx, st);
 }
 
+/**
+ * @brief Return or initialize the parallel tool-call slot for @p index.
+ *
+ * @param st    Active stream state.
+ * @param index Zero-based @c delta.tool_calls[].index from the SSE chunk.
+ * @return Slot index in @c st->tools, or -1 if @p index exceeds @c CM_OPENAI_MAX_PARALLEL_TOOLS.
+ */
 static int tool_slot(openai_stream_state_t *st, uint64_t index) {
     if (index < st->tool_count) return (int)index;
     if (index >= CM_OPENAI_MAX_PARALLEL_TOOLS) return -1;
@@ -726,6 +857,16 @@ static int tool_slot(openai_stream_state_t *st, uint64_t index) {
     return (int)index;
 }
 
+/**
+ * @brief Emit @c CM_EVENT_TOOL_CALL_READY for completed tool slot @p idx.
+ *
+ * Defaults empty accumulated arguments to @c "{}" so callers always receive
+ * valid JSON.
+ *
+ * @param st  Active stream state.
+ * @param idx Slot index in @c st->tools.
+ * @return Action returned by @c st->emit (@c CM_STREAM_CONTINUE or @c CM_STREAM_STOP).
+ */
 static cm_stream_action_t emit_tool_ready(openai_stream_state_t *st, int idx) {
     if (idx < 0 || idx >= (int)st->tool_count) return CM_STREAM_CONTINUE;
     cm_event_t ev = {0};
@@ -747,6 +888,21 @@ static cm_stream_action_t emit_tool_ready(openai_stream_state_t *st, int idx) {
     return st->emit ? st->emit(&ev, st->emit_ctx) : CM_STREAM_CONTINUE;
 }
 
+/**
+ * @brief Decode one SSE @c data frame from an OpenAI Chat Completions stream.
+ *
+ * Ignores the @c [DONE] sentinel, surfaces mid-stream @c error payloads,
+ * deduplicates @c usage events, emits text/thinking/refusal deltas, tracks
+ * parallel tool-call argument assembly across chunks, and emits @c CM_EVENT_FINISH.
+ *
+ * @param adapter_ctx  Unused adapter context.
+ * @param stream_state Per-stream state created by @c openai_stream_state_create().
+ * @param sse          Parsed SSE frame event.
+ * @param emit         Callback receiving normalized stream events.
+ * @param emit_ctx     Opaque context forwarded to @p emit.
+ * @param error        Optional error sink on invalid JSON or mid-stream error.
+ * @return @c CM_OK, @c CM_ERR_CANCELLED, @c CM_ERR_PROTOCOL, or @c CM_ERR_PROVIDER.
+ */
 static cm_status_t openai_decode_stream_event(
     void *adapter_ctx,
     void *stream_state,
@@ -762,6 +918,7 @@ static cm_status_t openai_decode_stream_event(
     st->emit_ctx = emit_ctx;
     const cm_allocator_t *a = st->allocator;
 
+    /* OpenAI terminates SSE streams with a literal "[DONE]" marker rather than JSON. */
     if (strcmp(sse->data, "[DONE]") == 0) {
         return CM_OK;
     }
@@ -782,6 +939,7 @@ static cm_status_t openai_decode_stream_event(
 
     yyjson_val *err_obj = yyjson_obj_get(root, "error");
     if (err_obj != NULL && !yyjson_is_null(err_obj)) {
+        /* Handle mid-stream errors embedded in an SSE chunk instead of HTTP status. */
         cm_str_view_t msg = {0}, pcode = {0};
         if (yyjson_is_obj(err_obj)) {
             msg = yy_to_view(yyjson_obj_get(err_obj, "message"));
@@ -879,6 +1037,7 @@ static cm_status_t openai_decode_stream_event(
                     return CM_ERR_CANCELLED;
                 }
             }
+            /* Emit CM_EVENT_TOOL_CALL_START once per tool index when id or name first arrives. */
             yyjson_val *tcs = yyjson_obj_get(delta, "tool_calls");
             if (yyjson_is_arr(tcs)) {
                 size_t n = yyjson_arr_size(tcs);
@@ -959,6 +1118,16 @@ static cm_status_t openai_decode_stream_event(
     return CM_OK;
 }
 
+/**
+ * @brief Flush @c CM_EVENT_TOOL_CALL_READY events for all accumulated tool slots.
+ *
+ * @param adapter_ctx  Unused adapter context.
+ * @param stream_state Per-stream state.
+ * @param emit         Callback receiving final tool-ready events.
+ * @param emit_ctx     Opaque context forwarded to @p emit.
+ * @param error        Unused error sink.
+ * @return @c CM_OK or @c CM_ERR_CANCELLED if @p emit returns @c CM_STREAM_STOP.
+ */
 static cm_status_t openai_stream_state_finish(
     void *adapter_ctx,
     void *stream_state,
@@ -982,6 +1151,11 @@ static cm_status_t openai_stream_state_finish(
     return CM_OK;
 }
 
+/**
+ * @brief Teardown hook for stateless OpenAI Chat adapter instances (no-op).
+ *
+ * @param adapter_ctx Unused adapter context.
+ */
 static void openai_destroy(void *adapter_ctx) {
     (void)adapter_ctx;
 }
@@ -1002,6 +1176,9 @@ static const cm_protocol_adapter_vtable_t g_openai_chat_vtable = {
     .destroy = openai_destroy,
 };
 
+/**
+ * @brief Register the OpenAI Chat Completions vtable in the static adapter registry.
+ */
 void cm_openai_chat_adapter_register(void) {
     cm_adapter_register(&g_openai_chat_vtable);
 }

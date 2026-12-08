@@ -1,3 +1,8 @@
+/**
+ * @file cm_client.c
+ * @brief Client lifecycle, dynamic endpoint/model registries, sync chat, and streaming execution.
+ */
+
 #define _POSIX_C_SOURCE 199309L
 #include "cm_client.h"
 #include "cm_client_internal.h"
@@ -17,47 +22,80 @@
 
 #define CM_SECRET_BUF_CAP 1024
 
+/**
+ * @brief Intrusive arena node holding a deep-copied, NUL-terminated configuration string.
+ *
+ * Nodes are never relocated once linked so @c cm_str_view_t fields in endpoint and model
+ * configs remain valid for the entire lifetime of @c cm_client_t.
+ */
 typedef struct cm_client_str_node {
-    struct cm_client_str_node *next;
-    char data[];
+    struct cm_client_str_node *next; /**< Next string node freed in @c cm_client_destroy(). */
+    char data[];                    /**< NUL-terminated copied string bytes. */
 } cm_client_str_node_t;
 
+/**
+ * @brief Slot in the client's dynamically grown endpoint registry table.
+ */
 typedef struct {
-    cm_endpoint_config_t config;
-    bool occupied;
+    cm_endpoint_config_t config; /**< Deep-copied endpoint configuration. */
+    bool occupied;               /**< True when this table slot holds a valid endpoint. */
 } cm_endpoint_entry_t;
 
+/**
+ * @brief Slot in the client's dynamically grown model registry table.
+ */
 typedef struct {
-    cm_model_config_t config;
-    bool occupied;
+    cm_model_config_t config; /**< Deep-copied model configuration. */
+    bool occupied;            /**< True when this table slot holds a valid model. */
 } cm_model_entry_t;
 
+/**
+ * @brief Internal representation of an opaque @c cm_client_t instance.
+ */
 struct cm_client {
-    cm_client_config_t config;
-    const cm_allocator_t *allocator;
+    cm_client_config_t config;       /**< Normalized client configuration snapshot. */
+    const cm_allocator_t *allocator; /**< Resolved allocator propagated to pools, adapters, and responses. */
 
-    cm_endpoint_entry_t *endpoints;
-    size_t endpoint_count;
-    size_t endpoint_cap;
-    cm_model_entry_t *models;
-    size_t model_count;
-    size_t model_cap;
+    cm_endpoint_entry_t *endpoints;  /**< Dynamically grown endpoint table (frozen after @c started). */
+    size_t endpoint_count;           /**< Number of populated slots in @c endpoints. */
+    size_t endpoint_cap;             /**< Allocated capacity of @c endpoints. */
+    cm_model_entry_t *models;        /**< Dynamically grown model table (frozen after @c started). */
+    size_t model_count;              /**< Number of populated slots in @c models. */
+    size_t model_cap;                /**< Allocated capacity of @c models. */
 
-    cm_client_str_node_t *owned_strs;
+    cm_client_str_node_t *owned_strs; /**< Linked list of deep-copied endpoint/model strings. */
 
-    bool started;
-    cm_curl_pool_t *pool;
-    cm_multi_engine_t *multi_engine;
-    void *loop_ctx;
-    void (*loop_cleanup_fn)(cm_client_t *);
+    bool started;                    /**< Registry freeze flag; true after @c cm_client_start(). */
+    cm_curl_pool_t *pool;            /**< Synchronous libcurl easy-handle pool (owned). */
+    cm_multi_engine_t *multi_engine; /**< Active async multi-engine (built-in poll or external bridge). */
+    void *loop_ctx;                  /**< Opaque context owned by an attached external event-loop bridge. */
+    void (*loop_cleanup_fn)(cm_client_t *); /**< Teardown hook invoked before freeing @c pool and @c client. */
 };
 
+/**
+ * @brief Validate a custom allocator vtable or fall back to @c cm_default_allocator().
+ *
+ * @param a Candidate allocator pointer (may be NULL or zero-initialized).
+ * @return Complete allocator vtable safe for all internal allocations.
+ */
 static const cm_allocator_t *client_resolve_alloc(const cm_allocator_t *a) {
     return (a != NULL && a->malloc_fn != NULL &&
             a->realloc_fn != NULL && a->free_fn != NULL)
         ? a : cm_default_allocator();
 }
 
+/**
+ * @brief Ensure a dynamic registry table has room for at least one more element.
+ *
+ * Grows capacity geometrically (starting at 8) via @p alloc with overflow protection.
+ *
+ * @param alloc     Client allocator used for initial allocation or growth.
+ * @param ptr       In/out pointer to the heap-allocated table buffer.
+ * @param cap       In/out current element capacity of @p *ptr.
+ * @param count     Current number of occupied elements.
+ * @param elem_size Size of each table entry in bytes.
+ * @return true if capacity suffices or grew successfully; false on overflow or OOM.
+ */
 static bool ensure_table_cap(const cm_allocator_t *alloc,
                              void **ptr, size_t *cap,
                              size_t count, size_t elem_size) {
@@ -73,6 +111,14 @@ static bool ensure_table_cap(const cm_allocator_t *alloc,
     return true;
 }
 
+/**
+ * @brief Deep-copy a @c cm_str_view_t into @p c->owned_strs as a NUL-terminated string.
+ *
+ * @param c   Client owning the string arena.
+ * @param dst Output view pointing into the stable arena node.
+ * @param src Source view from caller configuration.
+ * @return true on success, or false on allocation failure.
+ */
 static bool client_dup_view(cm_client_t *c, cm_str_view_t *dst, cm_str_view_t src) {
     if (src.data == NULL || src.len == 0) {
         *dst = (cm_str_view_t){ .data = src.data ? "" : NULL, .len = 0 };
@@ -89,6 +135,13 @@ static bool client_dup_view(cm_client_t *c, cm_str_view_t *dst, cm_str_view_t sr
     return true;
 }
 
+/**
+ * @brief Linearly look up a registered model entry by its SDK identifier.
+ *
+ * @param c  Client instance (registry must be frozen if called concurrently).
+ * @param id SDK model identifier to match.
+ * @return Borrowed pointer to the matching entry, or NULL if not registered.
+ */
 static const cm_model_entry_t *find_model(cm_client_t *c, cm_str_view_t id) {
     for (size_t i = 0; i < c->model_count; i++) {
         if (c->models[i].occupied && cm_str_view_eq(c->models[i].config.id, id))
@@ -97,6 +150,13 @@ static const cm_model_entry_t *find_model(cm_client_t *c, cm_str_view_t id) {
     return NULL;
 }
 
+/**
+ * @brief Linearly look up a registered endpoint entry by its identifier.
+ *
+ * @param c  Client instance (registry must be frozen if called concurrently).
+ * @param id Endpoint identifier to match.
+ * @return Borrowed pointer to the matching entry, or NULL if not registered.
+ */
 static const cm_endpoint_entry_t *find_endpoint(cm_client_t *c, cm_str_view_t id) {
     for (size_t i = 0; i < c->endpoint_count; i++) {
         if (c->endpoints[i].occupied && cm_str_view_eq(c->endpoints[i].config.id, id))
@@ -105,6 +165,11 @@ static const cm_endpoint_entry_t *find_endpoint(cm_client_t *c, cm_str_view_t id
     return NULL;
 }
 
+/**
+ * @brief Sleep for @p ms milliseconds during synchronous retry backoff.
+ *
+ * @param ms Sleep duration in milliseconds (no-op if <= 0).
+ */
 static void msleep(int64_t ms) {
     if (ms <= 0) return;
     struct timespec ts = { .tv_sec = ms / 1000,
@@ -113,9 +178,10 @@ static void msleep(int64_t ms) {
 }
 
 /* ========================================================================
- * Client 生命周期
+ * Client Lifecycle
  * ======================================================================== */
 
+/** @brief Allocate a new @c cm_client_t instance with ABI-safe config copy and custom allocator. */
 cm_client_t *cm_client_create(
     const cm_client_config_t *config,
     cm_error_t *error)
@@ -149,6 +215,11 @@ cm_client_t *cm_client_create(
     return client;
 }
 
+/**
+ * @brief Register an endpoint into the dynamic endpoint table prior to @c cm_client_start().
+ *
+ * Deep-copies all string views so caller config memory need not outlive registration.
+ */
 cm_status_t cm_client_add_endpoint(
     cm_client_t *client,
     const cm_endpoint_config_t *config,
@@ -161,6 +232,7 @@ cm_status_t cm_client_add_endpoint(
         }
         return CM_ERR_INVALID_ARGUMENT;
     }
+    /* Reject mutations once started so runtime endpoint lookups remain lock-free */
     if (client->started) {
         if (error != NULL) {
             error->code = CM_ERR_INVALID_ARGUMENT;
@@ -218,6 +290,12 @@ cm_status_t cm_client_add_endpoint(
     return CM_OK;
 }
 
+/**
+ * @brief Register a model bound to an existing endpoint prior to @c cm_client_start().
+ *
+ * Enforces capability subset consistency (@c supported <= @c known), endpoint existence,
+ * and unique model IDs, growing the dynamic model table as needed.
+ */
 cm_status_t cm_client_add_model(
     cm_client_t *client,
     const cm_model_config_t *config,
@@ -230,6 +308,7 @@ cm_status_t cm_client_add_model(
         }
         return CM_ERR_INVALID_ARGUMENT;
     }
+    /* Reject mutations once started so runtime model lookups remain lock-free */
     if (client->started) {
         if (error != NULL) {
             error->code = CM_ERR_INVALID_ARGUMENT;
@@ -300,6 +379,12 @@ cm_status_t cm_client_add_model(
     return CM_OK;
 }
 
+/**
+ * @brief Freeze endpoint/model registries, create the curl pool, and initialize built-in adapters.
+ *
+ * Idempotent once started. After returning CM_OK, endpoint and model tables are immutable
+ * for the remainder of the client's lifetime, enabling lock-free concurrent reads.
+ */
 cm_status_t cm_client_start(cm_client_t *client, cm_error_t *error) {
     if (client == NULL) {
         if (error != NULL) {
@@ -324,8 +409,12 @@ cm_status_t cm_client_start(cm_client_t *client, cm_error_t *error) {
     return CM_OK;
 }
 
+/**
+ * @brief Tear down loop bridges, curl pool, dynamic tables, and owned configuration strings.
+ */
 void cm_client_destroy(cm_client_t *client) {
     if (client == NULL) return;
+    /* Run loop/engine cleanup first while pool and client metadata are still alive */
     if (client->loop_cleanup_fn != NULL) {
         client->loop_cleanup_fn(client);
     }
@@ -343,15 +432,28 @@ void cm_client_destroy(cm_client_t *client) {
 }
 
 /* ========================================================================
- * 公共执行路径：模型/端点/适配器解析 + 凭证获取与擦除
+ * Common Execution Helpers: Model/Endpoint/Adapter Resolution & Credentials
  * ======================================================================== */
 
+/**
+ * @brief Internal resolution result pointing to client-owned registry slots and adapter vtable.
+ */
 typedef struct {
-    const cm_model_entry_t *model;
-    const cm_endpoint_entry_t *endpoint;
-    const cm_protocol_adapter_vtable_t *adapter;
+    const cm_model_entry_t *model;               /**< Resolved model table entry. */
+    const cm_endpoint_entry_t *endpoint;         /**< Resolved endpoint table entry. */
+    const cm_protocol_adapter_vtable_t *adapter; /**< Protocol adapter vtable for the endpoint. */
 } cm_resolved_t;
 
+/**
+ * @brief Resolve @p model_id to its model entry, endpoint entry, and adapter, validating caps.
+ *
+ * @param client        Started client instance.
+ * @param model_id      SDK model identifier.
+ * @param required_caps Capabilities required by the caller's operation.
+ * @param out           Output resolved pointers (valid for @p client's lifetime).
+ * @param error         Optional error output populated on failure.
+ * @return CM_OK on success, or CM_ERR_INVALID_ARGUMENT / CM_ERR_UNSUPPORTED / CM_ERR_INTERNAL.
+ */
 static cm_status_t resolve_by_model_id(
     cm_client_t *client,
     cm_str_view_t model_id,
@@ -410,6 +512,16 @@ static cm_status_t resolve_by_model_id(
     return CM_OK;
 }
 
+/**
+ * @brief Fetch the raw credential secret for @p endpoint into @p buf, or return length 0 if unconfigured.
+ *
+ * @param endpoint Resolved endpoint entry.
+ * @param buf      Caller stack buffer to hold the transient secret.
+ * @param cap      Byte capacity of @p buf.
+ * @param out_len  Output secret length in bytes.
+ * @param error    Optional error output on provider failure.
+ * @return CM_OK on success, or an error status from @c cm_credential_fetch().
+ */
 static cm_status_t fetch_credential(
     const cm_endpoint_entry_t *endpoint,
     char *buf, size_t cap, size_t *out_len,
@@ -422,6 +534,14 @@ static cm_status_t fetch_credential(
     return cm_credential_fetch(&endpoint->config, buf, cap, out_len, error);
 }
 
+/**
+ * @brief Materialize a public @c cm_chat_response_t from a decoded internal @c cm_result_t.
+ *
+ * @param alloc  Allocator propagated to response object and stable string buffers.
+ * @param result Decoded adapter result.
+ * @param out_rc Output status code (CM_OK or CM_ERR_NO_MEMORY).
+ * @return Newly allocated response owned by caller, or NULL on OOM.
+ */
 static cm_chat_response_t *build_chat_response(
     const cm_allocator_t *alloc,
     const cm_result_t *result,
@@ -466,9 +586,10 @@ static cm_chat_response_t *build_chat_response(
 }
 
 /* ========================================================================
- * 同步 Chat（带保守重试）
+ * Capability Validation & Internal Client Accessors
  * ======================================================================== */
 
+/** @brief Validate chat request features (tools, structured JSON, media parts) against known caps. */
 cm_status_t cm_client_validate_chat_caps(
     const cm_capabilities_t *caps,
     const cm_chat_request_t *request,
@@ -546,6 +667,7 @@ cm_status_t cm_client_validate_chat_caps(
     return CM_OK;
 }
 
+/** @brief Internal bridge resolving @p model_id into public config pointers for async/embedding callers. */
 cm_status_t cm_client_resolve_target(
     cm_client_t *client,
     cm_str_view_t model_id,
@@ -562,22 +684,27 @@ cm_status_t cm_client_resolve_target(
     return CM_OK;
 }
 
+/** @brief Return true if @p client is non-NULL and started. */
 bool cm_client_is_started(const cm_client_t *client) {
     return client != NULL && client->started;
 }
 
+/** @brief Return the client's allocator, or @c cm_default_allocator() when @p client is NULL. */
 const cm_allocator_t *cm_client_allocator(const cm_client_t *client) {
     return client ? client->allocator : cm_default_allocator();
 }
 
+/** @brief Return the synchronous curl easy-handle pool owned by @p client. */
 cm_curl_pool_t *cm_client_pool(const cm_client_t *client) {
     return client ? client->pool : NULL;
 }
 
+/** @brief Return the configured max non-streaming HTTP response size in bytes (0 = default). */
 size_t cm_client_max_response_bytes(const cm_client_t *client) {
     return client ? client->config.max_response_bytes : 0;
 }
 
+/** @brief Construct the effective retry policy for @p client, applying defaults to zero fields. */
 cm_retry_policy_t cm_client_retry_policy(const cm_client_t *client) {
     cm_retry_policy_t p = {
         .base_delay_ms = 500,
@@ -593,6 +720,7 @@ cm_retry_policy_t cm_client_retry_policy(const cm_client_t *client) {
     return p;
 }
 
+/** @brief Public/internal wrapper fetching an endpoint's raw credential into @p buf. */
 cm_status_t cm_client_fetch_credential(
     const cm_endpoint_config_t *endpoint,
     char *buf, size_t cap, size_t *out_len,
@@ -605,6 +733,11 @@ cm_status_t cm_client_fetch_credential(
     return cm_credential_fetch(endpoint, buf, cap, out_len, error);
 }
 
+/**
+ * @brief Loop teardown callback used when @c cm_client_t owns the built-in poll engine.
+ *
+ * @param client Client instance being destroyed.
+ */
 static void builtin_poll_cleanup(cm_client_t *client) {
     if (client && client->multi_engine) {
         cm_multi_engine_destroy(client->multi_engine);
@@ -612,6 +745,7 @@ static void builtin_poll_cleanup(cm_client_t *client) {
     }
 }
 
+/** @brief Return the attached loop engine, or lazily create the built-in @c curl_multi_poll engine. */
 cm_multi_engine_t *cm_client_get_or_create_poll_engine(cm_client_t *client, cm_error_t *error) {
     if (!client || !client->started) {
         if (error) {
@@ -620,6 +754,7 @@ cm_multi_engine_t *cm_client_get_or_create_poll_engine(cm_client_t *client, cm_e
         }
         return NULL;
     }
+    /* Return an already-attached external loop bridge (e.g. libuv) or cached poll engine */
     if (client->multi_engine != NULL) {
         return client->multi_engine;
     }
@@ -630,6 +765,7 @@ cm_multi_engine_t *cm_client_get_or_create_poll_engine(cm_client_t *client, cm_e
     return eng;
 }
 
+/** @brief Drive the built-in non-libuv async engine via @c curl_multi_poll; rejects external loops. */
 cm_status_t cm_client_poll(
     cm_client_t *client,
     int timeout_ms,
@@ -641,6 +777,7 @@ cm_status_t cm_client_poll(
     if (!eng) {
         return error && error->code != CM_OK ? error->code : CM_ERR_INVALID_ARGUMENT;
     }
+    /* Prevent mixing manual polling with an attached external event-loop driver (e.g. libuv) */
     if (!cm_multi_engine_is_builtin(eng)) {
         if (error) {
             error->code = CM_ERR_INVALID_ARGUMENT;
@@ -651,14 +788,17 @@ cm_status_t cm_client_poll(
     return cm_multi_engine_poll(eng, timeout_ms, out_active, error);
 }
 
+/** @brief Return the currently attached multi-engine without creating one. */
 cm_multi_engine_t *cm_client_get_multi_engine(const cm_client_t *client) {
     return client ? client->multi_engine : NULL;
 }
 
+/** @brief Return the opaque loop-bridge context attached to @p client. */
 void *cm_client_get_loop_ctx(const cm_client_t *client) {
     return client ? client->loop_ctx : NULL;
 }
 
+/** @brief Bind an external event-loop engine, loop context, and destroy hook to @p client. */
 void cm_client_set_loop_bridge(
     cm_client_t *client,
     cm_multi_engine_t *engine,
@@ -671,6 +811,7 @@ void cm_client_set_loop_bridge(
     client->loop_cleanup_fn = cleanup_fn;
 }
 
+/** @brief Build a caller-owned @c cm_chat_response_t from a decoded @c cm_result_t. */
 cm_chat_response_t *cm_chat_response_from_result(
     const cm_allocator_t *alloc,
     const cm_result_t *result,
@@ -679,6 +820,11 @@ cm_chat_response_t *cm_chat_response_from_result(
     return build_chat_response(alloc, result, out_rc);
 }
 
+/* ========================================================================
+ * Synchronous Execution & Retry Pipeline
+ * ======================================================================== */
+
+/** @brief Execute a synchronous non-streaming operation with retries, budget cap, and secret scrubbing. */
 cm_status_t cm_client_exec_sync(
     cm_client_t *client,
     cm_str_view_t model_id,
@@ -717,6 +863,7 @@ cm_status_t cm_client_exec_sync(
         op->remote_model = r.model->config.remote_model;
         op->model_max_output_tokens = r.model->config.max_output_tokens;
         op->model_provider_options_json = r.model->config.provider_options_json;
+        /* Propagate client allocator so adapter JSON encoding/decoding (yyjson_alc) uses it */
         op->allocator = client->allocator;
 
         const cm_retry_policy_t policy = cm_client_retry_policy(client);
@@ -743,9 +890,11 @@ cm_status_t cm_client_exec_sync(
             if (rc != CM_OK && retryable && attempt + 1 < policy.max_attempts) {
                 delay = cm_retry_compute_delay_ms(attempt, tres.retry_after_ms, &policy);
                 int64_t elapsed = cm_monotonic_ms() - start_ms;
+                /* Stop retrying if sleeping for delay would exceed retry_total_budget_ms */
                 within_budget = (elapsed + delay <= policy.total_budget_ms);
             }
             if (rc == CM_OK || !retryable || attempt + 1 >= policy.max_attempts || !within_budget) {
+                /* Scrub credential buffer immediately once no further encode attempts will run */
                 memset_explicit(secret, 0, sizeof(secret));
 
                 if (rc == CM_OK) {
@@ -781,6 +930,7 @@ cleanup_secret:
     return rc;
 }
 
+/** @brief Execute a synchronous non-streaming chat completion request. */
 cm_status_t cm_chat(
     cm_client_t *client,
     const cm_chat_request_t *request,
@@ -823,16 +973,28 @@ cm_status_t cm_chat(
 }
 
 /* ========================================================================
- * 流式 Chat（SSE / NDJSON）
+ * Synchronous Streaming Chat (SSE / NDJSON)
  * ======================================================================== */
 
+/**
+ * @brief Wrapper tracking stream user callback stop requests and payload emission.
+ */
 typedef struct {
-    cm_event_callback_fn user_cb;
-    void *user_data;
-    bool stop;
-    bool emitted_payload;
+    cm_event_callback_fn user_cb; /**< Caller-supplied stream event callback. */
+    void *user_data;              /**< Caller context forwarded to @c user_cb. */
+    bool stop;                    /**< Sticky flag set when @c user_cb returns @c CM_STREAM_STOP. */
+    bool emitted_payload;         /**< True once any non-START event is emitted; locks out retries. */
 } stream_emit_wrap_t;
 
+/**
+ * @brief Trampoline between adapter stream decoding and the user callback.
+ *
+ * Records @c emitted_payload for pre-emit retry safety and latches @c CM_STREAM_STOP.
+ *
+ * @param ev  Normalized stream event (or synthetic @c CM_EVENT_START).
+ * @param ctx Pointer to @c stream_emit_wrap_t.
+ * @return @c CM_STREAM_CONTINUE or @c CM_STREAM_STOP.
+ */
 static cm_stream_action_t emit_trampoline(const cm_event_t *ev, void *ctx) {
     stream_emit_wrap_t *w = (stream_emit_wrap_t *)ctx;
     if (w->stop) return CM_STREAM_STOP;
@@ -845,14 +1007,24 @@ static cm_stream_action_t emit_trampoline(const cm_event_t *ev, void *ctx) {
     return a;
 }
 
+/**
+ * @brief Bridge context linking @c cm_stream_framer_t output to an adapter's stream decoder.
+ */
 typedef struct {
-    const cm_protocol_adapter_vtable_t *adapter;
-    void *stream_state;
-    stream_emit_wrap_t *wrap;
-    cm_error_t *error;
-    cm_status_t rc;
+    const cm_protocol_adapter_vtable_t *adapter; /**< Protocol adapter decoding SSE/NDJSON frames. */
+    void *stream_state;                          /**< Per-attempt adapter stream decoder state. */
+    stream_emit_wrap_t *wrap;                    /**< Callback wrapper tracking stop/emit state. */
+    cm_error_t *error;                           /**< Caller error output pointer. */
+    cm_status_t rc;                              /**< First non-OK decode status observed during framing. */
 } framer_to_adapter_ctx_t;
 
+/**
+ * @brief Framer callback passing each parsed SSE/NDJSON frame to @c adapter->decode_stream_event.
+ *
+ * @param ev Parsed SSE/NDJSON frame.
+ * @param ud Pointer to @c framer_to_adapter_ctx_t.
+ * @return CM_OK, CM_ERR_CANCELLED if stopped by callback, or an adapter decode status.
+ */
 static cm_status_t framer_to_adapter_cb(const cm_sse_event_t *ev, void *ud) {
     framer_to_adapter_ctx_t *c = (framer_to_adapter_ctx_t *)ud;
     if (c->wrap->stop) return CM_ERR_CANCELLED;
@@ -862,6 +1034,9 @@ static cm_status_t framer_to_adapter_cb(const cm_sse_event_t *ev, void *ud) {
     return rc;
 }
 
+/**
+ * @brief Execute a synchronous streaming chat request with pre-emit retry support.
+ */
 cm_status_t cm_chat_stream(
     cm_client_t *client,
     const cm_chat_request_t *request,
@@ -920,7 +1095,7 @@ cm_status_t cm_chat_stream(
             .allocator = client->allocator,
         };
 
-        /* 发射 START 事件（仅首轮前一次） */
+        /* Emit synthetic START event once before the first attempt */
         {
             stream_emit_wrap_t wrap0 = { .user_cb = callback, .user_data = userdata, .stop = false };
             cm_event_t ev = {0};
@@ -995,6 +1170,7 @@ cm_status_t cm_chat_stream(
                 within_budget = (elapsed + delay <= policy.total_budget_ms);
             }
 
+            /* Pre-emit stream retry: safe only if no payload event was emitted and budget remains */
             if (rc != CM_OK && !wrap.emitted_payload && !wrap.stop &&
                 retryable && attempt + 1 < policy.max_attempts && within_budget) {
                 cm_transport_result_free(&err_resp);
@@ -1014,6 +1190,7 @@ cm_status_t cm_chat_stream(
                 continue;
             }
 
+            /* Final attempt reached or streaming output began: scrub credential stack buffer */
             memset_explicit(secret, 0, sizeof(secret));
 
             if (rc == CM_OK && !wrap.stop) {
@@ -1056,5 +1233,6 @@ cleanup_secret:
     return rc;
 }
 
-/* 异步 API（cm_chat_async / cm_chat_stream_async / cm_request_cancel / cm_request_destroy）
- * 实现在 src/core/cm_async.c */
+/* Async APIs (cm_chat_async / cm_chat_stream_async / cm_embeddings_async /
+ * cm_rerank_async / cm_request_cancel / cm_request_destroy) are implemented
+ * in src/core/cm_async.c */

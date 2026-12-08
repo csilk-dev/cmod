@@ -1,10 +1,26 @@
+/**
+ * @file cm_config.h.in
+ * @brief CMake-configured build-time version and feature macros for cmodel.
+ *
+ * This template is processed by CMake's `configure_file()` to generate
+ * `cm_config.h` in the build/install include tree. Public headers maintain
+ * strict C11 and C++11 (`extern "C"`) compatibility.
+ */
+
 #ifndef CM_CONFIG_H
 #define CM_CONFIG_H
 
+/** @brief Major version number of the cmodel SDK. */
 #define CMOD_VERSION_MAJOR @CMODEL_VERSION_MAJOR@
+/** @brief Minor version number of the cmodel SDK. */
 #define CMOD_VERSION_MINOR @CMODEL_VERSION_MINOR@
+/** @brief Patch version number of the cmodel SDK. */
 #define CMOD_VERSION_PATCH @CMODEL_VERSION_PATCH@
 
+/**
+ * @brief Defined as `1` when built with optional `libuv` bridge support
+ *        (`CMODEL_WITH_LIBUV=ON`), or `0` otherwise.
+ */
 #cmakedefine01 CMOD_HAVE_LIBUV
 
 #endif /* CM_CONFIG_H */

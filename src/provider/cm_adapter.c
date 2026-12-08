@@ -1,3 +1,9 @@
+/**
+ * @file cm_adapter.c
+ * @brief Thread-safe protocol adapter registry and stable string-chunk pool
+ *        for decoded provider results.
+ */
+
 #define _POSIX_C_SOURCE 200809L
 #include "cm_adapter.h"
 #include <string.h>
@@ -13,7 +19,7 @@ static int s_builtin_slot_count = 0;
 static pthread_once_t s_builtin_once = PTHREAD_ONCE_INIT;
 static pthread_mutex_t s_registry_lock = PTHREAD_MUTEX_INITIALIZER;
 
-/* 各 provider 提供的注册函数（仅当对应宏开启时链接） */
+/* Registration hooks provided by each enabled backend (linked only when its macro is defined). */
 #ifdef CMODEL_HAVE_OPENAI_CHAT
 extern void cm_openai_chat_adapter_register(void);
 #endif
@@ -33,6 +39,9 @@ extern void cm_dashscope_adapter_register(void);
 extern void cm_ollama_adapter_register(void);
 #endif
 
+/**
+ * @brief One-time initializer that registers all compile-time enabled adapters.
+ */
 static void register_builtin_once(void) {
 #ifdef CMODEL_HAVE_OPENAI_CHAT
     cm_openai_chat_adapter_register();
@@ -54,10 +63,14 @@ static void register_builtin_once(void) {
 #endif
 }
 
+/**
+ * @brief Trigger lazy once-only registration of built-in protocol adapters.
+ */
 void cm_adapter_init_builtin(void) {
     pthread_once(&s_builtin_once, register_builtin_once);
 }
 
+/** @brief Register or replace a protocol adapter vtable in the static slot table. */
 void cm_adapter_register(const cm_protocol_adapter_vtable_t *vtable) {
     if (vtable == NULL) return;
     pthread_mutex_lock(&s_registry_lock);
@@ -74,6 +87,7 @@ void cm_adapter_register(const cm_protocol_adapter_vtable_t *vtable) {
     pthread_mutex_unlock(&s_registry_lock);
 }
 
+/** @brief Look up a protocol adapter vtable by protocol identifier under the registry lock. */
 const cm_protocol_adapter_vtable_t *cm_adapter_lookup(cm_protocol_t protocol) {
     cm_adapter_init_builtin();
     pthread_mutex_lock(&s_registry_lock);
@@ -88,12 +102,19 @@ const cm_protocol_adapter_vtable_t *cm_adapter_lookup(cm_protocol_t protocol) {
     return found;
 }
 
+/**
+ * @brief Resolve the allocator stored on @p r, falling back to the default allocator.
+ *
+ * @param r Result struct whose custom allocator should be checked.
+ * @return Complete @c cm_allocator_t pointer (never NULL).
+ */
 static const cm_allocator_t *result_alloc(const cm_result_t *r) {
     return (r->allocator != NULL && r->allocator->malloc_fn != NULL &&
             r->allocator->realloc_fn != NULL && r->allocator->free_fn != NULL)
         ? r->allocator : cm_default_allocator();
 }
 
+/** @brief Copy @p src into @p r's non-reallocating chunk pool and return a NUL-terminated view. */
 cm_str_view_t cm_result_store_str(cm_result_t *r, const char *src, size_t len) {
     if (r == NULL || src == NULL || len == 0) {
         return (cm_str_view_t){ .data = NULL, .len = 0 };
@@ -101,6 +122,7 @@ cm_str_view_t cm_result_store_str(cm_result_t *r, const char *src, size_t len) {
     const cm_allocator_t *a = result_alloc(r);
     size_t need = len + 1;
 
+    /* Prepend a new chunk when the current head lacks space; never realloc existing chunks. */
     cm_result_chunk_t *chunk = r->str_chunks;
     if (chunk == NULL || (chunk->cap - chunk->used) < need) {
         size_t cap = need > CM_RESULT_CHUNK_DEFAULT ? need : CM_RESULT_CHUNK_DEFAULT;
@@ -119,6 +141,7 @@ cm_str_view_t cm_result_store_str(cm_result_t *r, const char *src, size_t len) {
     return (cm_str_view_t){ .data = dst, .len = len };
 }
 
+/** @brief Free all heap buffers and chunk-pool nodes owned by @p r. */
 void cm_result_free(cm_result_t *r) {
     if (r == NULL) return;
     const cm_allocator_t *a = result_alloc(r);

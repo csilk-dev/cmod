@@ -1,10 +1,22 @@
+/**
+ * @file cmodel.h
+ * @brief Umbrella public header for the cmodel unified multi-model SDK.
+ *
+ * Include this header (`#include <cmodel/cmodel.h>`) to access all core
+ * client, request, response, streaming, embedding, rerank, error, cancellation,
+ * and allocator APIs, as well as the optional `libuv` bridge when
+ * `CMOD_HAVE_LIBUV` is enabled.
+ *
+ * @note All public headers in `include/cmodel/` strictly conform to a
+ *       C11 / C++11 (`extern "C"`) compatible subset, while internal SDK
+ *       implementation uses ISO C23.
+ * @note See individual module headers for detailed ownership, view lifetime,
+ *       `struct_size` ABI versioning, thread-safety, and credential-scrubbing
+ *       contracts.
+ */
+
 #ifndef CMODEL_H
 #define CMODEL_H
-
-/* ========================================================================
- * cmodel — C23 通用多模型统一适配 SDK
- * 公共头文件严格保持 C11 / C++11 兼容子集（extern "C"）
- * ======================================================================== */
 
 #include "cm_config.h"
 #include "cm_types.h"

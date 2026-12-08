@@ -1,12 +1,21 @@
+/**
+ * @file cm_async.c
+ * @brief Asynchronous request lifecycle, deep-copy isolation, and non-blocking retry orchestration.
+ */
+
 #define _POSIX_C_SOURCE 200809L
 /*
- * Core 异步请求生命周期与非阻塞重试编排（Phase 5）
+ * Core Async Request Lifecycle & Non-Blocking Retry Orchestration
  *
- * 线程安全契约：
- *   - cm_chat_async / cm_chat_stream_async 必须在已 attach 的事件循环线程调用；
- *   - cm_request_cancel / cm_request_destroy 支持任意线程安全调用（原子引用计数）；
- *   - 异步请求深拷贝 cm_chat_request_t，不依赖调用方栈帧保活，且每次重试
- *     按需拉取并立即擦除凭证（符合红线 5）。
+ * Thread-safety contract:
+ *   - Submission APIs (cm_chat_async, cm_chat_stream_async, cm_embeddings_async,
+ *     cm_rerank_async) must be called on the attached event-loop thread (or the thread
+ *     driving cm_client_poll()).
+ *   - cm_request_cancel() and cm_request_destroy() are safe from any thread via
+ *     request->lock + atomic ref_count.
+ *   - Requests are deep-copied into request-owned arenas so caller stack frames need not
+ *     outlive submission; credentials are fetched per attempt and scrubbed immediately
+ *     with memset_explicit() after HTTP request encoding.
  */
 #include "cm_client.h"
 #include "cm_client_internal.h"
@@ -20,51 +29,65 @@
 
 #define CM_ASYNC_SECRET_CAP 1024
 
+/**
+ * @brief Intrusive arena node holding a deep-copied string or byte payload for an async request.
+ */
 typedef struct cm_async_str_node {
-    struct cm_async_str_node *next;
-    char data[];
+    struct cm_async_str_node *next; /**< Next owned buffer node freed on request teardown. */
+    char data[];                    /**< Copied payload bytes (NUL-terminated for string views). */
 } cm_async_str_node_t;
 
+/**
+ * @brief Internal state machine and reference-counted handle for an in-flight async request.
+ */
 struct cm_request {
-    const cm_allocator_t *allocator;
-    cm_client_t *client;
-    cm_multi_engine_t *engine;
-    cm_multi_xfer_t *xfer;
-    cm_resolved_target_t target;
+    const cm_allocator_t *allocator; /**< Client allocator propagated to framer, adapters, and responses. */
+    cm_client_t *client;             /**< Borrowed parent client (must outlive in-flight requests). */
+    cm_multi_engine_t *engine;       /**< Active multi-engine (external loop or built-in poll engine). */
+    cm_multi_xfer_t *xfer;           /**< Active curl_multi transfer handle; cleared under @c lock on finish. */
+    cm_resolved_target_t target;     /**< Resolved model, endpoint, and protocol adapter vtable. */
 
-    cm_op_type_t op_type;
-    cm_chat_request_t req_copy;
-    cm_embedding_request_t emb_copy;
-    cm_rerank_request_t rerank_copy;
-    cm_async_str_node_t *owned_strs;
-    cm_message_t *msgs_copy;
-    cm_tool_t *tools_copy;
-    cm_str_view_t *stops_copy;
-    const char **cstr_arr_copy;
+    cm_op_type_t op_type;                /**< Operation discriminator (chat, embedding, or rerank). */
+    cm_chat_request_t req_copy;          /**< Deep-copied chat request header/options. */
+    cm_embedding_request_t emb_copy;     /**< Deep-copied embedding request metadata. */
+    cm_rerank_request_t rerank_copy;     /**< Deep-copied rerank request metadata. */
+    cm_async_str_node_t *owned_strs;     /**< Linked list of copied strings and binary media payloads. */
+    cm_message_t *msgs_copy;             /**< Deep-copied chat messages array. */
+    cm_tool_t *tools_copy;               /**< Deep-copied tool definitions array. */
+    cm_str_view_t *stops_copy;           /**< Deep-copied stop-sequence view array. */
+    const char **cstr_arr_copy;          /**< Deep-copied C-string pointer array for embedding/rerank. */
 
-    bool stream;
-    cm_stream_framer_t *framer;
-    void *stream_state;
-    cm_event_callback_fn stream_cb;
-    bool stream_stopped;
-    bool emitted_payload;
-    cm_error_t stream_err;
-    bool has_stream_err;
+    bool stream;                         /**< True for streaming SSE/NDJSON chat requests. */
+    cm_stream_framer_t *framer;          /**< Incremental SSE/NDJSON frame parser (owned). */
+    void *stream_state;                  /**< Adapter-specific streaming decoder state (owned). */
+    cm_event_callback_fn stream_cb;      /**< User event callback for streaming chunks. */
+    bool stream_stopped;                 /**< True once @c stream_cb returns @c CM_STREAM_STOP. */
+    bool emitted_payload;                /**< True after any non-START event is delivered; disables retry. */
+    cm_error_t stream_err;               /**< Deferred protocol/decode error captured during framing. */
+    bool has_stream_err;                 /**< True if @c async_framer_cb recorded a decode error. */
 
-    cm_async_callback_fn done_cb;
-    cm_embedding_async_callback_fn emb_done_cb;
-    cm_rerank_async_callback_fn rerank_done_cb;
-    void *userdata;
-    int attempt;
-    int max_attempts;
-    cm_retry_policy_t retry_policy;
-    int64_t start_ms;
+    cm_async_callback_fn done_cb;                /**< Completion callback for chat operations. */
+    cm_embedding_async_callback_fn emb_done_cb;  /**< Completion callback for embedding operations. */
+    cm_rerank_async_callback_fn rerank_done_cb;  /**< Completion callback for rerank operations. */
+    void *userdata;                              /**< Opaque user pointer passed to callbacks. */
+    int attempt;                                 /**< Zero-based current attempt index. */
+    int max_attempts;                            /**< Maximum total attempts from retry policy. */
+    cm_retry_policy_t retry_policy;              /**< Snapshot of client retry policy at submit time. */
+    int64_t start_ms;                            /**< Monotonic submission timestamp for budget tracking. */
 
-    pthread_mutex_t lock;
-    bool completed;
-    _Atomic int ref_count;
+    pthread_mutex_t lock;            /**< Guards @c completed, @c xfer, and @c engine against cancel/finish races. */
+    bool completed;                  /**< True once completion handling starts; makes cancel a no-op. */
+    _Atomic int ref_count;           /**< Reference count: 1 (engine) + 1 (caller handle if @c out_request != NULL). */
 };
 
+/**
+ * @brief Deep-copy a @c cm_str_view_t into @p req->owned_strs as a NUL-terminated buffer.
+ *
+ * @param req Target async request owning the arena list.
+ * @param dst Output view pointing into the copied node (empty/NULL preserved).
+ * @param src Source string view from caller memory.
+ * @return true on success, or false on allocation failure.
+ */
 static bool async_dup_view(cm_request_t *req, cm_str_view_t *dst, cm_str_view_t src) {
     if (src.data == NULL || src.len == 0) {
         *dst = (cm_str_view_t){ .data = src.data ? "" : NULL, .len = 0 };
@@ -81,6 +104,14 @@ static bool async_dup_view(cm_request_t *req, cm_str_view_t *dst, cm_str_view_t 
     return true;
 }
 
+/**
+ * @brief Deep-copy an opaque binary @c cm_bytes_view_t into @p req->owned_strs.
+ *
+ * @param req Target async request owning the arena list.
+ * @param dst Output byte view pointing into the copied node.
+ * @param src Source binary view from caller memory.
+ * @return true on success, or false on allocation failure.
+ */
 static bool async_dup_bytes(cm_request_t *req, cm_bytes_view_t *dst, cm_bytes_view_t src) {
     if (src.data == NULL || src.len == 0) {
         *dst = (cm_bytes_view_t){0};
@@ -96,6 +127,13 @@ static bool async_dup_bytes(cm_request_t *req, cm_bytes_view_t *dst, cm_bytes_vi
     return true;
 }
 
+/**
+ * @brief Free all deep-copied request storage, stream state, and the @c cm_request_t itself.
+ *
+ * Only invoked when @c ref_count drops to zero or on failed submission rollback.
+ *
+ * @param req Request instance to destroy.
+ */
 static void request_free_storage(cm_request_t *req) {
     const cm_allocator_t *a = req->allocator;
     if (req->xfer && req->engine) {
@@ -131,6 +169,11 @@ static void request_free_storage(cm_request_t *req) {
     a->free_fn(a->ctx, req);
 }
 
+/**
+ * @brief Atomically decrement @p req->ref_count and destroy storage when the last reference drops.
+ *
+ * @param req Request handle (no-op if NULL).
+ */
 static void request_release(cm_request_t *req) {
     if (!req) return;
     if (atomic_fetch_sub(&req->ref_count, 1) == 1) {
@@ -138,6 +181,15 @@ static void request_release(cm_request_t *req) {
     }
 }
 
+/**
+ * @brief Deep-copy an entire @c cm_chat_request_t (messages, parts, tools, stop sequences) into @p dst.
+ *
+ * Ensures asynchronous execution and delayed retries never dereference caller stack memory.
+ *
+ * @param dst Destination request object holding the copied buffers.
+ * @param src Borrowed caller chat request.
+ * @return true on success, or false on allocation failure (caller cleans up partial copies via @c request_free_storage()).
+ */
 static bool clone_chat_request(cm_request_t *dst, const cm_chat_request_t *src) {
     const cm_allocator_t *a = dst->allocator;
     dst->req_copy = *src;
@@ -254,6 +306,16 @@ static bool clone_chat_request(cm_request_t *dst, const cm_chat_request_t *src) 
     return true;
 }
 
+/**
+ * @brief Fetch endpoint credentials on demand, encode the HTTP request, and scrub the secret buffer.
+ *
+ * Invoked both on initial submission and on each retry so secrets never linger in heap state.
+ *
+ * @param req      Async request with deep-copied payload and resolved target.
+ * @param http_req Output encoded HTTP request (caller frees via @c adapter->free_http_request).
+ * @param err      Error output populated on credential or encoding failure.
+ * @return CM_OK on success, or an error status code.
+ */
 static cm_status_t async_encode_current(cm_request_t *req, cm_http_request_t *http_req,
                                         cm_error_t *err) {
     char secret[CM_ASYNC_SECRET_CAP];
@@ -261,6 +323,7 @@ static cm_status_t async_encode_current(cm_request_t *req, cm_http_request_t *ht
     cm_status_t rc = cm_client_fetch_credential(req->target.endpoint, secret,
                                                 sizeof(secret), &secret_len, err);
     if (rc != CM_OK) {
+        /* Scrub secret stack buffer even if credential_provider partially wrote to it */
         memset_explicit(secret, 0, sizeof(secret));
         return rc;
     }
@@ -278,13 +341,22 @@ static cm_status_t async_encode_current(cm_request_t *req, cm_http_request_t *ht
         .allocator = req->allocator,
     };
     rc = req->target.adapter->encode_request(NULL, &op, &cred, http_req, err);
+    /* Immediately erase raw credential bytes after encoding headers/URL */
     memset_explicit(secret, 0, sizeof(secret));
     return rc;
 }
 
+/**
+ * @brief Intercept emitted stream events to track payload emission and user-requested stops.
+ *
+ * @param ev  Normalized stream event produced by the adapter (or synthetic @c CM_EVENT_START).
+ * @param ctx Pointer to @c cm_request_t.
+ * @return @c CM_STREAM_CONTINUE or @c CM_STREAM_STOP.
+ */
 static cm_stream_action_t async_emit_trampoline(const cm_event_t *ev, void *ctx) {
     cm_request_t *req = (cm_request_t *)ctx;
     if (req->stream_stopped) return CM_STREAM_STOP;
+    /* Any event beyond START means caller observed output; pre-emit retry is no longer safe */
     if (ev != NULL && ev->type != CM_EVENT_START) {
         req->emitted_payload = true;
     }
@@ -293,6 +365,13 @@ static cm_stream_action_t async_emit_trampoline(const cm_event_t *ev, void *ctx)
     return a;
 }
 
+/**
+ * @brief Forward a framed SSE/NDJSON event from @c cm_stream_framer_t to the protocol adapter.
+ *
+ * @param sse Framed SSE/NDJSON event.
+ * @param ud  Pointer to @c cm_request_t.
+ * @return CM_OK, CM_ERR_CANCELLED if stopped by callback, or an adapter decode error.
+ */
 static cm_status_t async_framer_cb(const cm_sse_event_t *sse, void *ud) {
     cm_request_t *req = (cm_request_t *)ud;
     if (req->stream_stopped) return CM_ERR_CANCELLED;
@@ -305,11 +384,22 @@ static cm_status_t async_framer_cb(const cm_sse_event_t *sse, void *ud) {
     return rc;
 }
 
+/**
+ * @brief Finalize an async request under lock, invoke the completion callback, and drop engine ref.
+ *
+ * @param req         Async request handle.
+ * @param status      Final operation status code.
+ * @param chat_resp   Decoded chat response (non-NULL only on CM_OK for chat).
+ * @param emb_resp    Decoded embedding response (non-NULL only on CM_OK for embedding).
+ * @param rerank_resp Decoded rerank response (non-NULL only on CM_OK for rerank).
+ * @param err         Error details (NULL when @p status is CM_OK).
+ */
 static void finish_and_notify(cm_request_t *req, cm_status_t status,
                               const cm_chat_response_t *chat_resp,
                               const cm_embedding_response_t *emb_resp,
                               const cm_rerank_response_t *rerank_resp,
                               const cm_error_t *err) {
+    /* Mark completed and detach xfer under lock so concurrent cm_request_cancel() cannot use a freed xfer */
     pthread_mutex_lock(&req->lock);
     req->completed = true;
     cm_multi_xfer_t *x = req->xfer;
@@ -327,9 +417,18 @@ static void finish_and_notify(cm_request_t *req, cm_status_t status,
     } else if (req->done_cb) {
         req->done_cb(req, status, chat_resp, err, req->userdata);
     }
+    /* Release the engine's reference; caller's cm_request_destroy() holds the remaining ref if out_request != NULL */
     request_release(req);
 }
 
+/**
+ * @brief Timer callback invoked by @c cm_multi_engine when a scheduled retry delay expires.
+ *
+ * Re-fetches credentials, re-encodes the request, and resubmits on the existing @p xfer slot.
+ *
+ * @param xfer     Multi-transfer slot being retried.
+ * @param userdata Pointer to @c cm_request_t.
+ */
 static void on_multi_retry(cm_multi_xfer_t *xfer, void *userdata) {
     cm_request_t *req = (cm_request_t *)userdata;
     cm_error_t err;
@@ -351,6 +450,21 @@ static void on_multi_retry(cm_multi_xfer_t *xfer, void *userdata) {
     cm_error_cleanup(&err);
 }
 
+/**
+ * @brief Completion callback invoked by @c cm_multi_engine when an HTTP attempt finishes.
+ *
+ * Evaluates retry eligibility (respecting @c max_attempts, @c total_budget_ms,
+ * @c Retry-After, and pre-emit streaming safety), schedules a non-blocking retry timer
+ * when permitted, or decodes the final response/error and notifies the caller.
+ *
+ * @param xfer         Multi-transfer handle.
+ * @param status       Transport/cancellation status of this attempt.
+ * @param http_resp    Buffered HTTP response (NULL for streaming or pre-response failure).
+ * @param retry_after_ms Server Retry-After hint in milliseconds (<= 0 if absent).
+ * @param request_sent True if request bytes were transmitted to the peer.
+ * @param curl_err_msg Optional libcurl error string.
+ * @param userdata     Pointer to @c cm_request_t.
+ */
 static void on_multi_done(cm_multi_xfer_t *xfer,
                           cm_status_t status,
                           const cm_http_response_t *http_resp,
@@ -362,12 +476,14 @@ static void on_multi_done(cm_multi_xfer_t *xfer,
     cm_request_t *req = (cm_request_t *)userdata;
     long http_status = http_resp ? http_resp->http_status : 0;
 
+    /* For streaming requests, retry is allowed only before any non-START payload event is emitted */
     bool retryable = cm_should_retry(status, http_status, request_sent,
                                      req->stream && req->emitted_payload);
     if (status != CM_OK && !req->stream_stopped && retryable &&
         req->attempt + 1 < req->max_attempts) {
         int64_t delay = cm_retry_compute_delay_ms(req->attempt, retry_after_ms, &req->retry_policy);
         int64_t elapsed = cm_monotonic_ms() - req->start_ms;
+        /* Enforce total_budget_ms so queued backoff never exceeds the wall-clock retry cap */
         if (elapsed + delay <= req->retry_policy.total_budget_ms) {
             req->attempt++;
             if (cm_multi_xfer_schedule_retry(req->engine, xfer, delay) == CM_OK) {
@@ -412,6 +528,7 @@ static void on_multi_done(cm_multi_xfer_t *xfer,
             }
             cm_result_free(&res);
         }
+    /* Propagate stream decode error recorded inside async_framer_cb before generic transport errors */
     } else if (req->stream && req->has_stream_err && !req->stream_stopped &&
                status != CM_ERR_CANCELLED) {
         if (req->stream_err.code == CM_OK) req->stream_err.code = status;
@@ -433,6 +550,7 @@ static void on_multi_done(cm_multi_xfer_t *xfer,
         }
     }
 
+    /* Deliver final callback while response objects remain valid, then release all temporary objects */
     finish_and_notify(req, status, chat_resp, emb_resp, rerank_resp,
                       status == CM_OK ? NULL : &err);
     if (chat_resp) cm_chat_response_destroy(chat_resp);
@@ -441,6 +559,15 @@ static void on_multi_done(cm_multi_xfer_t *xfer,
     cm_error_cleanup(&err);
 }
 
+/**
+ * @brief Deep-copy a caller-owned array of NUL-terminated C strings into @p dst.
+ *
+ * @param dst     Destination async request owning the copied pointer array and string nodes.
+ * @param src     Borrowed array of @p count C-string pointers (elements may be NULL).
+ * @param count   Number of elements in @p src.
+ * @param out_arr Output pointer assigned to the cloned @c const char * array.
+ * @return true on success, or false on allocation failure.
+ */
 static bool clone_cstr_array(cm_request_t *dst, const char *const *src, size_t count,
                              const char *const **out_arr) {
     const cm_allocator_t *a = dst->allocator;
@@ -460,6 +587,32 @@ static bool clone_cstr_array(cm_request_t *dst, const char *const *src, size_t c
     return true;
 }
 
+/**
+ * @brief Common submission path for async chat, streaming chat, embedding, and rerank requests.
+ *
+ * Validates client state and capabilities, obtains the active multi-engine (either an
+ * external loop bridge or the lazily created built-in @c curl_multi_poll engine), deep-copies
+ * the request, initializes optional streaming state, encodes credentials transiently, and
+ * submits the transfer to the multi-engine.
+ *
+ * @param client        Started client instance.
+ * @param op_type       Operation type discriminator.
+ * @param model_id      SDK model identifier.
+ * @param caps          Required model capability bits.
+ * @param chat_req      Chat request (when @p op_type is @c CM_OP_CHAT).
+ * @param emb_req       Embedding request (when @p op_type is @c CM_OP_EMBEDDING).
+ * @param rerank_req    Rerank request (when @p op_type is @c CM_OP_RERANK).
+ * @param stream        True to enable streaming framing and @p stream_cb dispatch.
+ * @param stream_cb     Streaming event callback (required when @p stream is true).
+ * @param chat_done_cb  Completion callback for chat requests.
+ * @param emb_done_cb   Completion callback for embedding requests.
+ * @param rerank_done_cb Completion callback for rerank requests.
+ * @param userdata      Caller context passed to stream and completion callbacks.
+ * @param out_request   Optional output request handle; when non-NULL, ref_count starts at 2
+ *                      and caller must eventually call @c cm_request_destroy().
+ * @param error         Optional error output populated on validation or submission failure.
+ * @return CM_OK on successful submission, or an error status code.
+ */
 static cm_status_t submit_req_common(
     cm_client_t *client,
     cm_op_type_t op_type,
@@ -501,6 +654,7 @@ static cm_status_t submit_req_common(
         if (rc != CM_OK) return rc;
     }
 
+    /* Dispatch onto attached external loop engine, or lazily initialize the built-in poll engine */
     cm_multi_engine_t *eng = cm_client_get_or_create_poll_engine(client, error);
     if (!eng) {
         return error && error->code != CM_OK ? error->code : CM_ERR_NO_MEMORY;
@@ -529,6 +683,7 @@ static cm_status_t submit_req_common(
     req->max_attempts = req->retry_policy.max_attempts;
     req->start_ms = cm_monotonic_ms();
     pthread_mutex_init(&req->lock, NULL);
+    /* Start at ref_count=2 when returning a handle to caller (1 engine ref + 1 caller ref), else 1 */
     atomic_init(&req->ref_count, out_request ? 2 : 1);
     if (stream) cm_error_init(&req->stream_err, a);
 
@@ -612,6 +767,7 @@ static cm_status_t submit_req_common(
     return CM_OK;
 }
 
+/** @brief Submit an asynchronous non-streaming chat completion request. */
 cm_status_t cm_chat_async(
     cm_client_t *client,
     const cm_chat_request_t *request,
@@ -630,6 +786,7 @@ cm_status_t cm_chat_async(
                              callback, NULL, NULL, userdata, out_request, error);
 }
 
+/** @brief Submit an asynchronous streaming chat completion request. */
 cm_status_t cm_chat_stream_async(
     cm_client_t *client,
     const cm_chat_request_t *request,
@@ -649,6 +806,7 @@ cm_status_t cm_chat_stream_async(
                              done_callback, NULL, NULL, userdata, out_request, error);
 }
 
+/** @brief Submit an asynchronous embedding request. */
 cm_status_t cm_embeddings_async(
     cm_client_t *client,
     const cm_embedding_request_t *request,
@@ -670,6 +828,7 @@ cm_status_t cm_embeddings_async(
                              NULL, callback, NULL, userdata, out_request, error);
 }
 
+/** @brief Submit an asynchronous rerank request. */
 cm_status_t cm_rerank_async(
     cm_client_t *client,
     const cm_rerank_request_t *request,
@@ -692,12 +851,18 @@ cm_status_t cm_rerank_async(
                              NULL, NULL, callback, userdata, out_request, error);
 }
 
+/**
+ * @brief Cancel an in-flight asynchronous request from any thread (idempotent).
+ *
+ * Acquires @c request->lock to coordinate with @c finish_and_notify() so @c xfer is
+ * never accessed after completion frees it, then wakes the underlying event loop.
+ */
 cm_status_t cm_request_cancel(cm_request_t *request) {
     if (!request) return CM_ERR_INVALID_ARGUMENT;
     pthread_mutex_lock(&request->lock);
     if (request->completed || !request->engine || !request->xfer) {
         pthread_mutex_unlock(&request->lock);
-        return CM_OK; /* 已完成，幂等返回 */
+        return CM_OK; /* Already completed; return idempotently */
     }
     cm_multi_engine_t *eng = request->engine;
     cm_multi_xfer_t *xfer = request->xfer;
@@ -706,6 +871,11 @@ cm_status_t cm_request_cancel(cm_request_t *request) {
     return CM_OK;
 }
 
+/**
+ * @brief Release the caller's reference to an async request handle (thread-safe).
+ *
+ * Storage is freed immediately only if the engine has already finished and dropped its reference.
+ */
 void cm_request_destroy(cm_request_t *request) {
     request_release(request);
 }

@@ -1,15 +1,22 @@
+/**
+ * @file cm_client_cfg.c
+ * @brief Default initializers for client, endpoint, and model configuration structures.
+ */
+
 #include "cm_client.h"
 #include <string.h>
 
+/** @brief Initialize a @c cm_client_config_t with ABI size and library defaults. */
 void cm_client_config_init(cm_client_config_t *config) {
     if (config == NULL) return;
     memset(config, 0, sizeof(*config));
     config->struct_size = (uint32_t)sizeof(cm_client_config_t);
     config->max_idle_connections = 16;
-    /* allocator 保持零初始化，表示使用默认分配器 */
-    /* max_response_bytes 保持 0，表示使用默认上限 */
+    /* Keep allocator zero-initialized so cm_client_create() falls back to cm_default_allocator() */
+    /* Keep max_response_bytes as 0 to select the transport layer's default cap */
 }
 
+/** @brief Initialize a @c cm_endpoint_config_t with default timeouts and TLS verification enabled. */
 void cm_endpoint_config_init(cm_endpoint_config_t *config) {
     if (config == NULL) return;
     memset(config, 0, sizeof(*config));
@@ -19,9 +26,10 @@ void cm_endpoint_config_init(cm_endpoint_config_t *config) {
     config->request_timeout_ms = 120000;
     config->stream_idle_timeout_ms = 45000;
     config->verify_tls = true;
-    /* credential_provider 默认 NULL，表示未配置凭证回调 */
+    /* credential_provider defaults to NULL (no authentication header injected) */
 }
 
+/** @brief Initialize a @c cm_model_config_t with zeroed capability bitmaps and limits. */
 void cm_model_config_init(cm_model_config_t *config) {
     if (config == NULL) return;
     memset(config, 0, sizeof(*config));

@@ -1,31 +1,65 @@
+/**
+ * @file cm_provider_common.c
+ * @brief Shared protocol adapter utilities: allocator bridging, string/URL
+ *        helpers, yyjson helpers, Base64 encoding, header scrubbing, and
+ *        error/metadata builders.
+ */
+
 #include "cm_provider_common.h"
 #include "cm_error_internal.h"
 #include "cm_transport.h"
 #include <string.h>
 #include <ctype.h>
 
+/** @brief Return @p a if all three allocator callbacks are present, else the default allocator. */
 const cm_allocator_t *cm_resolve_allocator(const cm_allocator_t *a) {
     return (a != NULL && a->malloc_fn != NULL &&
             a->realloc_fn != NULL && a->free_fn != NULL)
         ? a : cm_default_allocator();
 }
 
+/**
+ * @brief yyjson @c malloc callback forwarding to @c cm_allocator_t.
+ *
+ * Clamps 0-byte requests to 1 byte so custom allocators that return NULL on
+ * zero size do not trigger spurious OOM failures in yyjson.
+ *
+ * @param ctx  Pointer to a resolved @c cm_allocator_t.
+ * @param size Requested allocation size in bytes.
+ * @return Allocated pointer or NULL on OOM.
+ */
 static void *yy_alc_malloc(void *ctx, size_t size) {
     const cm_allocator_t *a = (const cm_allocator_t *)ctx;
     return a->malloc_fn(a->ctx, size ? size : 1);
 }
 
+/**
+ * @brief yyjson @c realloc callback forwarding to @c cm_allocator_t.
+ *
+ * @param ctx      Pointer to a resolved @c cm_allocator_t.
+ * @param ptr      Existing allocation pointer (may be NULL).
+ * @param old_size Previous allocation size (unused by @c cm_realloc_fn).
+ * @param size     New requested size in bytes.
+ * @return Reallocated pointer or NULL on OOM.
+ */
 static void *yy_alc_realloc(void *ctx, void *ptr, size_t old_size, size_t size) {
     (void)old_size;
     const cm_allocator_t *a = (const cm_allocator_t *)ctx;
     return a->realloc_fn(a->ctx, ptr, size ? size : 1);
 }
 
+/**
+ * @brief yyjson @c free callback forwarding to @c cm_allocator_t.
+ *
+ * @param ctx Pointer to a resolved @c cm_allocator_t.
+ * @param ptr Allocation pointer to release (safe to pass NULL).
+ */
 static void yy_alc_free(void *ctx, void *ptr) {
     const cm_allocator_t *a = (const cm_allocator_t *)ctx;
     if (ptr != NULL) a->free_fn(a->ctx, ptr);
 }
 
+/** @brief Construct a @c yyjson_alc backed by @p a (or the default allocator). */
 yyjson_alc cm_yyjson_alc_from(const cm_allocator_t *a) {
     const cm_allocator_t *al = cm_resolve_allocator(a);
     return (yyjson_alc){
@@ -36,6 +70,7 @@ yyjson_alc cm_yyjson_alc_from(const cm_allocator_t *a) {
     };
 }
 
+/** @brief Allocate and copy @p n bytes from @p s into a NUL-terminated buffer. */
 char *cm_str_dup_n(const cm_allocator_t *a, const char *s, size_t n) {
     const cm_allocator_t *al = cm_resolve_allocator(a);
     char *out = al->malloc_fn(al->ctx, n + 1);
@@ -45,6 +80,7 @@ char *cm_str_dup_n(const cm_allocator_t *a, const char *s, size_t n) {
     return out;
 }
 
+/** @brief Concatenate two length-delimited byte slices into a NUL-terminated buffer. */
 char *cm_str_cat_n(const cm_allocator_t *a,
                    const char *s1, size_t l1,
                    const char *s2, size_t l2) {
@@ -57,6 +93,7 @@ char *cm_str_cat_n(const cm_allocator_t *a,
     return out;
 }
 
+/** @brief Append @p add_len bytes to a heap buffer via @c realloc_fn. */
 bool cm_str_append_n(const cm_allocator_t *a, char **buf, size_t *len,
                      const char *add, size_t add_len) {
     if (add == NULL || add_len == 0) return true;
@@ -71,6 +108,7 @@ bool cm_str_append_n(const cm_allocator_t *a, char **buf, size_t *len,
     return true;
 }
 
+/** @brief Join @p base URL and @p path while deduplicating boundary slashes. */
 char *cm_url_join(const cm_allocator_t *a, cm_str_view_t base, const char *path) {
     size_t blen = base.data ? base.len : 0;
     while (blen > 0 && base.data[blen - 1] == '/') {
@@ -93,6 +131,7 @@ char *cm_url_join(const cm_allocator_t *a, cm_str_view_t base, const char *path)
     return out;
 }
 
+/** @brief Add a non-NUL-terminated string view property to a mutable JSON object. */
 bool cm_yy_add_view(yyjson_mut_doc *doc, yyjson_mut_val *obj,
                     const char *key, cm_str_view_t v) {
     if (v.data == NULL) return true;
@@ -101,6 +140,7 @@ bool cm_yy_add_view(yyjson_mut_doc *doc, yyjson_mut_val *obj,
     return yyjson_mut_obj_add(obj, yyjson_mut_str(doc, key), val);
 }
 
+/** @brief Append a non-NUL-terminated string view element to a mutable JSON array. */
 bool cm_yy_arr_add_view(yyjson_mut_doc *doc, yyjson_mut_val *arr, cm_str_view_t v) {
     if (v.data == NULL) return true;
     yyjson_mut_val *val = yyjson_mut_strncpy(doc, v.data, v.len);
@@ -108,11 +148,19 @@ bool cm_yy_arr_add_view(yyjson_mut_doc *doc, yyjson_mut_val *arr, cm_str_view_t 
     return yyjson_mut_arr_add_val(arr, val);
 }
 
+/** @brief Parse a length-bounded JSON view using the supplied @c yyjson_alc. */
 yyjson_doc *cm_yy_read_view(cm_str_view_t v, const yyjson_alc *alc) {
     if (v.data == NULL || v.len == 0) return NULL;
     return yyjson_read_opts((char *)(uintptr_t)v.data, v.len, 0, alc, NULL);
 }
 
+/**
+ * @brief Copy key/value pairs from @p src into @p dst without overwriting existing keys.
+ *
+ * @param doc Mutable document owning @p dst.
+ * @param dst Destination mutable JSON object.
+ * @param src Source immutable JSON object.
+ */
 static void merge_obj_keys(yyjson_mut_doc *doc, yyjson_mut_val *dst, yyjson_val *src) {
     if (!yyjson_is_obj(src)) return;
     yyjson_obj_iter it;
@@ -124,7 +172,7 @@ static void merge_obj_keys(yyjson_mut_doc *doc, yyjson_mut_val *dst, yyjson_val 
         size_t klen = yyjson_get_len(k);
         if (kstr == NULL || klen == 0) continue;
         yyjson_mut_val *existing = yyjson_mut_obj_getn(dst, kstr, klen);
-        if (existing != NULL) continue; /* 不覆盖已编码的核心请求字段 */
+        if (existing != NULL) continue; /* Never overwrite explicitly encoded core request fields. */
         yyjson_mut_val *kcopy = yyjson_mut_strncpy(doc, kstr, klen);
         yyjson_mut_val *vcopy = yyjson_val_mut_copy(doc, v);
         if (kcopy && vcopy) {
@@ -133,6 +181,7 @@ static void merge_obj_keys(yyjson_mut_doc *doc, yyjson_mut_val *dst, yyjson_val 
     }
 }
 
+/** @brief Parse @p options_json and merge keys under @p ns_key into @p target without overwriting. */
 void cm_yy_merge_provider_options(yyjson_mut_doc *doc,
                                   yyjson_mut_val *target,
                                   cm_str_view_t options_json,
@@ -155,6 +204,7 @@ void cm_yy_merge_provider_options(yyjson_mut_doc *doc,
     yyjson_doc_free(odoc);
 }
 
+/** @brief Encode @p len bytes of binary @p data into a standard Base64 string. */
 char *cm_base64_encode(const cm_allocator_t *a, const void *data, size_t len, size_t *out_len) {
     static const char tbl[] =
         "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -179,6 +229,12 @@ char *cm_base64_encode(const cm_allocator_t *a, const void *data, size_t len, si
     return out;
 }
 
+/**
+ * @brief Check whether a serialized HTTP header line carries a secret credential.
+ *
+ * @param h NUL-terminated "Name: Value" header line.
+ * @return True if @p h starts with @c authorization:, @c x-api-key:, or @c x-goog-api-key:.
+ */
 static bool is_sensitive_header(const char *h) {
     if (h == NULL) return false;
     static const char *const prefixes[] = {
@@ -198,6 +254,7 @@ static bool is_sensitive_header(const char *h) {
     return false;
 }
 
+/** @brief Scrub auth headers via @c memset_explicit and release all memory in @p req. */
 void cm_http_request_free_common(cm_http_request_t *req) {
     if (req == NULL) return;
     const cm_allocator_t *a = cm_resolve_allocator(req->allocator);
@@ -210,9 +267,9 @@ void cm_http_request_free_common(cm_http_request_t *req) {
         req->body = NULL;
     }
     if (req->headers) {
-        /* headers[0] 若为静态字面量 "Content-Type: application/json" 时，
-         * 为统一契约，各适配器均用分配器分配或仅在 index >= 1 释放；
-         * 约定：凡通过 cm_http_request_free_common 释放的 headers 全部由分配器分配 */
+        /* Contract: every entry in req->headers freed here must be heap-allocated
+         * via req->allocator (never a static string literal) so scrubbing and free
+         * are uniform across all headers. */
         for (size_t i = 0; i < req->header_count; i++) {
             if (req->headers[i] != NULL) {
                 if (is_sensitive_header(req->headers[i])) {
@@ -229,6 +286,7 @@ void cm_http_request_free_common(cm_http_request_t *req) {
     req->body_len = 0;
 }
 
+/** @brief Case-insensitively find a header value in @p http->headers. */
 const char *cm_http_find_header(const cm_http_response_t *http,
                                 const char *name, size_t *out_len) {
     if (http == NULL || http->headers == NULL || name == NULL) return NULL;
@@ -254,6 +312,7 @@ const char *cm_http_find_header(const cm_http_response_t *http,
     return NULL;
 }
 
+/** @brief Populate standard error fields on @p error from an HTTP error response. */
 void cm_populate_error_common(cm_error_t *error,
                               const cm_http_response_t *http,
                               cm_status_t code,
@@ -287,6 +346,7 @@ void cm_populate_error_common(cm_error_t *error,
     }
 }
 
+/** @brief Map @c cm_role_t to its lowercase wire role name. */
 const char *cm_role_name(cm_role_t role) {
     switch (role) {
         case CM_ROLE_SYSTEM: return "system";
@@ -298,6 +358,7 @@ const char *cm_role_name(cm_role_t role) {
     return "user";
 }
 
+/** @brief Copy a JSON numeric array into a contiguous @c double row. */
 bool cm_yy_copy_f64_row(yyjson_val *arr, double *dst, size_t dim) {
     if (!arr || !yyjson_is_arr(arr) || yyjson_arr_size(arr) != dim || !dst) {
         return false;
@@ -309,6 +370,7 @@ bool cm_yy_copy_f64_row(yyjson_val *arr, double *dst, size_t dim) {
     return true;
 }
 
+/** @brief Concatenate all @c CM_PART_TEXT and @c CM_PART_JSON parts of @p m in two passes. */
 char *cm_msg_concat_text(const cm_allocator_t *a, const cm_message_t *m, size_t *out_len) {
     const cm_allocator_t *al = cm_resolve_allocator(a);
     size_t total = 0;
@@ -339,6 +401,7 @@ char *cm_msg_concat_text(const cm_allocator_t *a, const cm_message_t *m, size_t 
     return buf;
 }
 
+/** @brief Encode binary media bytes as a Base64 `data:<mime>;base64,<data>` URI. */
 char *cm_build_media_data_uri(const cm_allocator_t *a,
                               const cm_media_data_part_t *md,
                               cm_str_view_t fallback_mime,
@@ -368,11 +431,13 @@ char *cm_build_media_data_uri(const cm_allocator_t *a,
     return uri;
 }
 
+/** @brief Convenience wrapper building an image @c data: URI with @c image/png fallback. */
 char *cm_build_image_data_uri(const cm_allocator_t *a,
                               const cm_media_data_part_t *md, size_t *out_len) {
     return cm_build_media_data_uri(a, md, CM_STR_LIT("image/png"), out_len);
 }
 
+/** @brief Map an audio MIME type to OpenAI @c input_audio.format ("mp3" or "wav"). */
 const char *cm_audio_format_from_mime(cm_str_view_t mime) {
     if (mime.data != NULL && mime.len > 0) {
         for (size_t i = 0; i + 3 <= mime.len; i++) {
@@ -383,6 +448,7 @@ const char *cm_audio_format_from_mime(cm_str_view_t mime) {
     return "wav";
 }
 
+/** @brief Parse @p response_format_json and extract a mutable JSON Schema subtree. */
 yyjson_mut_val *cm_extract_json_schema(cm_str_view_t response_format_json,
                                        yyjson_mut_doc *dst_doc,
                                        const yyjson_alc *alc,
@@ -417,6 +483,7 @@ yyjson_mut_val *cm_extract_json_schema(cm_str_view_t response_format_json,
     return schema;
 }
 
+/** @brief Serialize whitelisted response fields from @p root into @p out's string pool. */
 cm_str_view_t cm_result_build_metadata_json(cm_result_t *out,
                                             yyjson_val *root,
                                             const char *const *keys,

@@ -1,6 +1,13 @@
+/**
+ * @file cm_transport.c
+ * @brief Synchronous HTTP/TLS transport implementation over pooled libcurl handles.
+ */
+
 /*
- * Transport 层：仅负责 HTTP/TLS/连接池/超时/取消，不理解模型语义。
- * 认证 Header 已由 Adapter 注入 cm_http_request_t，Transport 不解析密钥。
+ * Transport layer: handles only HTTP, TLS, connection pooling, timeouts, and
+ * cancellation without interpreting model semantics. Authentication headers are
+ * already injected into cm_http_request_t by the adapter; transport never
+ * parses API keys.
  */
 #include "cm_transport.h"
 #include "cm_curl_pool.h"
@@ -17,35 +24,45 @@
 #define CM_STREAM_ERR_BODY_MAX  (64u * 1024u)
 
 /* ========================================================================
- * 每请求上下文
+ * Per-request transfer context
  * ======================================================================== */
 
+/**
+ * @brief Mutable per-transfer state passed as userdata to libcurl callbacks.
+ */
 typedef struct {
-    CURL *handle;
-    char *buf;
-    size_t len;
-    size_t cap;
-    size_t max_bytes;
-    cm_cancel_token_t *cancel;
-    bool aborted;
-    bool aborted_by_size; /* 超限/OOM 中止（区别于取消） */
-    cm_status_t stream_err_status; /* stream framer/adapter 回调返回非 CM_OK 时记录 */
-    /* 流式 */
-    cm_stream_framer_t *framer;
-    cm_sse_callback_fn sse_cb;
-    void *sse_userdata;
-    size_t total_fed;
-    bool stream_checked_http;
-    bool stream_is_error_body;
-    /* 响应 header 捕获（HEADERFUNCTION 回调追加） */
-    char **resp_hdrs;
-    size_t resp_hdr_count;
-    size_t resp_hdr_cap;
-    char *ca_path_dup;   /* 复制的字符串，perform 期间有效，结束后释放 */
-    char *proxy_dup;
-    const cm_allocator_t *allocator;
+    CURL *handle;                   /**< Borrowed libcurl easy handle for status inspection. */
+    char *buf;                      /**< Dynamically grown response/error body buffer. */
+    size_t len;                     /**< Current byte length stored in buf (excluding NUL). */
+    size_t cap;                     /**< Current allocated capacity of buf. */
+    size_t max_bytes;               /**< Maximum permitted buffer size (or total stream bytes). */
+    cm_cancel_token_t *cancel;      /**< Optional cancellation token polled during callbacks. */
+    bool aborted;                   /**< True if a callback intentionally aborted the transfer. */
+    bool aborted_by_size;           /**< True if aborted due to size cap or OOM (vs cancellation). */
+    cm_status_t stream_err_status;  /**< Non-CM_OK status returned by stream framer/SSE callback. */
+    /* Streaming state */
+    cm_stream_framer_t *framer;     /**< Stream framer receiving SSE payload chunks. */
+    cm_sse_callback_fn sse_cb;      /**< User/adapter SSE event callback. */
+    void *sse_userdata;             /**< Opaque userdata passed through to sse_cb. */
+    size_t total_fed;               /**< Cumulative bytes fed into the stream framer. */
+    bool stream_checked_http;       /**< True after inspecting HTTP status on the first body chunk. */
+    bool stream_is_error_body;      /**< True when HTTP >= 400 switches stream to error-body mode. */
+    /* Response header capture (populated by CURLOPT_HEADERFUNCTION) */
+    char **resp_hdrs;               /**< Array of NUL-terminated response header lines. */
+    size_t resp_hdr_count;          /**< Number of captured header lines. */
+    size_t resp_hdr_cap;            /**< Allocated slot capacity of resp_hdrs. */
+    char *ca_path_dup;              /**< NUL-terminated CA bundle path kept alive during perform. */
+    char *proxy_dup;                /**< NUL-terminated proxy URL kept alive during perform. */
+    const cm_allocator_t *allocator; /**< Allocator used for all context-owned buffers. */
 } xfer_ctx_t;
 
+/**
+ * @brief Free all captured response header strings and reset header count to zero.
+ *
+ * Keeps the resp_hdrs pointer array allocated for reuse across HTTP redirects.
+ *
+ * @param c Transfer context.
+ */
 static void xfer_clear_headers(xfer_ctx_t *c) {
     if (c->resp_hdrs == NULL) return;
     for (size_t i = 0; i < c->resp_hdr_count; i++) {
@@ -54,7 +71,17 @@ static void xfer_clear_headers(xfer_ctx_t *c) {
     c->resp_hdr_count = 0;
 }
 
-/* 追加一条响应 header 行到 ctx->resp_hdrs（OOM 时静默放弃，header 为 best-effort） */
+/**
+ * @brief Append a single response header line to c->resp_hdrs.
+ *
+ * Response header capture is best-effort: on OOM this returns false silently
+ * without aborting the HTTP transfer.
+ *
+ * @param c    Transfer context.
+ * @param line Header line bytes (not required to be NUL-terminated).
+ * @param len  Byte length of @p line (excluding trailing CR/LF).
+ * @return true if appended successfully, false on allocation failure.
+ */
 static bool xfer_append_header(xfer_ctx_t *c, const char *line, size_t len) {
     if (c->resp_hdr_count == c->resp_hdr_cap) {
         size_t cap = c->resp_hdr_cap ? c->resp_hdr_cap * 2 : 8;
@@ -72,8 +99,19 @@ static bool xfer_append_header(xfer_ctx_t *c, const char *line, size_t len) {
     return true;
 }
 
-/* libcurl HEADERFUNCTION：每次回调恰好交付一行 header，size * nmemb 为该行字节数
- * （不保证 NUL 结尾）。遇到新的 "HTTP/" 状态行说明进入重定向后的新响应，清空旧头。 */
+/**
+ * @brief libcurl CURLOPT_HEADERFUNCTION callback capturing final response headers.
+ *
+ * libcurl delivers exactly one header line per invocation (not NUL-terminated).
+ * Seeing a new "HTTP/" status line indicates a fresh response after a redirect,
+ * so previously accumulated headers are discarded.
+ *
+ * @param buffer Header line bytes.
+ * @param size   Element size (always 1).
+ * @param nmemb  Number of bytes in @p buffer.
+ * @param ud     Pointer to xfer_ctx_t.
+ * @return Total bytes consumed (@p size * @p nmemb) to continue the transfer.
+ */
 static size_t header_cb(const char *buffer, size_t size, size_t nmemb, void *ud) {
     xfer_ctx_t *c = (xfer_ctx_t *)ud;
     size_t total = size * nmemb;
@@ -82,6 +120,7 @@ static size_t header_cb(const char *buffer, size_t size, size_t nmemb, void *ud)
         len--;
     }
     if (len >= 5 && memcmp(buffer, "HTTP/", 5) == 0) {
+        /* Redirect or interim response: clear prior headers so only final hop remains. */
         xfer_clear_headers(c);
         return total;
     }
@@ -91,6 +130,13 @@ static size_t header_cb(const char *buffer, size_t size, size_t nmemb, void *ud)
     return total;
 }
 
+/**
+ * @brief Grow c->buf exponentially to hold at least @p need bytes, within c->max_bytes.
+ *
+ * @param c    Transfer context.
+ * @param need Minimum required buffer capacity in bytes.
+ * @return true if capacity is sufficient, false (setting aborted_by_size) on cap/OOM.
+ */
 static bool xfer_grow(xfer_ctx_t *c, size_t need) {
     if (need <= c->cap) return true;
     if (need > c->max_bytes) { c->aborted_by_size = true; return false; }
@@ -109,13 +155,24 @@ static bool xfer_grow(xfer_ctx_t *c, size_t need) {
     return true;
 }
 
-/* 普通响应 write callback：追加到缓冲，超限则中止 */
+/**
+ * @brief libcurl CURLOPT_WRITEFUNCTION callback for non-streaming responses.
+ *
+ * Appends received bytes into c->buf, aborting if cancelled or if the body
+ * would exceed max_bytes.
+ *
+ * @param ptr   Incoming response data chunk.
+ * @param size  Element size.
+ * @param nmemb Number of elements.
+ * @param ud    Pointer to xfer_ctx_t.
+ * @return Bytes processed, or 0 to abort the transfer.
+ */
 static size_t write_cb(char *ptr, size_t size, size_t nmemb, void *ud) {
     xfer_ctx_t *c = (xfer_ctx_t *)ud;
     size_t total = size * nmemb;
     if (c->cancel && cm_cancel_token_is_cancelled(c->cancel)) {
         c->aborted = true;
-        return 0; /* 中止传输 */
+        return 0; /* Abort transfer */
     }
     if (!xfer_grow(c, c->len + total + 1)) {
         c->aborted = true;
@@ -127,7 +184,20 @@ static size_t write_cb(char *ptr, size_t size, size_t nmemb, void *ud) {
     return total;
 }
 
-/* 流式 write callback：若 HTTP >= 400 则转入受限错误体缓冲，否则喂入 Stream Framer */
+/**
+ * @brief libcurl CURLOPT_WRITEFUNCTION callback for streaming SSE responses.
+ *
+ * On the first body chunk, inspects CURLINFO_RESPONSE_CODE:
+ * - HTTP >= 400: switches to error-body mode (capped at 64 KiB) so callers can
+ *   inspect provider error JSON rather than feeding it into the SSE framer.
+ * - HTTP < 400: enforces max_total_bytes and feeds chunks into cm_stream_framer_feed().
+ *
+ * @param ptr   Incoming response data chunk.
+ * @param size  Element size.
+ * @param nmemb Number of elements.
+ * @param ud    Pointer to xfer_ctx_t.
+ * @return Bytes processed, or 0 to abort on cancellation, size cap, or framer error.
+ */
 static size_t write_stream_cb(char *ptr, size_t size, size_t nmemb, void *ud) {
     xfer_ctx_t *c = (xfer_ctx_t *)ud;
     size_t total = size * nmemb;
@@ -143,6 +213,7 @@ static size_t write_stream_cb(char *ptr, size_t size, size_t nmemb, void *ud) {
             curl_easy_getinfo(c->handle, CURLINFO_RESPONSE_CODE, &code);
         }
         if (code >= 400) {
+            /* Switch from SSE streaming to bounded error-body capture. */
             c->stream_is_error_body = true;
             c->max_bytes = CM_STREAM_ERR_BODY_MAX;
         }
@@ -150,7 +221,7 @@ static size_t write_stream_cb(char *ptr, size_t size, size_t nmemb, void *ud) {
 
     if (c->stream_is_error_body) {
         if (c->len + total + 1 > c->max_bytes) {
-            /* 错误体超过上限则截断保留前 64KB，继续消费完网络数据以保持连接洁净 */
+            /* Truncate error body at 64 KiB, but keep returning total to drain the socket cleanly. */
             size_t avail = (c->len < c->max_bytes - 1) ? (c->max_bytes - 1 - c->len) : 0;
             if (avail > 0 && xfer_grow(c, c->len + avail + 1)) {
                 memcpy(c->buf + c->len, ptr, avail);
@@ -184,7 +255,16 @@ static size_t write_stream_cb(char *ptr, size_t size, size_t nmemb, void *ud) {
     return total;
 }
 
-/* 取消/进度钩子：取消令牌触发时返回非零中止传输 */
+/**
+ * @brief libcurl CURLOPT_XFERINFOFUNCTION callback for cancellation polling.
+ *
+ * @param ud      Pointer to xfer_ctx_t.
+ * @param dltotal Total bytes expected to download (unused).
+ * @param dlnow   Bytes downloaded so far (unused).
+ * @param ultotal Total bytes expected to upload (unused).
+ * @param ulnow   Bytes uploaded so far (unused).
+ * @return Non-zero (1) to abort transfer when cancelled, 0 otherwise.
+ */
 static int xferinfo_cb(void *ud, curl_off_t dltotal, curl_off_t dlnow,
                        curl_off_t ultotal, curl_off_t ulnow) {
     (void)dltotal; (void)dlnow; (void)ultotal; (void)ulnow;
@@ -197,7 +277,7 @@ static int xferinfo_cb(void *ud, curl_off_t dltotal, curl_off_t dlnow,
 }
 
 /* ========================================================================
- * 公共 option 设置与共享辅助
+ * Common option setup and shared helpers
  * ======================================================================== */
 
 void cm_transport_apply_endpoint_opts(CURL *h, const cm_endpoint_config_t *ep,
@@ -242,6 +322,14 @@ void cm_transport_apply_endpoint_opts(CURL *h, const cm_endpoint_config_t *ep,
     curl_easy_setopt(h, CURLOPT_MAXREDIRS, 5L);
 }
 
+/**
+ * @brief Apply endpoint timeouts, TLS/CA, proxy, and progress callback options.
+ *
+ * @param h      Target easy handle.
+ * @param ep     Endpoint configuration.
+ * @param c      Transfer context receiving duplicated CA/proxy strings and progress userdata.
+ * @param stream If true, uses idle timeout instead of total request timeout.
+ */
 static void apply_common_opts(CURL *h, const cm_endpoint_config_t *ep,
                               xfer_ctx_t *c, bool stream) {
     cm_transport_apply_endpoint_opts(h, ep, stream, c->allocator,
@@ -251,6 +339,13 @@ static void apply_common_opts(CURL *h, const cm_endpoint_config_t *ep,
     curl_easy_setopt(h, CURLOPT_NOPROGRESS, 0L);
 }
 
+/**
+ * @brief Configure URL, HTTP headers, HTTP method, and request payload on an easy handle.
+ *
+ * @param h       Target easy handle.
+ * @param req     HTTP request descriptor (URL, method, optional body).
+ * @param headers Prebuilt header slist to attach via CURLOPT_HTTPHEADER.
+ */
 static void setup_request_method_and_url(CURL *h, const cm_http_request_t *req,
                                          struct curl_slist *headers) {
     curl_easy_setopt(h, CURLOPT_URL, req->url);
@@ -268,17 +363,20 @@ static void setup_request_method_and_url(CURL *h, const cm_http_request_t *req,
     }
 }
 
+/** @brief yyjson malloc adapter delegating to cm_allocator_t. */
 static void *tr_yy_malloc(void *ctx, size_t size) {
     const cm_allocator_t *a = (const cm_allocator_t *)ctx;
     return a->malloc_fn(a->ctx, size ? size : 1);
 }
 
+/** @brief yyjson realloc adapter delegating to cm_allocator_t. */
 static void *tr_yy_realloc(void *ctx, void *ptr, size_t old_size, size_t size) {
     (void)old_size;
     const cm_allocator_t *a = (const cm_allocator_t *)ctx;
     return a->realloc_fn(a->ctx, ptr, size ? size : 1);
 }
 
+/** @brief yyjson free adapter delegating to cm_allocator_t. */
 static void tr_yy_free(void *ctx, void *ptr) {
     const cm_allocator_t *a = (const cm_allocator_t *)ctx;
     if (ptr != NULL) a->free_fn(a->ctx, ptr);
@@ -294,7 +392,7 @@ struct curl_slist *cm_transport_build_headers(const cm_http_request_t *req,
             }
         }
     }
-    /* endpoint 级附加 Header：{"key":"value",...} JSON */
+    /* Append endpoint-level extra headers parsed from JSON object {"key":"value",...}. */
     if (ep != NULL && ep->extra_headers_json.data != NULL &&
         ep->extra_headers_json.len > 0) {
         const cm_allocator_t *a = (req != NULL && req->allocator != NULL &&
@@ -351,17 +449,26 @@ struct curl_slist *cm_transport_build_headers(const cm_http_request_t *req,
     return list;
 }
 
+/**
+ * @brief Parse two ASCII digits from @p p into an integer [0..99], or -1 if non-digit.
+ */
 static int parse_2digits(const char *p) {
     if (!isdigit((unsigned char)p[0]) || !isdigit((unsigned char)p[1])) return -1;
     return (p[0] - '0') * 10 + (p[1] - '0');
 }
 
+/**
+ * @brief Parse four ASCII digits from @p p into an integer [0..9999], or -1 if non-digit.
+ */
 static int parse_4digits(const char *p) {
     int a = parse_2digits(p);
     int b = parse_2digits(p + 2);
     return (a >= 0 && b >= 0) ? (a * 100 + b) : -1;
 }
 
+/**
+ * @brief Parse a 3-letter case-insensitive English month abbreviation to [1..12], or -1.
+ */
 static int parse_http_month(const char *m) {
     static const char *const months[12] = {
         "Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"
@@ -376,7 +483,17 @@ static int parse_http_month(const char *m) {
     return -1;
 }
 
-/* Howard Hinnant civil-to-days: 1970-01-01 -> 0 (纯整数无 TZ/锁竞态) */
+/**
+ * @brief Convert civil UTC date (year, month, day) to days since 1970-01-01.
+ *
+ * Uses Howard Hinnant's pure-integer algorithm to avoid timezone environment
+ * mutations or non-thread-safe libc/TZ locks (such as tzset/mktime).
+ *
+ * @param y Full year (e.g., 2026).
+ * @param m Month [1..12].
+ * @param d Day of month [1..31].
+ * @return Signed day count relative to the Unix epoch.
+ */
 static int64_t days_from_civil(int y, int m, int d) {
     y -= (m <= 2);
     int era = (y >= 0 ? y : y - 399) / 400;
@@ -386,14 +503,22 @@ static int64_t days_from_civil(int y, int m, int d) {
     return (int64_t)era * 146097LL + (int64_t)doe - 719468LL;
 }
 
-/* 解析 IMF-fixdate: "Wed, 21 Oct 2015 07:28:00 GMT" -> 相对当前 UTC 的毫秒数 */
+/**
+ * @brief Parse an HTTP IMF-fixdate header value into a relative delay in milliseconds.
+ *
+ * Expects format "Wdy, DD Mon YYYY HH:MM:SS GMT". Past timestamps clamp to 0 ms,
+ * and future deltas clamp to 10 days (864,000 seconds) to prevent overflow.
+ *
+ * @param s NUL-terminated Retry-After header value starting at the weekday token.
+ * @return Delay in milliseconds (>= 0), or -1 if the format is invalid.
+ */
 static int64_t parse_http_date_delta_ms(const char *s) {
-    /* 跳过星期前缀 "Wdy, " */
+    /* Skip weekday prefix "Wdy, " */
     const char *comma = strchr(s, ',');
     if (!comma) return -1;
     const char *p = comma + 1;
     while (*p == ' ' || *p == '\t') p++;
-    /* "DD Mon YYYY HH:MM:SS GMT" 至少 24 字符 */
+    /* Minimum length check for "DD Mon YYYY HH:MM:SS" (20 chars before optional " GMT") */
     if (strlen(p) < 20) return -1;
     int day = parse_2digits(p);
     if (day < 1 || day > 31 || p[2] != ' ') return -1;
@@ -434,14 +559,16 @@ int64_t cm_transport_parse_retry_after_ms(const cm_http_response_t *resp) {
         const char *v = colon + 1;
         while (*v == ' ' || *v == '\t') v++;
         if (isdigit((unsigned char)*v)) {
+            /* Integer delay-seconds form */
             int64_t secs = 0;
             while (isdigit((unsigned char)*v)) {
                 secs = secs * 10 + (int64_t)(*v - '0');
                 v++;
-                if (secs > 864000) { secs = 864000; break; } /* 上限 10 天，防溢出 */
+                if (secs > 864000) { secs = 864000; break; } /* Cap at 10 days to prevent overflow */
             }
             return secs * 1000;
         }
+        /* IMF-fixdate timestamp form */
         int64_t delta_ms = parse_http_date_delta_ms(v);
         if (delta_ms >= 0) return delta_ms;
     }
@@ -466,7 +593,7 @@ cm_status_t cm_transport_map_curl_error(CURLcode rc, bool *sent) {
             return CM_ERR_CANCELLED;
         case CURLE_RECV_ERROR:
         case CURLE_SEND_ERROR:
-            return CM_ERR_NETWORK; /* 已发送但结果未知 */
+            return CM_ERR_NETWORK; /* Request may have been sent with unknown outcome */
         default:
             return CM_ERR_NETWORK;
     }
@@ -487,7 +614,7 @@ cm_status_t cm_status_from_http(long http_status) {
 }
 
 /* ========================================================================
- * 普通请求
+ * Synchronous (non-streaming) request
  * ======================================================================== */
 
 cm_status_t cm_transport_perform(
@@ -603,7 +730,7 @@ void cm_transport_result_free(cm_transport_result_t *r) {
 }
 
 /* ========================================================================
- * 流式请求
+ * Streaming request
  * ======================================================================== */
 
 cm_status_t cm_transport_perform_stream(
@@ -645,7 +772,7 @@ cm_status_t cm_transport_perform_stream(
     curl_easy_setopt(h, CURLOPT_WRITEDATA, &ctx);
     curl_easy_setopt(h, CURLOPT_HEADERFUNCTION, header_cb);
     curl_easy_setopt(h, CURLOPT_HEADERDATA, &ctx);
-    /* 流式不设总超时，使用空闲超时 */
+    /* Streaming uses idle low-speed timeout rather than a total request timeout. */
     apply_common_opts(h, endpoint, &ctx, true);
 
     CURLcode rc = curl_easy_perform(h);
@@ -689,12 +816,13 @@ cm_status_t cm_transport_perform_stream(
         }
     } else {
         status = CM_OK;
-        /* 流 EOF：冲刷 framer 中未闭合事件 */
+        /* Stream reached EOF cleanly: flush any buffered trailing SSE event in the framer. */
         cm_status_t frc = cm_stream_framer_flush(framer, sse_cb, sse_userdata);
         if (frc != CM_OK) status = frc;
     }
 
     if (out_err_resp != NULL && http_status >= 400) {
+        /* Transfer ownership of captured error body and headers to out_err_resp. */
         out_err_resp->allocator = fa;
         out_err_resp->http_status = http_status;
         out_err_resp->request_sent = sent;

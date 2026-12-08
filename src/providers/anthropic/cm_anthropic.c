@@ -1,7 +1,9 @@
-/*
- * Anthropic Messages 协议适配器
- * 端点：POST /v1/messages
- * 认证：x-api-key: <secret> + anthropic-version: 2023-06-01
+/**
+ * @file cm_anthropic.c
+ * @brief Anthropic Messages protocol adapter implementation.
+ *
+ * Endpoint: POST /v1/messages
+ * Authentication: @c x-api-key: `<secret>` + @c anthropic-version: 2023-06-01
  */
 #include "cm_anthropic.h"
 #include "cm_adapter.h"
@@ -12,41 +14,72 @@
 #include <string.h>
 #include <stdio.h>
 
+/* -------------------------------------------------------------------------- */
+/* Protocol Constants and Stream State                                        */
+/* -------------------------------------------------------------------------- */
+
+/** @brief Default Anthropic Messages endpoint path when base URL omits /v1. */
 #define CM_ANTHROPIC_PATH "/v1/messages"
+/** @brief Required Anthropic API version header value. */
 #define CM_ANTHROPIC_VERSION "2023-06-01"
+/** @brief Fallback max_tokens required by Anthropic when omitted by caller and model config. */
 #define CM_ANTHROPIC_DEFAULT_MAX_TOKENS 4096
+/** @brief Maximum number of concurrent content blocks tracked in an SSE stream. */
 #define CM_ANTHROPIC_MAX_BLOCKS 32
 
+/**
+ * @brief Content block type tracked per SSE content block index.
+ */
 typedef enum {
-    BLK_NONE = 0,
-    BLK_TEXT,
-    BLK_THINKING,
-    BLK_TOOL_USE
+    BLK_NONE = 0,     /**< Uninitialized or unrecognized content block. */
+    BLK_TEXT,         /**< Standard assistant text content block. */
+    BLK_THINKING,     /**< Thinking or redacted_thinking reasoning block. */
+    BLK_TOOL_USE      /**< Tool invocation block accumulating partial JSON arguments. */
 } ant_block_kind_t;
 
+/**
+ * @brief Per-stream decoder state for Anthropic Messages SSE responses.
+ */
 typedef struct {
-    const cm_allocator_t *allocator;
-    yyjson_alc alc;
-    char req_id[256];
-    size_t req_id_len;
-    cm_usage_t usage;
+    const cm_allocator_t *allocator; /**< Allocator used for stream buffers and strings. */
+    yyjson_alc alc;                  /**< yyjson allocator bridged from @p allocator. */
+    char req_id[256];                /**< Cached Anthropic message ID from message_start. */
+    size_t req_id_len;               /**< Byte length of @p req_id. */
+    cm_usage_t usage;                /**< Accumulated token usage across message_start/delta. */
 
+    /** @brief Per-index state for active or completed SSE content blocks. */
     struct {
-        ant_block_kind_t kind;
-        char *id;
-        char *name;
-        char *args;
-        size_t args_len;
+        ant_block_kind_t kind;       /**< Kind of this content block. */
+        char *id;                    /**< Tool call ID (for BLK_TOOL_USE). */
+        char *name;                  /**< Tool function name (for BLK_TOOL_USE). */
+        char *args;                  /**< Accumulated JSON arguments string (for BLK_TOOL_USE). */
+        size_t args_len;             /**< Byte length of @p args. */
     } blocks[CM_ANTHROPIC_MAX_BLOCKS];
-    size_t block_count;
+    size_t block_count;              /**< High-water mark of initialized slots in @p blocks. */
 } ant_stream_state_t;
 
+/* -------------------------------------------------------------------------- */
+/* Internal Helpers                                                           */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * @brief Extracts a length-delimited string view from a yyjson string node.
+ *
+ * @param n JSON value node (may be NULL or non-string).
+ * @return String view referencing @p n's internal buffer, or empty view if invalid.
+ */
 static cm_str_view_t yy_v(yyjson_val *n) {
     if (n == NULL) return (cm_str_view_t){0};
     const char *s = yyjson_get_str(n);
     return s ? (cm_str_view_t){ .data = s, .len = yyjson_get_len(n) } : (cm_str_view_t){0};
 }
 
+/**
+ * @brief Maps an Anthropic stop_reason string to the unified cm_finish_reason_t enum.
+ *
+ * @param s Anthropic stop_reason value (e.g., "end_turn", "max_tokens", "tool_use", "refusal").
+ * @return Mapped finish reason, defaulting to CM_FINISH_STOP.
+ */
 static cm_finish_reason_t map_ant_stop(const char *s) {
     if (s == NULL) return CM_FINISH_STOP;
     if (strcmp(s, "max_tokens") == 0) return CM_FINISH_LENGTH;
@@ -55,14 +88,31 @@ static cm_finish_reason_t map_ant_stop(const char *s) {
     return CM_FINISH_STOP;
 }
 
+/**
+ * @brief Constructs the Anthropic Messages endpoint URL without duplicating a trailing /v1 segment.
+ *
+ * @param a    Allocator for the resulting URL string.
+ * @param base Base URL configured for the provider.
+ * @return Newly allocated endpoint URL string, or NULL on allocation failure.
+ */
 static char *anthropic_build_url(const cm_allocator_t *a, cm_str_view_t base) {
     size_t blen = base.data ? base.len : 0;
     while (blen > 0 && base.data[blen - 1] == '/') blen--;
+    /* Avoid producing .../v1/v1/messages when the caller already supplied a /v1 base URL. */
     bool has_v1 = (blen >= 3 && memcmp(base.data + blen - 3, "/v1", 3) == 0);
     cm_str_view_t trimmed = { .data = base.data, .len = blen };
     return cm_url_join(a, trimmed, has_v1 ? "/messages" : CM_ANTHROPIC_PATH);
 }
 
+/**
+ * @brief Encodes an image or document content part into an Anthropic media block.
+ *
+ * @param doc Target mutable yyjson document.
+ * @param arr Target content block array to append to.
+ * @param p   Source content part (URL or inline binary data).
+ * @param a   Allocator used for temporary base64 encoding.
+ * @return true on success (or unsupported/empty part skipped), false on allocation failure.
+ */
 static bool encode_ant_media_block(yyjson_mut_doc *doc, yyjson_mut_val *arr,
                                    const cm_content_part_t *p,
                                    const cm_allocator_t *a) {
@@ -85,6 +135,7 @@ static bool encode_ant_media_block(yyjson_mut_doc *doc, yyjson_mut_val *arr,
         char *b64 = cm_base64_encode(a, p->as.media_data.bytes.data,
                                      p->as.media_data.bytes.len, &b64_len);
         if (b64 == NULL) return false;
+        /* Fall back to application/pdf for documents and image/png for images when MIME is omitted. */
         cm_str_view_t def_mime = is_doc ? CM_STR_LIT("application/pdf") : CM_STR_LIT("image/png");
         cm_str_view_t mime = (p->as.media_data.mime_type.data && p->as.media_data.mime_type.len > 0)
             ? p->as.media_data.mime_type : def_mime;
@@ -102,6 +153,16 @@ static bool encode_ant_media_block(yyjson_mut_doc *doc, yyjson_mut_val *arr,
     return true;
 }
 
+/**
+ * @brief Encodes content parts and assistant tool calls for a user or assistant message.
+ *
+ * @param doc  Target mutable yyjson document.
+ * @param carr Target "content" array of the encoded message object.
+ * @param msg  Source unified message.
+ * @param a    Allocator used for base64 encoding.
+ * @param alc  yyjson allocator for parsing tool call argument JSON.
+ * @return true on success, false on memory allocation failure.
+ */
 static bool encode_ant_user_or_asst_parts(
     yyjson_mut_doc *doc, yyjson_mut_val *carr,
     const cm_message_t *msg, const cm_allocator_t *a, const yyjson_alc *alc)
@@ -114,6 +175,10 @@ static bool encode_ant_user_or_asst_parts(
             cm_yy_add_view(doc, b, "text", p->as.text);
             yyjson_mut_arr_add_val(carr, b);
         } else if (p->type == CM_PART_THINKING) {
+            /*
+             * Preserve opaque redacted_thinking blocks (signature/data with empty text)
+             * separately from standard thinking blocks, keeping signatures intact for multi-turn verification.
+             */
             if (p->as.thinking.text.len == 0 && p->as.thinking.signature.data != NULL &&
                 p->as.thinking.signature.len > 0) {
                 yyjson_mut_val *b = yyjson_mut_obj(doc);
@@ -141,6 +206,7 @@ static bool encode_ant_user_or_asst_parts(
             yyjson_mut_obj_add_strcpy(doc, b, "type", "tool_use");
             cm_yy_add_view(doc, b, "id", tc->id);
             cm_yy_add_view(doc, b, "name", tc->name);
+            /* Anthropic expects parsed JSON object for "input"; fall back to {} if empty/invalid. */
             yyjson_doc *idoc = cm_yy_read_view(tc->arguments_json, alc);
             yyjson_mut_val *inp = idoc ? yyjson_val_mut_copy(doc, yyjson_doc_get_root(idoc)) : NULL;
             if (idoc) yyjson_doc_free(idoc);
@@ -152,6 +218,20 @@ static bool encode_ant_user_or_asst_parts(
     return true;
 }
 
+/* -------------------------------------------------------------------------- */
+/* Request Encoding                                                           */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * @brief Encodes a unified chat operation into an Anthropic Messages HTTP request.
+ *
+ * @param adapter_ctx Adapter context (unused).
+ * @param op          Operation descriptor containing chat request, model, and endpoints.
+ * @param cred        Resolved credential providing the API key for x-api-key header.
+ * @param out         Output HTTP request populated on success.
+ * @param error       Optional error object populated on failure.
+ * @return CM_OK on success, or an error status code.
+ */
 static cm_status_t ant_encode_request(
     void *adapter_ctx,
     const cm_operation_t *op,
@@ -194,6 +274,7 @@ static cm_status_t ant_encode_request(
         cm_yy_add_view(doc, root, "model", op->remote_model);
     }
 
+    /* Anthropic requires max_tokens on every /v1/messages request. */
     int64_t max_tokens = req->options.has_max_output_tokens
         ? req->options.max_output_tokens
         : (op->model_max_output_tokens > 0 ? op->model_max_output_tokens : CM_ANTHROPIC_DEFAULT_MAX_TOKENS);
@@ -205,6 +286,7 @@ static cm_status_t ant_encode_request(
 
     for (size_t i = 0; i < req->message_count; i++) {
         const cm_message_t *m = &req->messages[i];
+        /* Anthropic places system/developer prompts in a top-level "system" block array rather than in "messages". */
         if (m->role == CM_ROLE_SYSTEM || m->role == CM_ROLE_DEVELOPER) {
             for (size_t j = 0; j < m->part_count; j++) {
                 if (m->parts[j].type == CM_PART_TEXT && m->parts[j].as.text.data != NULL) {
@@ -218,7 +300,7 @@ static cm_status_t ant_encode_request(
         }
 
         if (m->role == CM_ROLE_TOOL) {
-            /* 官方 Messages API 要求同轮多个 tool_result 合并在同一个 user 消息中 */
+            /* The official Messages API requires multiple tool_result blocks from the same turn to be merged into a single user message. */
             yyjson_mut_val *mobj = yyjson_mut_obj(doc);
             yyjson_mut_obj_add_strcpy(doc, mobj, "role", "user");
             yyjson_mut_val *carr = yyjson_mut_arr(doc);
@@ -238,6 +320,7 @@ static cm_status_t ant_encode_request(
                     }
                 }
                 if (has_media) {
+                    /* Encode structured content array when tool results contain images or documents. */
                     yyjson_mut_val *tarr = yyjson_mut_arr(doc);
                     for (size_t j = 0; j < tm->part_count; j++) {
                         const cm_content_part_t *tp = &tm->parts[j];
@@ -272,7 +355,7 @@ static cm_status_t ant_encode_request(
                 yyjson_mut_arr_add_val(carr, tr);
                 i++;
             }
-            i--; /* 外层 for 会自增 */
+            i--; /* Outer for-loop will increment i past the last merged tool message. */
             yyjson_mut_obj_add_val(doc, mobj, "content", carr);
             yyjson_mut_arr_add_val(msgs, mobj);
             continue;
@@ -329,6 +412,7 @@ static cm_status_t ant_encode_request(
         }
         yyjson_mut_obj_add_val(doc, root, "tools", tarr);
 
+        /* Map unified tool_choice modes to Anthropic's auto / any / tool / none objects. */
         yyjson_mut_val *tc = yyjson_mut_obj(doc);
         switch (req->tool_choice.type) {
             case CM_TOOL_CHOICE_NONE:
@@ -349,6 +433,7 @@ static cm_status_t ant_encode_request(
         yyjson_mut_obj_add_val(doc, root, "tool_choice", tc);
     }
 
+    /* Structured output uses Anthropic's output_config.format.type = "json_schema". */
     bool is_json_mode = false;
     yyjson_mut_val *schema = cm_extract_json_schema(req->response_format_json, doc, &alc, &is_json_mode);
     if (schema != NULL) {
@@ -360,6 +445,7 @@ static cm_status_t ant_encode_request(
         yyjson_mut_obj_add_val(doc, root, "output_config", ocfg);
     }
 
+    /* Merge request-level and model-level Anthropic provider overrides (e.g., thinking budget). */
     cm_yy_merge_provider_options(doc, root, req->provider_options_json, "anthropic", &alc);
     cm_yy_merge_provider_options(doc, root, op->model_provider_options_json, "anthropic", &alc);
 
@@ -373,6 +459,7 @@ static cm_status_t ant_encode_request(
     }
     out->body_len = body_len;
 
+    /* Inject Content-Type, anthropic-version, and optional x-api-key authentication header. */
     bool has_key = (cred != NULL && cred->raw_secret != NULL && cred->raw_secret_len > 0);
     size_t hcount = has_key ? 3 : 2;
     out->headers = (char **)a->malloc_fn(a->ctx, sizeof(char *) * hcount);
@@ -400,11 +487,29 @@ static cm_status_t ant_encode_request(
     return CM_OK;
 }
 
+/**
+ * @brief Releases an HTTP request previously encoded by ant_encode_request().
+ *
+ * @param adapter_ctx Adapter context (unused).
+ * @param req         HTTP request to free and scrub.
+ */
 static void ant_free_http_request(void *adapter_ctx, cm_http_request_t *req) {
     (void)adapter_ctx;
     cm_http_request_free_common(req);
 }
 
+/* -------------------------------------------------------------------------- */
+/* Error and Response Decoding                                                */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * @brief Decodes an Anthropic HTTP error body into a unified cm_error_t.
+ *
+ * @param adapter_ctx Adapter context (unused).
+ * @param http        HTTP response containing status code and optional JSON error body.
+ * @param error       Output error struct to populate.
+ * @return Mapped cm_status_t derived from the HTTP status code.
+ */
 static cm_status_t ant_decode_error(
     void *adapter_ctx,
     const cm_http_response_t *http,
@@ -436,6 +541,16 @@ static cm_status_t ant_decode_error(
     return status;
 }
 
+/**
+ * @brief Decodes a non-streaming Anthropic Messages JSON response into cm_result_t.
+ *
+ * @param adapter_ctx Adapter context (unused).
+ * @param http        HTTP response returned by the transport layer.
+ * @param out         Output unified result structure.
+ * @param allocator   Allocator for result strings and tool call arrays.
+ * @param error       Optional error object populated on protocol or provider failure.
+ * @return CM_OK on success, or CM_ERR_PROTOCOL / CM_ERR_PROVIDER on failure.
+ */
 static cm_status_t ant_decode_response(
     void *adapter_ctx,
     const cm_http_response_t *http,
@@ -468,6 +583,7 @@ static cm_status_t ant_decode_response(
         return CM_ERR_PROTOCOL;
     }
 
+    /* Anthropic may return an error envelope with HTTP 200; dispatch to error decoder. */
     cm_str_view_t rtype = yy_v(yyjson_obj_get(root, "type"));
     if (rtype.data && rtype.len == 5 && memcmp(rtype.data, "error", 5) == 0) {
         yyjson_doc_free(doc);
@@ -518,6 +634,7 @@ static cm_status_t ant_decode_response(
                 cm_str_view_t tv = yy_v(yyjson_obj_get(blk, "text"));
                 cm_str_append_n(out->allocator, &out->text_buf, &text_len, tv.data, tv.len);
             } else if (strcmp(bt, "thinking") == 0) {
+                /* Accumulate thinking text and preserve the verification signature if present. */
                 cm_str_view_t th = yy_v(yyjson_obj_get(blk, "thinking"));
                 cm_str_view_t sig = yy_v(yyjson_obj_get(blk, "signature"));
                 cm_str_append_n(out->allocator, &think_buf, &think_len, th.data, th.len);
@@ -525,6 +642,7 @@ static cm_status_t ant_decode_response(
                     out->thinking_signature = cm_result_store_str(out, sig.data, sig.len);
                 }
             } else if (strcmp(bt, "redacted_thinking") == 0) {
+                /* Store opaque redacted_thinking payload in thinking_signature for round-tripping. */
                 cm_str_view_t rdata = yy_v(yyjson_obj_get(blk, "data"));
                 if (rdata.data && rdata.len > 0 && out->thinking_signature.data == NULL) {
                     out->thinking_signature = cm_result_store_str(out, rdata.data, rdata.len);
@@ -576,6 +694,19 @@ static cm_status_t ant_decode_response(
     return CM_OK;
 }
 
+/* -------------------------------------------------------------------------- */
+/* SSE Streaming State and Event Decoding                                     */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * @brief Allocates and initializes per-stream state for Anthropic SSE decoding.
+ *
+ * @param adapter_ctx      Adapter context (unused).
+ * @param allocator        Allocator for stream state and dynamic block buffers.
+ * @param out_stream_state Output pointer receiving the allocated state handle.
+ * @param error            Optional error object populated on allocation failure.
+ * @return CM_OK on success, or CM_ERR_NO_MEMORY on allocation failure.
+ */
 static cm_status_t ant_stream_state_create(
     void *adapter_ctx, const cm_allocator_t *allocator,
     void **out_stream_state, cm_error_t *error)
@@ -594,6 +725,12 @@ static cm_status_t ant_stream_state_create(
     return CM_OK;
 }
 
+/**
+ * @brief Frees all per-block buffers and destroys an Anthropic stream state handle.
+ *
+ * @param adapter_ctx  Adapter context (unused).
+ * @param stream_state Stream state handle created by ant_stream_state_create().
+ */
 static void ant_stream_state_destroy(void *adapter_ctx, void *stream_state) {
     (void)adapter_ctx;
     ant_stream_state_t *st = (ant_stream_state_t *)stream_state;
@@ -607,6 +744,17 @@ static void ant_stream_state_destroy(void *adapter_ctx, void *stream_state) {
     a->free_fn(a->ctx, st);
 }
 
+/**
+ * @brief Decodes a single Anthropic SSE event frame and emits unified stream events.
+ *
+ * @param adapter_ctx  Adapter context (unused).
+ * @param stream_state Stream state created by ant_stream_state_create().
+ * @param sse          Parsed SSE frame containing optional event name and JSON data.
+ * @param emit         Callback invoked for each decoded unified stream event.
+ * @param emit_ctx     Caller context forwarded to @p emit.
+ * @param error        Optional error object populated on parse or mid-stream provider errors.
+ * @return CM_OK on success, CM_ERR_CANCELLED if @p emit stops the stream, or an error code.
+ */
 static cm_status_t ant_decode_stream_event(
     void *adapter_ctx, void *stream_state, const cm_sse_event_t *sse,
     cm_event_emit_fn emit, void *emit_ctx, cm_error_t *error)
@@ -631,6 +779,7 @@ static cm_status_t ant_decode_stream_event(
     cm_str_view_t req_id_v = st->req_id_len > 0
         ? (cm_str_view_t){ .data = st->req_id, .len = st->req_id_len } : (cm_str_view_t){0};
 
+    /* Handle mid-stream error events delivered inside SSE frames. */
     if (ev_type && strcmp(ev_type, "error") == 0) {
         yyjson_val *err = yyjson_obj_get(root, "error");
         cm_str_view_t msg = err ? yy_v(yyjson_obj_get(err, "message")) : (cm_str_view_t){0};
@@ -643,6 +792,7 @@ static cm_status_t ant_decode_stream_event(
         yyjson_doc_free(doc);
         return CM_ERR_PROVIDER;
     } else if (ev_type && strcmp(ev_type, "message_start") == 0) {
+        /* Capture the request/message ID and initial input/cached token counts. */
         yyjson_val *msg = yyjson_obj_get(root, "message");
         if (msg && yyjson_is_obj(msg)) {
             cm_str_view_t id = yy_v(yyjson_obj_get(msg, "id"));
@@ -676,6 +826,7 @@ static cm_status_t ant_decode_stream_event(
                 cm_str_view_t nm = yy_v(yyjson_obj_get(cb, "name"));
                 st->blocks[idx].id = cm_str_dup_n(st->allocator, id.data, id.len);
                 st->blocks[idx].name = cm_str_dup_n(st->allocator, nm.data, nm.len);
+                /* Some relays include pre-populated input object in content_block_start. */
                 yyjson_val *init_inp = yyjson_obj_get(cb, "input");
                 if (init_inp && yyjson_is_obj(init_inp) && yyjson_obj_size(init_inp) > 0) {
                     size_t jlen = 0;
@@ -696,6 +847,7 @@ static cm_status_t ant_decode_stream_event(
             } else if (bt && strcmp(bt, "thinking") == 0) {
                 st->blocks[idx].kind = BLK_THINKING;
             } else if (bt && strcmp(bt, "redacted_thinking") == 0) {
+                /* Emit redacted_thinking payload immediately as a thinking signature event. */
                 st->blocks[idx].kind = BLK_THINKING;
                 cm_str_view_t rdata = yy_v(yyjson_obj_get(cb, "data"));
                 if (rdata.data && rdata.len > 0) {
@@ -742,6 +894,7 @@ static cm_status_t ant_decode_stream_event(
                     }
                 }
             } else if (dt && strcmp(dt, "input_json_delta") == 0 && idx < st->block_count) {
+                /* Append partial JSON argument chunks and emit incremental tool call delta. */
                 cm_str_view_t pj = yy_v(yyjson_obj_get(delta, "partial_json"));
                 if (pj.data && pj.len > 0) {
                     cm_str_append_n(st->allocator, &st->blocks[idx].args,
@@ -757,6 +910,7 @@ static cm_status_t ant_decode_stream_event(
             }
         }
     } else if (ev_type && strcmp(ev_type, "content_block_stop") == 0) {
+        /* Finalize accumulated tool_use arguments when its content block closes. */
         uint64_t idx = yyjson_get_uint(yyjson_obj_get(root, "index"));
         if (idx < st->block_count && st->blocks[idx].kind == BLK_TOOL_USE) {
             cm_event_t ev = { .type = CM_EVENT_TOOL_CALL_READY, .request_id = req_id_v };
@@ -774,6 +928,7 @@ static cm_status_t ant_decode_stream_event(
             }
         }
     } else if (ev_type && strcmp(ev_type, "message_delta") == 0) {
+        /* Update cumulative usage (preserving message_start input_tokens if omitted) and emit finish reason. */
         yyjson_val *u = yyjson_obj_get(root, "usage");
         if (u) {
             yyjson_val *it = yyjson_obj_get(u, "input_tokens");
@@ -807,6 +962,16 @@ static cm_status_t ant_decode_stream_event(
     return CM_OK;
 }
 
+/**
+ * @brief Finalizes an Anthropic SSE stream when the transport reaches EOF.
+ *
+ * @param adapter_ctx  Adapter context (unused).
+ * @param stream_state Stream state handle (unused).
+ * @param emit         Event emission callback (unused).
+ * @param emit_ctx     Caller context (unused).
+ * @param error        Optional error object (unused).
+ * @return CM_OK.
+ */
 static cm_status_t ant_stream_state_finish(
     void *adapter_ctx, void *stream_state,
     cm_event_emit_fn emit, void *emit_ctx, cm_error_t *error)
@@ -815,8 +980,18 @@ static cm_status_t ant_stream_state_finish(
     return CM_OK;
 }
 
+/**
+ * @brief Destroys adapter-level resources (no-op for stateless Anthropic adapter).
+ *
+ * @param adapter_ctx Adapter context (unused).
+ */
 static void ant_destroy(void *adapter_ctx) { (void)adapter_ctx; }
 
+/* -------------------------------------------------------------------------- */
+/* Adapter VTable and Registration                                            */
+/* -------------------------------------------------------------------------- */
+
+/** @brief Protocol adapter virtual table for Anthropic Messages. */
 static const cm_protocol_adapter_vtable_t g_anthropic_vtable = {
     .abi_version = 3,
     .name = { .data = "anthropic", .len = 9 },
@@ -833,6 +1008,9 @@ static const cm_protocol_adapter_vtable_t g_anthropic_vtable = {
     .destroy = ant_destroy,
 };
 
+/**
+ * @brief Registers the Anthropic Messages adapter with the global registry.
+ */
 void cm_anthropic_adapter_register(void) {
     cm_adapter_register(&g_anthropic_vtable);
 }
