@@ -670,7 +670,8 @@ static cm_status_t openai_decode_response(
         yyjson_val *pd = yyjson_obj_get(usage, "prompt_tokens_details");
         out->usage.input_tokens = pi ? yyjson_get_uint(pi) : 0;
         out->usage.output_tokens = co ? yyjson_get_uint(co) : 0;
-        out->usage.total_tokens = tt ? yyjson_get_uint(tt) : 0;
+        out->usage.total_tokens = tt ? yyjson_get_uint(tt)
+                                  : (out->usage.input_tokens + out->usage.output_tokens);
         if (cd != NULL) {
             yyjson_val *rr = yyjson_obj_get(cd, "reasoning_tokens");
             if (rr) out->usage.reasoning_tokens = yyjson_get_uint(rr);
@@ -982,7 +983,8 @@ static cm_status_t openai_decode_stream_event(
         yyjson_val *pd = yyjson_obj_get(usage, "prompt_tokens_details");
         ev.as.usage.input_tokens = pi ? yyjson_get_uint(pi) : 0;
         ev.as.usage.output_tokens = co ? yyjson_get_uint(co) : 0;
-        ev.as.usage.total_tokens = tt ? yyjson_get_uint(tt) : 0;
+        ev.as.usage.total_tokens = tt ? yyjson_get_uint(tt)
+                                  : (ev.as.usage.input_tokens + ev.as.usage.output_tokens);
         if (cd != NULL) {
             yyjson_val *rr = yyjson_obj_get(cd, "reasoning_tokens");
             if (rr) ev.as.usage.reasoning_tokens = yyjson_get_uint(rr);

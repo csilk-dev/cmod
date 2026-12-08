@@ -140,6 +140,9 @@ typedef struct {
     uint64_t total_tokens;     /**< Combined total tokens reported (or summed) by the provider. */
     uint64_t reasoning_tokens; /**< Subset of output tokens spent on internal reasoning/thinking, if reported. */
     uint64_t cached_tokens;    /**< Input tokens served from prompt cache, if reported. */
+    uint64_t image_tokens;     /**< Image/media input tokens processed, if reported by the provider. */
+    uint64_t audio_tokens;     /**< Audio input tokens processed, if reported by the provider. */
+    uint64_t video_tokens;     /**< Video input tokens processed, if reported by the provider. */
     bool available;            /**< `true` if usage metrics were populated by the provider; `false` otherwise. */
 } cm_usage_t;
 
