@@ -1,0 +1,591 @@
+/*
+ * DashScope Native 协议适配器
+ * 端点：POST /api/v1/services/aigc/text-generation/generation
+ * 认证：Authorization: Bearer <secret>（流式附加 X-DashScope-SSE: enable）
+ */
+#include "cm_dashscope.h"
+#include "cm_adapter.h"
+#include "cm_provider_common.h"
+#include "cm_error_internal.h"
+#include "cm_transport.h"
+#include <yyjson.h>
+#include <string.h>
+#include <stdio.h>
+
+#define CM_DASHSCOPE_CHAT_PATH "/api/v1/services/aigc/text-generation/generation"
+#define CM_DS_MAX_PARALLEL_TOOLS 16
+
+typedef struct {
+    const cm_allocator_t *allocator;
+    yyjson_alc alc;
+    char req_id[256];
+    size_t req_id_len;
+    bool usage_emitted;
+    struct {
+        char *id;
+        char *name;
+        char *args;
+        size_t args_len;
+        bool started_emitted;
+    } tools[CM_DS_MAX_PARALLEL_TOOLS];
+    size_t tool_count;
+} ds_stream_state_t;
+
+static cm_str_view_t ds_v(yyjson_val *n) {
+    if (!n) return (cm_str_view_t){0};
+    const char *s = yyjson_get_str(n);
+    return s ? (cm_str_view_t){ .data = s, .len = yyjson_get_len(n) } : (cm_str_view_t){0};
+}
+
+static cm_finish_reason_t map_ds_finish(const char *f) {
+    if (!f) return CM_FINISH_STOP;
+    if (strcmp(f, "length") == 0) return CM_FINISH_LENGTH;
+    if (strcmp(f, "tool_calls") == 0) return CM_FINISH_TOOL_CALL;
+    if (strcmp(f, "content_filter") == 0) return CM_FINISH_CONTENT_FILTER;
+    return CM_FINISH_STOP;
+}
+
+static bool encode_ds_message(yyjson_mut_doc *doc, yyjson_mut_val *arr,
+                              const cm_message_t *m, const cm_allocator_t *a) {
+    yyjson_mut_val *obj = yyjson_mut_obj(doc);
+    if (!obj) return false;
+    const char *role = cm_role_name(m->role);
+    if (m->role == CM_ROLE_DEVELOPER) role = "system";
+    yyjson_mut_obj_add_strcpy(doc, obj, "role", role);
+
+    if (m->role == CM_ROLE_TOOL || (m->tool_call_id.data && m->tool_call_id.len > 0)) {
+        cm_yy_add_view(doc, obj, "tool_call_id", m->tool_call_id);
+        if (m->part_count > 0 && m->parts[0].type == CM_PART_TEXT && m->parts[0].as.text.data) {
+            cm_yy_add_view(doc, obj, "content", m->parts[0].as.text);
+        } else {
+            yyjson_mut_obj_add_strcpy(doc, obj, "content", "");
+        }
+    } else if (m->part_count > 0) {
+        size_t total = 0;
+        for (size_t i = 0; i < m->part_count; i++) {
+            if (m->parts[i].type == CM_PART_TEXT) total += m->parts[i].as.text.len;
+        }
+        char *buf = a->malloc_fn(a->ctx, total + 1);
+        if (!buf) return false;
+        size_t off = 0;
+        for (size_t i = 0; i < m->part_count; i++) {
+            if (m->parts[i].type == CM_PART_TEXT && m->parts[i].as.text.data && m->parts[i].as.text.len > 0) {
+                memcpy(buf + off, m->parts[i].as.text.data, m->parts[i].as.text.len);
+                off += m->parts[i].as.text.len;
+            }
+        }
+        buf[off] = '\0';
+        yyjson_mut_obj_add_strncpy(doc, obj, "content", buf, off);
+        a->free_fn(a->ctx, buf);
+    }
+
+    if (m->role == CM_ROLE_ASSISTANT && m->tool_call_count > 0 && m->tool_calls) {
+        yyjson_mut_val *tc_arr = yyjson_mut_arr(doc);
+        for (size_t i = 0; i < m->tool_call_count; i++) {
+            const cm_tool_call_t *tc = &m->tool_calls[i];
+            yyjson_mut_val *tobj = yyjson_mut_obj(doc);
+            cm_yy_add_view(doc, tobj, "id", tc->id);
+            yyjson_mut_obj_add_strcpy(doc, tobj, "type", "function");
+            yyjson_mut_val *fn = yyjson_mut_obj(doc);
+            cm_yy_add_view(doc, fn, "name", tc->name);
+            cm_yy_add_view(doc, fn, "arguments", tc->arguments_json);
+            yyjson_mut_obj_add_val(doc, tobj, "function", fn);
+            yyjson_mut_arr_add_val(tc_arr, tobj);
+        }
+        yyjson_mut_obj_add_val(doc, obj, "tool_calls", tc_arr);
+    }
+
+    yyjson_mut_arr_add_val(arr, obj);
+    return true;
+}
+
+static cm_status_t ds_encode_request(
+    void *adapter_ctx, const cm_operation_t *op, const cm_credential_t *cred,
+    cm_http_request_t *out, cm_error_t *error)
+{
+    (void)adapter_ctx;
+    memset(out, 0, sizeof(*out));
+    if (!op || op->op_type != CM_OP_CHAT || !op->chat_request) {
+        if (error) {
+            error->code = CM_ERR_UNSUPPORTED;
+            cm_error_set_message(error, "operation not supported by dashscope");
+        }
+        return CM_ERR_UNSUPPORTED;
+    }
+
+    const cm_allocator_t *a = cm_resolve_allocator(op->allocator);
+    yyjson_alc alc = cm_yyjson_alc_from(a);
+    out->url = cm_url_join(a, op->base_url, CM_DASHSCOPE_CHAT_PATH);
+    if (!out->url) {
+        if (error) error->code = CM_ERR_NO_MEMORY;
+        return CM_ERR_NO_MEMORY;
+    }
+    out->method = (char *)"POST";
+    out->allocator = a;
+
+    yyjson_mut_doc *doc = yyjson_mut_doc_new(&alc);
+    if (!doc) {
+        cm_http_request_free_common(out);
+        if (error) error->code = CM_ERR_NO_MEMORY;
+        return CM_ERR_NO_MEMORY;
+    }
+    yyjson_mut_val *root = yyjson_mut_obj(doc);
+    yyjson_mut_doc_set_root(doc, root);
+
+    const cm_chat_request_t *req = op->chat_request;
+    if (op->remote_model.data && op->remote_model.len > 0) {
+        cm_yy_add_view(doc, root, "model", op->remote_model);
+    }
+
+    yyjson_mut_val *input = yyjson_mut_obj(doc);
+    yyjson_mut_val *msgs = yyjson_mut_arr(doc);
+    for (size_t i = 0; i < req->message_count; i++) {
+        if (!encode_ds_message(doc, msgs, &req->messages[i], a)) {
+            yyjson_mut_doc_free(doc);
+            cm_http_request_free_common(out);
+            if (error) error->code = CM_ERR_NO_MEMORY;
+            return CM_ERR_NO_MEMORY;
+        }
+    }
+    yyjson_mut_obj_add_val(doc, input, "messages", msgs);
+    yyjson_mut_obj_add_val(doc, root, "input", input);
+
+    yyjson_mut_val *params = yyjson_mut_obj(doc);
+    yyjson_mut_obj_add_strcpy(doc, params, "result_format", "message");
+    if (op->stream) yyjson_mut_obj_add_bool(doc, params, "incremental_output", true);
+
+    const cm_generation_options_t *o = &req->options;
+    if (o->has_temperature) yyjson_mut_obj_add_real(doc, params, "temperature", o->temperature);
+    if (o->has_top_p) yyjson_mut_obj_add_real(doc, params, "top_p", o->top_p);
+    if (o->has_max_output_tokens) yyjson_mut_obj_add_int(doc, params, "max_tokens", o->max_output_tokens);
+    if (o->has_seed) yyjson_mut_obj_add_uint(doc, params, "seed", o->seed);
+    if (o->stop_sequence_count > 0 && o->stop_sequences) {
+        yyjson_mut_val *stops = yyjson_mut_arr(doc);
+        for (size_t i = 0; i < o->stop_sequence_count; i++) {
+            cm_yy_arr_add_view(doc, stops, o->stop_sequences[i]);
+        }
+        yyjson_mut_obj_add_val(doc, params, "stop", stops);
+    }
+    if (req->tool_count > 0 && req->tools) {
+        yyjson_mut_val *tarr = yyjson_mut_arr(doc);
+        for (size_t i = 0; i < req->tool_count; i++) {
+            const cm_tool_t *t = &req->tools[i];
+            yyjson_mut_val *tobj = yyjson_mut_obj(doc);
+            yyjson_mut_obj_add_strcpy(doc, tobj, "type", "function");
+            yyjson_mut_val *fn = yyjson_mut_obj(doc);
+            cm_yy_add_view(doc, fn, "name", t->name);
+            if (t->description.data && t->description.len > 0)
+                cm_yy_add_view(doc, fn, "description", t->description);
+            if (t->parameters_json_schema.data && t->parameters_json_schema.len > 0) {
+                yyjson_doc *sdoc = cm_yy_read_view(t->parameters_json_schema, &alc);
+                yyjson_mut_val *schema = sdoc ? yyjson_val_mut_copy(doc, yyjson_doc_get_root(sdoc)) : NULL;
+                if (sdoc) yyjson_doc_free(sdoc);
+                if (schema) yyjson_mut_obj_add_val(doc, fn, "parameters", schema);
+            }
+            yyjson_mut_obj_add_val(doc, tobj, "function", fn);
+            yyjson_mut_arr_add_val(tarr, tobj);
+        }
+        yyjson_mut_obj_add_val(doc, params, "tools", tarr);
+    }
+
+    cm_yy_merge_provider_options(doc, params, req->provider_options_json, "dashscope", &alc);
+    cm_yy_merge_provider_options(doc, params, op->model_provider_options_json, "dashscope", &alc);
+    yyjson_mut_obj_add_val(doc, root, "parameters", params);
+
+    size_t body_len = 0;
+    out->body = yyjson_mut_write_opts(doc, 0, &alc, &body_len, NULL);
+    yyjson_mut_doc_free(doc);
+    if (!out->body) {
+        cm_http_request_free_common(out);
+        if (error) error->code = CM_ERR_NO_MEMORY;
+        return CM_ERR_NO_MEMORY;
+    }
+    out->body_len = body_len;
+
+    bool has_auth = (cred && cred->raw_secret && cred->raw_secret_len > 0);
+    size_t hcount = 1 + (has_auth ? 1 : 0) + (op->stream ? 1 : 0);
+    out->headers = (char **)a->malloc_fn(a->ctx, sizeof(char *) * hcount);
+    if (!out->headers) {
+        cm_http_request_free_common(out);
+        if (error) error->code = CM_ERR_NO_MEMORY;
+        return CM_ERR_NO_MEMORY;
+    }
+    memset(out->headers, 0, sizeof(char *) * hcount);
+    out->header_count = hcount;
+    size_t hi = 0;
+    out->headers[hi++] = cm_str_dup_n(a, "Content-Type: application/json", 30);
+    if (has_auth) {
+        static const char bp[] = "Authorization: Bearer ";
+        out->headers[hi++] = cm_str_cat_n(a, bp, sizeof(bp) - 1,
+                                          cred->raw_secret, cred->raw_secret_len);
+    }
+    if (op->stream) {
+        out->headers[hi++] = cm_str_dup_n(a, "X-DashScope-SSE: enable", 23);
+    }
+    for (size_t i = 0; i < hcount; i++) {
+        if (!out->headers[i]) {
+            cm_http_request_free_common(out);
+            if (error) error->code = CM_ERR_NO_MEMORY;
+            return CM_ERR_NO_MEMORY;
+        }
+    }
+    return CM_OK;
+}
+
+static void ds_free_http_request(void *adapter_ctx, cm_http_request_t *req) {
+    (void)adapter_ctx;
+    cm_http_request_free_common(req);
+}
+
+static cm_status_t ds_decode_error(
+    void *adapter_ctx, const cm_http_response_t *http, cm_error_t *error)
+{
+    (void)adapter_ctx;
+    if (!http || !error) return CM_OK;
+    cm_status_t status = cm_status_from_http(http->http_status);
+    const cm_allocator_t *a = cm_default_allocator();
+    yyjson_alc alc = cm_yyjson_alc_from(a);
+    yyjson_doc *doc = (http->body && http->body_len > 0)
+        ? yyjson_read_opts((char *)(uintptr_t)http->body, http->body_len, 0, &alc, NULL)
+        : NULL;
+
+    cm_str_view_t msg = {0}, pcode = {0}, rid = {0};
+    if (doc) {
+        yyjson_val *root = yyjson_doc_get_root(doc);
+        if (yyjson_is_obj(root)) {
+            pcode = ds_v(yyjson_obj_get(root, "code"));
+            msg = ds_v(yyjson_obj_get(root, "message"));
+            rid = ds_v(yyjson_obj_get(root, "request_id"));
+        }
+    }
+    cm_populate_error_common(error, http, status, pcode.data, pcode.len,
+                             msg.data, msg.len, rid.data, rid.len);
+    if (doc) yyjson_doc_free(doc);
+    return status;
+}
+
+static cm_status_t ds_decode_response(
+    void *adapter_ctx, const cm_http_response_t *http,
+    cm_result_t *out, const cm_allocator_t *allocator, cm_error_t *error)
+{
+    (void)adapter_ctx;
+    memset(out, 0, sizeof(*out));
+    out->op_type = CM_OP_CHAT;
+    out->allocator = cm_resolve_allocator(allocator);
+    out->finish_reason = CM_FINISH_STOP;
+
+    yyjson_alc alc = cm_yyjson_alc_from(out->allocator);
+    yyjson_doc *doc = (http->body && http->body_len > 0)
+        ? yyjson_read_opts((char *)(uintptr_t)http->body, http->body_len, 0, &alc, NULL)
+        : NULL;
+    if (!doc) {
+        if (error) {
+            error->code = CM_ERR_PROTOCOL;
+            cm_error_set_message(error, "failed to parse dashscope response JSON");
+        }
+        return CM_ERR_PROTOCOL;
+    }
+
+    yyjson_val *root = yyjson_doc_get_root(doc);
+    if (!yyjson_is_obj(root)) {
+        yyjson_doc_free(doc);
+        if (error) error->code = CM_ERR_PROTOCOL;
+        return CM_ERR_PROTOCOL;
+    }
+
+    if (yyjson_obj_get(root, "code") != NULL && yyjson_obj_get(root, "output") == NULL) {
+        yyjson_doc_free(doc);
+        ds_decode_error(NULL, http, error);
+        if (error && error->code == CM_OK) error->code = CM_ERR_PROVIDER;
+        return error ? error->code : CM_ERR_PROVIDER;
+    }
+
+    cm_str_view_t rid = ds_v(yyjson_obj_get(root, "request_id"));
+    if (rid.data && rid.len > 0) {
+        size_t n = rid.len < sizeof(out->request_id_buf) - 1 ? rid.len : sizeof(out->request_id_buf) - 1;
+        memcpy(out->request_id_buf, rid.data, n);
+        out->request_id_buf[n] = '\0';
+        out->request_id = (cm_str_view_t){ .data = out->request_id_buf, .len = n };
+    }
+
+    yyjson_val *usage = yyjson_obj_get(root, "usage");
+    if (usage && yyjson_is_obj(usage)) {
+        yyjson_val *it = yyjson_obj_get(usage, "input_tokens");
+        yyjson_val *ot = yyjson_obj_get(usage, "output_tokens");
+        yyjson_val *tt = yyjson_obj_get(usage, "total_tokens");
+        out->usage.input_tokens = it ? yyjson_get_uint(it) : 0;
+        out->usage.output_tokens = ot ? yyjson_get_uint(ot) : 0;
+        out->usage.total_tokens = tt ? yyjson_get_uint(tt) : (out->usage.input_tokens + out->usage.output_tokens);
+        out->usage.available = true;
+    }
+
+    yyjson_val *output = yyjson_obj_get(root, "output");
+    yyjson_val *choices = output ? yyjson_obj_get(output, "choices") : NULL;
+    if (yyjson_is_arr(choices) && yyjson_arr_size(choices) > 0) {
+        yyjson_val *c0 = yyjson_arr_get(choices, 0);
+        out->finish_reason = map_ds_finish(yyjson_get_str(yyjson_obj_get(c0, "finish_reason")));
+        yyjson_val *msg = yyjson_obj_get(c0, "message");
+        if (msg && yyjson_is_obj(msg)) {
+            cm_str_view_t content = ds_v(yyjson_obj_get(msg, "content"));
+            if (content.data && content.len > 0) {
+                out->text_buf = cm_str_dup_n(out->allocator, content.data, content.len);
+                if (out->text_buf) {
+                    out->message_text = (cm_str_view_t){ .data = out->text_buf, .len = content.len };
+                }
+            }
+            cm_str_view_t rc = ds_v(yyjson_obj_get(msg, "reasoning_content"));
+            if (rc.data && rc.len > 0) {
+                out->thinking_text = cm_result_store_str(out, rc.data, rc.len);
+            }
+            yyjson_val *tcs = yyjson_obj_get(msg, "tool_calls");
+            if (yyjson_is_arr(tcs) && yyjson_arr_size(tcs) > 0) {
+                size_t n = yyjson_arr_size(tcs);
+                out->tool_calls = out->allocator->malloc_fn(out->allocator->ctx, sizeof(cm_tool_call_t) * n);
+                if (out->tool_calls) {
+                    memset(out->tool_calls, 0, sizeof(cm_tool_call_t) * n);
+                    out->tool_call_count = n;
+                    for (size_t i = 0; i < n; i++) {
+                        yyjson_val *tc = yyjson_arr_get(tcs, i);
+                        cm_str_view_t idv = ds_v(yyjson_obj_get(tc, "id"));
+                        out->tool_calls[i].id = cm_result_store_str(out, idv.data, idv.len);
+                        yyjson_val *fn = yyjson_obj_get(tc, "function");
+                        if (fn) {
+                            cm_str_view_t nm = ds_v(yyjson_obj_get(fn, "name"));
+                            cm_str_view_t ar = ds_v(yyjson_obj_get(fn, "arguments"));
+                            out->tool_calls[i].name = cm_result_store_str(out, nm.data, nm.len);
+                            out->tool_calls[i].arguments_json = cm_result_store_str(out, ar.data, ar.len);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    yyjson_doc_free(doc);
+    return CM_OK;
+}
+
+static cm_status_t ds_stream_state_create(
+    void *adapter_ctx, const cm_allocator_t *allocator,
+    void **out_stream_state, cm_error_t *error)
+{
+    (void)adapter_ctx;
+    const cm_allocator_t *a = cm_resolve_allocator(allocator);
+    ds_stream_state_t *st = a->malloc_fn(a->ctx, sizeof(*st));
+    if (!st) {
+        if (error) error->code = CM_ERR_NO_MEMORY;
+        return CM_ERR_NO_MEMORY;
+    }
+    memset(st, 0, sizeof(*st));
+    st->allocator = a;
+    st->alc = cm_yyjson_alc_from(a);
+    *out_stream_state = st;
+    return CM_OK;
+}
+
+static void ds_stream_state_destroy(void *adapter_ctx, void *stream_state) {
+    (void)adapter_ctx;
+    ds_stream_state_t *st = (ds_stream_state_t *)stream_state;
+    if (!st) return;
+    const cm_allocator_t *a = st->allocator;
+    for (size_t i = 0; i < st->tool_count; i++) {
+        a->free_fn(a->ctx, st->tools[i].id);
+        a->free_fn(a->ctx, st->tools[i].name);
+        a->free_fn(a->ctx, st->tools[i].args);
+    }
+    a->free_fn(a->ctx, st);
+}
+
+static cm_status_t ds_decode_stream_event(
+    void *adapter_ctx, void *stream_state, const cm_sse_event_t *sse,
+    cm_event_emit_fn emit, void *emit_ctx, cm_error_t *error)
+{
+    (void)adapter_ctx;
+    ds_stream_state_t *st = (ds_stream_state_t *)stream_state;
+    if (!st || !sse || !sse->data) return CM_OK;
+
+    yyjson_doc *doc = yyjson_read_opts(sse->data, strlen(sse->data), 0, &st->alc, NULL);
+    if (!doc) {
+        if (error) {
+            error->code = CM_ERR_PROTOCOL;
+            cm_error_set_message(error, "failed to parse dashscope SSE JSON");
+        }
+        return CM_ERR_PROTOCOL;
+    }
+    yyjson_val *root = yyjson_doc_get_root(doc);
+    if (!yyjson_is_obj(root)) { yyjson_doc_free(doc); return CM_OK; }
+
+    if ((sse->event && strcmp(sse->event, "error") == 0) ||
+        (yyjson_obj_get(root, "code") != NULL && yyjson_obj_get(root, "output") == NULL)) {
+        cm_str_view_t pcode = ds_v(yyjson_obj_get(root, "code"));
+        cm_str_view_t msg = ds_v(yyjson_obj_get(root, "message"));
+        if (error) {
+            error->code = CM_ERR_PROVIDER;
+            cm_error_set_provider_code_n(error, pcode.data, pcode.len);
+            cm_error_set_message_n(error, msg.data, msg.len);
+        }
+        yyjson_doc_free(doc);
+        return CM_ERR_PROVIDER;
+    }
+
+    if (st->req_id_len == 0) {
+        cm_str_view_t rid = ds_v(yyjson_obj_get(root, "request_id"));
+        if (rid.data && rid.len > 0) {
+            size_t n = rid.len < sizeof(st->req_id) - 1 ? rid.len : sizeof(st->req_id) - 1;
+            memcpy(st->req_id, rid.data, n);
+            st->req_id[n] = '\0';
+            st->req_id_len = n;
+        }
+    }
+    cm_str_view_t req_id_v = st->req_id_len > 0
+        ? (cm_str_view_t){ .data = st->req_id, .len = st->req_id_len } : (cm_str_view_t){0};
+
+    yyjson_val *output = yyjson_obj_get(root, "output");
+    yyjson_val *choices = output ? yyjson_obj_get(output, "choices") : NULL;
+    if (yyjson_is_arr(choices) && yyjson_arr_size(choices) > 0) {
+        yyjson_val *c0 = yyjson_arr_get(choices, 0);
+        yyjson_val *msg = yyjson_obj_get(c0, "message");
+        if (msg && yyjson_is_obj(msg)) {
+            cm_str_view_t content = ds_v(yyjson_obj_get(msg, "content"));
+            if (content.data && content.len > 0) {
+                cm_event_t ev = { .type = CM_EVENT_TEXT_DELTA, .request_id = req_id_v };
+                ev.as.text = content;
+                if (emit && emit(&ev, emit_ctx) == CM_STREAM_STOP) {
+                    yyjson_doc_free(doc); return CM_ERR_CANCELLED;
+                }
+            }
+            cm_str_view_t rc = ds_v(yyjson_obj_get(msg, "reasoning_content"));
+            if (rc.data && rc.len > 0) {
+                cm_event_t ev = { .type = CM_EVENT_THINKING_DELTA, .request_id = req_id_v };
+                ev.as.text = rc;
+                if (emit && emit(&ev, emit_ctx) == CM_STREAM_STOP) {
+                    yyjson_doc_free(doc); return CM_ERR_CANCELLED;
+                }
+            }
+            yyjson_val *tcs = yyjson_obj_get(msg, "tool_calls");
+            if (yyjson_is_arr(tcs)) {
+                size_t n = yyjson_arr_size(tcs);
+                for (size_t i = 0; i < n; i++) {
+                    yyjson_val *tc = yyjson_arr_get(tcs, i);
+                    yyjson_val *idxv = yyjson_obj_get(tc, "index");
+                    uint64_t idx = idxv ? yyjson_get_uint(idxv) : i;
+                    if (idx >= CM_DS_MAX_PARALLEL_TOOLS) continue;
+                    while (st->tool_count <= idx) {
+                        memset(&st->tools[st->tool_count], 0, sizeof(st->tools[0]));
+                        st->tool_count++;
+                    }
+                    cm_str_view_t idv = ds_v(yyjson_obj_get(tc, "id"));
+                    if (idv.data && idv.len > 0) {
+                        st->allocator->free_fn(st->allocator->ctx, st->tools[idx].id);
+                        st->tools[idx].id = cm_str_dup_n(st->allocator, idv.data, idv.len);
+                    }
+                    cm_str_view_t dargs = {0};
+                    yyjson_val *fn = yyjson_obj_get(tc, "function");
+                    if (fn) {
+                        cm_str_view_t nm = ds_v(yyjson_obj_get(fn, "name"));
+                        if (nm.data && nm.len > 0) {
+                            st->allocator->free_fn(st->allocator->ctx, st->tools[idx].name);
+                            st->tools[idx].name = cm_str_dup_n(st->allocator, nm.data, nm.len);
+                        }
+                        cm_str_view_t ar = ds_v(yyjson_obj_get(fn, "arguments"));
+                        if (ar.data && ar.len > 0) {
+                            dargs = ar;
+                            cm_str_append_n(st->allocator, &st->tools[idx].args,
+                                            &st->tools[idx].args_len, ar.data, ar.len);
+                        }
+                    }
+                    if (!st->tools[idx].started_emitted &&
+                        (st->tools[idx].id || st->tools[idx].name)) {
+                        st->tools[idx].started_emitted = true;
+                        cm_event_t sev = { .type = CM_EVENT_TOOL_CALL_START, .request_id = req_id_v };
+                        if (st->tools[idx].id) sev.as.tool_call.id = cm_str_from_cstr(st->tools[idx].id);
+                        if (st->tools[idx].name) sev.as.tool_call.name = cm_str_from_cstr(st->tools[idx].name);
+                        if (emit && emit(&sev, emit_ctx) == CM_STREAM_STOP) {
+                            yyjson_doc_free(doc); return CM_ERR_CANCELLED;
+                        }
+                    }
+                    cm_event_t dev = { .type = CM_EVENT_TOOL_CALL_DELTA, .request_id = req_id_v };
+                    if (st->tools[idx].id) dev.as.tool_call.id = cm_str_from_cstr(st->tools[idx].id);
+                    if (st->tools[idx].name) dev.as.tool_call.name = cm_str_from_cstr(st->tools[idx].name);
+                    dev.as.tool_call.arguments_json = dargs;
+                    if (emit && emit(&dev, emit_ctx) == CM_STREAM_STOP) {
+                        yyjson_doc_free(doc); return CM_ERR_CANCELLED;
+                    }
+                }
+            }
+        }
+        const char *fr = yyjson_get_str(yyjson_obj_get(c0, "finish_reason"));
+        if (fr && strcmp(fr, "null") != 0 && fr[0] != '\0') {
+            yyjson_val *u = yyjson_obj_get(root, "usage");
+            if (u && yyjson_is_obj(u) && !st->usage_emitted) {
+                cm_event_t uev = { .type = CM_EVENT_USAGE, .request_id = req_id_v };
+                yyjson_val *it = yyjson_obj_get(u, "input_tokens");
+                yyjson_val *ot = yyjson_obj_get(u, "output_tokens");
+                yyjson_val *tt = yyjson_obj_get(u, "total_tokens");
+                uev.as.usage.input_tokens = it ? yyjson_get_uint(it) : 0;
+                uev.as.usage.output_tokens = ot ? yyjson_get_uint(ot) : 0;
+                uev.as.usage.total_tokens = tt ? yyjson_get_uint(tt) : (uev.as.usage.input_tokens + uev.as.usage.output_tokens);
+                uev.as.usage.available = true;
+                st->usage_emitted = true;
+                if (emit && emit(&uev, emit_ctx) == CM_STREAM_STOP) {
+                    yyjson_doc_free(doc); return CM_ERR_CANCELLED;
+                }
+            }
+            cm_event_t fev = { .type = CM_EVENT_FINISH, .request_id = req_id_v };
+            fev.as.finish_reason = map_ds_finish(fr);
+            if (emit && emit(&fev, emit_ctx) == CM_STREAM_STOP) {
+                yyjson_doc_free(doc); return CM_ERR_CANCELLED;
+            }
+        }
+    }
+
+    yyjson_doc_free(doc);
+    return CM_OK;
+}
+
+static cm_status_t ds_stream_state_finish(
+    void *adapter_ctx, void *stream_state,
+    cm_event_emit_fn emit, void *emit_ctx, cm_error_t *error)
+{
+    (void)adapter_ctx; (void)error;
+    ds_stream_state_t *st = (ds_stream_state_t *)stream_state;
+    if (!st) return CM_OK;
+    cm_str_view_t req_id_v = st->req_id_len > 0
+        ? (cm_str_view_t){ .data = st->req_id, .len = st->req_id_len } : (cm_str_view_t){0};
+    for (size_t i = 0; i < st->tool_count; i++) {
+        if (st->tools[i].name) {
+            cm_event_t ev = { .type = CM_EVENT_TOOL_CALL_READY, .request_id = req_id_v };
+            if (st->tools[i].id) ev.as.tool_call.id = cm_str_from_cstr(st->tools[i].id);
+            ev.as.tool_call.name = cm_str_from_cstr(st->tools[i].name);
+            if (st->tools[i].args) {
+                ev.as.tool_call.arguments_json = (cm_str_view_t){
+                    .data = st->tools[i].args, .len = st->tools[i].args_len
+                };
+            }
+            if (emit && emit(&ev, emit_ctx) == CM_STREAM_STOP) return CM_ERR_CANCELLED;
+        }
+    }
+    return CM_OK;
+}
+
+static void ds_destroy(void *adapter_ctx) { (void)adapter_ctx; }
+
+static const cm_protocol_adapter_vtable_t g_dashscope_vtable = {
+    .abi_version = 3,
+    .name = { .data = "dashscope", .len = 9 },
+    .protocol = CM_PROTOCOL_DASHSCOPE,
+    .stream_framing = CM_STREAM_FRAMING_SSE,
+    .encode_request = ds_encode_request,
+    .decode_response = ds_decode_response,
+    .decode_error = ds_decode_error,
+    .free_http_request = ds_free_http_request,
+    .stream_state_create = ds_stream_state_create,
+    .decode_stream_event = ds_decode_stream_event,
+    .stream_state_finish = ds_stream_state_finish,
+    .stream_state_destroy = ds_stream_state_destroy,
+    .destroy = ds_destroy,
+};
+
+void cm_dashscope_adapter_register(void) {
+    cm_adapter_register(&g_dashscope_vtable);
+}

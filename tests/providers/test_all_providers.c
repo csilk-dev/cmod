@@ -1,0 +1,347 @@
+#include "cmodel.h"
+#include "cm_adapter.h"
+#include "cm_stream_framer.h"
+#include <yyjson.h>
+#include <stdio.h>
+#include <string.h>
+#include <stdlib.h>
+
+#define P_MAGIC 0xCAFEBABE00112233ULL
+typedef struct { uint64_t magic; } p_hdr_t;
+typedef struct { size_t live; } p_ctx_t;
+
+static void *pmalloc(void *ctx, size_t sz) {
+    p_ctx_t *c = (p_ctx_t *)ctx;
+    p_hdr_t *h = (p_hdr_t *)malloc(sizeof(p_hdr_t) + (sz ? sz : 1));
+    if (!h) return NULL;
+    h->magic = P_MAGIC;
+    c->live++;
+    return (void *)(h + 1);
+}
+static void *prealloc(void *ctx, void *ptr, size_t sz) {
+    if (!ptr) return pmalloc(ctx, sz);
+    p_hdr_t *old = ((p_hdr_t *)ptr) - 1;
+    if (old->magic != P_MAGIC) abort();
+    p_hdr_t *nh = (p_hdr_t *)realloc(old, sizeof(p_hdr_t) + (sz ? sz : 1));
+    return nh ? (void *)(nh + 1) : NULL;
+}
+static void pfree(void *ctx, void *ptr) {
+    if (!ptr) return;
+    p_ctx_t *c = (p_ctx_t *)ctx;
+    p_hdr_t *h = ((p_hdr_t *)ptr) - 1;
+    if (h->magic != P_MAGIC) abort();
+    h->magic = 0;
+    c->live--;
+    free(h);
+}
+
+typedef struct {
+    char text[128];
+    char thinking[128];
+    char tool_id[64];
+    char tool_name[64];
+    char tool_args[128];
+    bool got_ready;
+    bool got_usage;
+    bool got_finish;
+    cm_finish_reason_t finish_reason;
+    cm_usage_t usage;
+} acc_t;
+
+static cm_stream_action_t on_ev(const cm_event_t *ev, void *ud) {
+    acc_t *a = (acc_t *)ud;
+    switch (ev->type) {
+        case CM_EVENT_TEXT_DELTA: strncat(a->text, ev->as.text.data, ev->as.text.len); break;
+        case CM_EVENT_THINKING_DELTA: strncat(a->thinking, ev->as.text.data, ev->as.text.len); break;
+        case CM_EVENT_TOOL_CALL_READY:
+            a->got_ready = true;
+            snprintf(a->tool_id, sizeof(a->tool_id), "%.*s",
+                     (int)ev->as.tool_call.id.len, ev->as.tool_call.id.data ? ev->as.tool_call.id.data : "");
+            snprintf(a->tool_name, sizeof(a->tool_name), "%.*s",
+                     (int)ev->as.tool_call.name.len, ev->as.tool_call.name.data ? ev->as.tool_call.name.data : "");
+            snprintf(a->tool_args, sizeof(a->tool_args), "%.*s",
+                     (int)ev->as.tool_call.arguments_json.len, ev->as.tool_call.arguments_json.data ? ev->as.tool_call.arguments_json.data : "");
+            break;
+        case CM_EVENT_USAGE: a->got_usage = true; a->usage = ev->as.usage; break;
+        case CM_EVENT_FINISH: a->got_finish = true; a->finish_reason = ev->as.finish_reason; break;
+        default: break;
+    }
+    return CM_STREAM_CONTINUE;
+}
+
+typedef struct {
+    const cm_protocol_adapter_vtable_t *v;
+    void *st;
+    acc_t *acc;
+    cm_error_t *err;
+} bridge_t;
+
+static cm_status_t on_frame(const cm_sse_event_t *f, void *ud) {
+    bridge_t *b = (bridge_t *)ud;
+    return b->v->decode_stream_event(NULL, b->st, f, on_ev, b->acc, b->err);
+}
+
+static int test_anthropic(void) {
+    p_ctx_t pctx = {0};
+    cm_allocator_t alloc = { &pctx, pmalloc, prealloc, pfree };
+    const cm_protocol_adapter_vtable_t *v = cm_adapter_lookup(CM_PROTOCOL_ANTHROPIC);
+    if (!v || v->stream_framing != CM_STREAM_FRAMING_SSE) return 1;
+
+    cm_content_part_t sys_p;
+    cm_content_part_init(&sys_p, CM_PART_TEXT);
+    sys_p.as.text = CM_STR_LIT("be concise");
+
+    cm_content_part_t asst_p[2];
+    cm_content_part_init(&asst_p[0], CM_PART_THINKING);
+    asst_p[0].as.thinking.text = CM_STR_LIT("plan");
+    asst_p[0].as.thinking.signature = CM_STR_LIT("sig123");
+    cm_content_part_init(&asst_p[1], CM_PART_TEXT);
+    asst_p[1].as.text = CM_STR_LIT("calling tool");
+
+    cm_tool_call_t asst_tc = {
+        .id = CM_STR_LIT("toolu_1"),
+        .name = CM_STR_LIT("lookup"),
+        .arguments_json = CM_STR_LIT("{\"q\":\"x\"}")
+    };
+
+    cm_content_part_t tool_p;
+    cm_content_part_init(&tool_p, CM_PART_TEXT);
+    tool_p.as.text = CM_STR_LIT("42");
+
+    cm_message_t msgs[3];
+    cm_message_init(&msgs[0], CM_ROLE_SYSTEM);
+    msgs[0].parts = &sys_p; msgs[0].part_count = 1;
+    cm_message_init(&msgs[1], CM_ROLE_ASSISTANT);
+    msgs[1].parts = asst_p; msgs[1].part_count = 2;
+    msgs[1].tool_calls = &asst_tc; msgs[1].tool_call_count = 1;
+    cm_message_init(&msgs[2], CM_ROLE_TOOL);
+    msgs[2].tool_call_id = CM_STR_LIT("toolu_1");
+    msgs[2].parts = &tool_p; msgs[2].part_count = 1;
+
+    cm_chat_request_t req;
+    cm_chat_request_init(&req);
+    req.messages = msgs; req.message_count = 3;
+
+    cm_operation_t op = {
+        .op_type = CM_OP_CHAT, .chat_request = &req,
+        .base_url = CM_STR_LIT("https://api.anthropic.com"),
+        .remote_model = CM_STR_LIT("claude-sonnet-4-20250514"),
+        .model_max_output_tokens = 2048,
+        .allocator = &alloc,
+    };
+    cm_credential_t cred = { .raw_secret = "sk-ant-abc", .raw_secret_len = 10 };
+    cm_http_request_t hreq;
+    cm_error_t err; cm_error_init(&err, &alloc);
+    if (v->encode_request(NULL, &op, &cred, &hreq, &err) != CM_OK) return 1;
+
+    int ok = strcmp(hreq.url, "https://api.anthropic.com/v1/messages") == 0 &&
+             hreq.header_count == 3 &&
+             strcmp(hreq.headers[2], "x-api-key: sk-ant-abc") == 0;
+    yyjson_doc *doc = yyjson_read(hreq.body, hreq.body_len, 0);
+    if (!doc) return 1;
+    yyjson_val *root = yyjson_doc_get_root(doc);
+    ok = ok && yyjson_get_int(yyjson_obj_get(root, "max_tokens")) == 2048;
+    ok = ok && yyjson_is_arr(yyjson_obj_get(root, "system"));
+    yyjson_val *m1 = yyjson_arr_get(yyjson_obj_get(root, "messages"), 1);
+    ok = ok && strcmp(yyjson_get_str(yyjson_obj_get(m1, "role")), "user") == 0;
+    yyjson_doc_free(doc);
+    v->free_http_request(NULL, &hreq);
+
+    /* decode response */
+    const char *rbody =
+        "{\"id\":\"msg_1\",\"stop_reason\":\"tool_use\","
+        "\"content\":[{\"type\":\"thinking\",\"thinking\":\"ponder\",\"signature\":\"sig_xyz\"},"
+        "{\"type\":\"text\",\"text\":\"done\"},"
+        "{\"type\":\"tool_use\",\"id\":\"tu_9\",\"name\":\"get_t\",\"input\":{\"k\":1}}],"
+        "\"usage\":{\"input_tokens\":10,\"output_tokens\":20,\"cache_read_input_tokens\":3}}";
+    cm_http_response_t hresp = { .http_status = 200, .body = rbody, .body_len = strlen(rbody) };
+    cm_result_t res = {0};
+    if (v->decode_response(NULL, &hresp, &res, &alloc, &err) != CM_OK) return 1;
+    ok = ok && strcmp(res.request_id.data, "msg_1") == 0 &&
+         strcmp(res.thinking_text.data, "ponder") == 0 &&
+         strcmp(res.thinking_signature.data, "sig_xyz") == 0 &&
+         strcmp(res.message_text.data, "done") == 0 &&
+         res.tool_call_count == 1 &&
+         strcmp(res.tool_calls[0].id.data, "tu_9") == 0 &&
+         strcmp(res.tool_calls[0].arguments_json.data, "{\"k\":1}") == 0 &&
+         res.usage.cached_tokens == 3;
+    cm_result_free(&res);
+
+    /* stream SSE */
+    void *st = NULL;
+    if (v->stream_state_create(NULL, &alloc, &st, &err) != CM_OK) return 1;
+    acc_t acc = {0};
+    bridge_t br = { v, st, &acc, &err };
+    cm_stream_framer_config_t fc; cm_stream_framer_config_init(&fc);
+    fc.framing = v->stream_framing; fc.allocator = &alloc;
+    cm_stream_framer_t *fr = cm_stream_framer_create(&fc, &err);
+    const char *sse_stream =
+        "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_s1\",\"usage\":{\"input_tokens\":5}}}\n\n"
+        "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\"}}\n\n"
+        "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"t1\"}}\n\n"
+        "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"tu_2\",\"name\":\"fn\"}}\n\n"
+        "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"a\\\":2}\"}}\n\n"
+        "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":1}\n\n"
+        "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":8}}\n\n";
+    if (cm_stream_framer_feed(fr, sse_stream, strlen(sse_stream), on_frame, &br) != CM_OK) return 1;
+    cm_stream_framer_flush(fr, on_frame, &br);
+    cm_stream_framer_destroy(fr);
+    v->stream_state_destroy(NULL, st);
+
+    ok = ok && strcmp(acc.thinking, "t1") == 0 && acc.got_ready &&
+         strcmp(acc.tool_id, "tu_2") == 0 && strcmp(acc.tool_args, "{\"a\":2}") == 0 &&
+         acc.got_usage && acc.usage.total_tokens == 13 &&
+         acc.got_finish && acc.finish_reason == CM_FINISH_TOOL_CALL;
+
+    cm_error_cleanup(&err);
+    return (ok && pctx.live == 0) ? 0 : 1;
+}
+
+static int test_gemini(void) {
+    p_ctx_t pctx = {0};
+    cm_allocator_t alloc = { &pctx, pmalloc, prealloc, pfree };
+    const cm_protocol_adapter_vtable_t *v = cm_adapter_lookup(CM_PROTOCOL_GEMINI);
+    if (!v || v->stream_framing != CM_STREAM_FRAMING_SSE) return 1;
+
+    cm_content_part_t up; cm_content_part_init(&up, CM_PART_TEXT);
+    up.as.text = CM_STR_LIT("hi");
+    cm_message_t msg; cm_message_init(&msg, CM_ROLE_USER);
+    msg.parts = &up; msg.part_count = 1;
+    cm_chat_request_t req; cm_chat_request_init(&req);
+    req.messages = &msg; req.message_count = 1;
+    cm_operation_t op = {
+        .op_type = CM_OP_CHAT, .chat_request = &req,
+        .base_url = CM_STR_LIT("https://generativelanguage.googleapis.com"),
+        .remote_model = CM_STR_LIT("gemini-2.5-flash"),
+        .stream = true, .allocator = &alloc,
+    };
+    cm_credential_t cred = { .raw_secret = "AIzaTest", .raw_secret_len = 8 };
+    cm_http_request_t hreq;
+    cm_error_t err; cm_error_init(&err, &alloc);
+    if (v->encode_request(NULL, &op, &cred, &hreq, &err) != CM_OK) return 1;
+    int ok = strcmp(hreq.url, "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse") == 0 &&
+             strcmp(hreq.headers[1], "x-goog-api-key: AIzaTest") == 0;
+    v->free_http_request(NULL, &hreq);
+
+    const char *rbody =
+        "{\"responseId\":\"gem_1\",\"candidates\":[{\"finishReason\":\"STOP\","
+        "\"content\":{\"parts\":[{\"thought\":true,\"text\":\"reason\",\"thoughtSignature\":\"gsig\"},"
+        "{\"text\":\"world\"},{\"functionCall\":{\"name\":\"sum\",\"args\":{\"a\":1}}}]}}],"
+        "\"usageMetadata\":{\"promptTokenCount\":4,\"candidatesTokenCount\":6,\"totalTokenCount\":10,\"thoughtsTokenCount\":2}}";
+    cm_http_response_t hresp = { .http_status = 200, .body = rbody, .body_len = strlen(rbody) };
+    cm_result_t res = {0};
+    if (v->decode_response(NULL, &hresp, &res, &alloc, &err) != CM_OK) return 1;
+    ok = ok && strcmp(res.request_id.data, "gem_1") == 0 &&
+         strcmp(res.thinking_text.data, "reason") == 0 &&
+         strcmp(res.thinking_signature.data, "gsig") == 0 &&
+         strcmp(res.message_text.data, "world") == 0 &&
+         res.tool_call_count == 1 &&
+         strcmp(res.tool_calls[0].id.data, "gemini_call_0") == 0 &&
+         res.finish_reason == CM_FINISH_TOOL_CALL &&
+         res.usage.reasoning_tokens == 2;
+    cm_result_free(&res);
+    cm_error_cleanup(&err);
+    return (ok && pctx.live == 0) ? 0 : 1;
+}
+
+static int test_dashscope(void) {
+    p_ctx_t pctx = {0};
+    cm_allocator_t alloc = { &pctx, pmalloc, prealloc, pfree };
+    const cm_protocol_adapter_vtable_t *v = cm_adapter_lookup(CM_PROTOCOL_DASHSCOPE);
+    if (!v || v->stream_framing != CM_STREAM_FRAMING_SSE) return 1;
+
+    cm_content_part_t up; cm_content_part_init(&up, CM_PART_TEXT);
+    up.as.text = CM_STR_LIT("hello qwen");
+    cm_message_t msg; cm_message_init(&msg, CM_ROLE_USER);
+    msg.parts = &up; msg.part_count = 1;
+    cm_chat_request_t req; cm_chat_request_init(&req);
+    req.messages = &msg; req.message_count = 1;
+    cm_operation_t op = {
+        .op_type = CM_OP_CHAT, .chat_request = &req,
+        .base_url = CM_STR_LIT("https://dashscope.aliyuncs.com"),
+        .remote_model = CM_STR_LIT("qwen-plus"),
+        .stream = true, .allocator = &alloc,
+    };
+    cm_credential_t cred = { .raw_secret = "sk-ds-1", .raw_secret_len = 7 };
+    cm_http_request_t hreq;
+    cm_error_t err; cm_error_init(&err, &alloc);
+    if (v->encode_request(NULL, &op, &cred, &hreq, &err) != CM_OK) return 1;
+    int ok = strcmp(hreq.url, "https://dashscope.aliyuncs.com/api/v1/services/aigc/text-generation/generation") == 0 &&
+             hreq.header_count == 3 &&
+             strcmp(hreq.headers[2], "X-DashScope-SSE: enable") == 0;
+    v->free_http_request(NULL, &hreq);
+
+    const char *ebody = "{\"code\":\"InvalidApiKey\",\"message\":\"bad key\",\"request_id\":\"ds_err_1\"}";
+    cm_http_response_t eresp = { .http_status = 401, .body = ebody, .body_len = strlen(ebody) };
+    cm_status_t erc = v->decode_error(NULL, &eresp, &err);
+    ok = ok && erc == CM_ERR_AUTH &&
+         strcmp(err.provider_code.data, "InvalidApiKey") == 0 &&
+         strcmp(err.request_id.data, "ds_err_1") == 0;
+    cm_error_cleanup(&err);
+    return (ok && pctx.live == 0) ? 0 : 1;
+}
+
+static int test_ollama(void) {
+    p_ctx_t pctx = {0};
+    cm_allocator_t alloc = { &pctx, pmalloc, prealloc, pfree };
+    const cm_protocol_adapter_vtable_t *v = cm_adapter_lookup(CM_PROTOCOL_OLLAMA);
+    if (!v || v->stream_framing != CM_STREAM_FRAMING_NDJSON) return 1;
+
+    cm_content_part_t up; cm_content_part_init(&up, CM_PART_TEXT);
+    up.as.text = CM_STR_LIT("hi local");
+    cm_message_t msg; cm_message_init(&msg, CM_ROLE_USER);
+    msg.parts = &up; msg.part_count = 1;
+    cm_chat_request_t req; cm_chat_request_init(&req);
+    req.messages = &msg; req.message_count = 1;
+    req.options.has_max_output_tokens = true;
+    req.options.max_output_tokens = 128;
+
+    cm_operation_t op = {
+        .op_type = CM_OP_CHAT, .chat_request = &req,
+        .base_url = CM_STR_LIT("http://127.0.0.1:11434"),
+        .remote_model = CM_STR_LIT("qwen3:8b"),
+        .stream = true, .allocator = &alloc,
+    };
+    cm_credential_t cred = { .raw_secret = NULL, .raw_secret_len = 0 }; /* 无凭证 */
+    cm_http_request_t hreq;
+    cm_error_t err; cm_error_init(&err, &alloc);
+    if (v->encode_request(NULL, &op, &cred, &hreq, &err) != CM_OK) return 1;
+    int ok = strcmp(hreq.url, "http://127.0.0.1:11434/api/chat") == 0 &&
+             hreq.header_count == 1;
+    v->free_http_request(NULL, &hreq);
+
+    void *st = NULL;
+    if (v->stream_state_create(NULL, &alloc, &st, &err) != CM_OK) return 1;
+    acc_t acc = {0};
+    bridge_t br = { v, st, &acc, &err };
+    cm_stream_framer_config_t fc; cm_stream_framer_config_init(&fc);
+    fc.framing = v->stream_framing; fc.allocator = &alloc;
+    cm_stream_framer_t *fr = cm_stream_framer_create(&fc, &err);
+    const char *ndjson =
+        "{\"message\":{\"role\":\"assistant\",\"thinking\":\"think\"},\"done\":false}\n"
+        "{\"message\":{\"role\":\"assistant\",\"content\":\"ans\",\"tool_calls\":[{\"function\":{\"name\":\"ping\",\"arguments\":{\"n\":1}}}]},\"done\":false}\n"
+        "{\"done\":true,\"done_reason\":\"stop\",\"prompt_eval_count\":7,\"eval_count\":9}\n";
+    if (cm_stream_framer_feed(fr, ndjson, strlen(ndjson), on_frame, &br) != CM_OK) return 1;
+    cm_stream_framer_flush(fr, on_frame, &br);
+    cm_stream_framer_destroy(fr);
+    v->stream_state_destroy(NULL, st);
+
+    ok = ok && strcmp(acc.thinking, "think") == 0 &&
+         strcmp(acc.text, "ans") == 0 &&
+         acc.got_ready && strcmp(acc.tool_name, "ping") == 0 &&
+         strcmp(acc.tool_args, "{\"n\":1}") == 0 &&
+         acc.got_usage && acc.usage.total_tokens == 16 &&
+         acc.got_finish && acc.finish_reason == CM_FINISH_TOOL_CALL;
+
+    cm_error_cleanup(&err);
+    return (ok && pctx.live == 0) ? 0 : 1;
+}
+
+int main(void) {
+    if (test_anthropic() != 0) { fprintf(stderr, "anthropic test failed\n"); return 1; }
+    if (test_gemini() != 0) { fprintf(stderr, "gemini test failed\n"); return 1; }
+    if (test_dashscope() != 0) { fprintf(stderr, "dashscope test failed\n"); return 1; }
+    if (test_ollama() != 0) { fprintf(stderr, "ollama test failed\n"); return 1; }
+    printf("test_all_providers: all 4 protocol suites passed\n");
+    return 0;
+}

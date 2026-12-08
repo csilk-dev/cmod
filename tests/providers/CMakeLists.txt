@@ -10,3 +10,14 @@ if(CMODEL_BUILD_OPENAI)
         ${CMODEL_SRC_DIR}/stream)
     add_test(NAME cm_provider_openai_tests COMMAND cm_provider_openai_tests)
 endif()
+
+if(CMODEL_BUILD_ANTHROPIC AND CMODEL_BUILD_GEMINI AND CMODEL_BUILD_DASHSCOPE AND CMODEL_BUILD_OLLAMA)
+    add_executable(cm_provider_all_tests test_all_providers.c)
+    target_link_libraries(cm_provider_all_tests PRIVATE ${CMODEL_LIB_TARGET} yyjson::yyjson)
+    target_include_directories(cm_provider_all_tests PRIVATE
+        ${CMODEL_SRC_DIR}/provider
+        ${CMODEL_SRC_DIR}/error
+        ${CMODEL_SRC_DIR}/transport
+        ${CMODEL_SRC_DIR}/stream)
+    add_test(NAME cm_provider_all_tests COMMAND cm_provider_all_tests)
+endif()
