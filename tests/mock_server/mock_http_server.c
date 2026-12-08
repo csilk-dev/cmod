@@ -89,6 +89,101 @@ static void handle_client(cm_mock_server_t *srv, int cfd) {
             send_json(cfd, 200, "OK", "",
                       "{\"request_id\":\"rr_mock\",\"output\":{\"results\":[{\"index\":1,\"relevance_score\":0.88}]}}");
         }
+    } else if (strncmp(buf, "POST /v1/responses", 18) == 0) {
+        if (!has_auth) {
+            send_json(cfd, 401, "Unauthorized", "", "{\"error\":{\"message\":\"no auth\",\"code\":\"unauthorized\"}}");
+        } else if (strstr(body, "\"stream\":true") != NULL) {
+            const char *hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+            send_all(cfd, hdr, strlen(hdr));
+            const char *evs =
+                "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_m1\"}}\n\n"
+                "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"hi resp\"}\n\n"
+                "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_m1\",\"status\":\"completed\",\"usage\":{\"input_tokens\":2,\"output_tokens\":2,\"total_tokens\":4}}}\n\n";
+            send_all(cfd, evs, strlen(evs));
+        } else {
+            send_json(cfd, 200, "OK", "",
+                      "{\"id\":\"resp_m0\",\"status\":\"completed\",\"model\":\"gpt-4.1\","
+                      "\"output\":[{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"ok resp\"}]}],"
+                      "\"usage\":{\"input_tokens\":3,\"output_tokens\":2,\"total_tokens\":5}}");
+        }
+    } else if (strncmp(buf, "POST /v1/messages", 17) == 0) {
+        bool ant_ok = (strstr(buf, "x-api-key: sk-live") != NULL || strstr(buf, "X-Api-Key: sk-live") != NULL) &&
+                      (strstr(buf, "anthropic-version: 2023-06-01") != NULL || strstr(buf, "Anthropic-Version: 2023-06-01") != NULL);
+        if (!ant_ok) {
+            send_json(cfd, 401, "Unauthorized", "", "{\"type\":\"error\",\"error\":{\"type\":\"authentication_error\",\"message\":\"bad ant key\"}}");
+        } else if (strstr(body, "\"stream\":true") != NULL) {
+            const char *hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+            send_all(cfd, hdr, strlen(hdr));
+            const char *evs =
+                "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_m1\",\"usage\":{\"input_tokens\":3}}}\n\n"
+                "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\"}}\n\n"
+                "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hi ant\"}}\n\n"
+                "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":4}}\n\n";
+            send_all(cfd, evs, strlen(evs));
+        } else {
+            send_json(cfd, 200, "OK", "",
+                      "{\"id\":\"msg_m0\",\"model\":\"claude-sonnet\",\"stop_reason\":\"end_turn\","
+                      "\"content\":[{\"type\":\"thinking\",\"thinking\":\"t\",\"signature\":\"s1\"},{\"type\":\"text\",\"text\":\"ok ant\"}],"
+                      "\"usage\":{\"input_tokens\":3,\"output_tokens\":4}}");
+        }
+    } else if (strncmp(buf, "POST /v1beta/models/", 20) == 0) {
+        bool gem_ok = (strstr(buf, "x-goog-api-key: sk-live") != NULL || strstr(buf, "X-Goog-Api-Key: sk-live") != NULL);
+        if (!gem_ok) {
+            send_json(cfd, 401, "Unauthorized", "", "{\"error\":{\"status\":\"UNAUTHENTICATED\",\"message\":\"bad gem key\"}}");
+        } else if (strstr(buf, ":streamGenerateContent") != NULL) {
+            const char *hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+            send_all(cfd, hdr, strlen(hdr));
+            const char *evs =
+                "data: {\"responseId\":\"gem_s1\",\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"hi gem\"}]}}]}\n\n"
+                "data: {\"responseId\":\"gem_s1\",\"candidates\":[{\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":2,\"candidatesTokenCount\":2,\"totalTokenCount\":4}}\n\n";
+            send_all(cfd, evs, strlen(evs));
+        } else {
+            send_json(cfd, 200, "OK", "",
+                      "{\"responseId\":\"gem_0\",\"modelVersion\":\"gemini-2.5-flash\","
+                      "\"candidates\":[{\"finishReason\":\"STOP\",\"content\":{\"parts\":[{\"text\":\"ok gem\"}]}}],"
+                      "\"usageMetadata\":{\"promptTokenCount\":2,\"candidatesTokenCount\":2,\"totalTokenCount\":4}}");
+        }
+    } else if (strncmp(buf, "POST /api/v1/services/aigc/text-generation/generation", 53) == 0) {
+        if (!has_auth) {
+            send_json(cfd, 401, "Unauthorized", "", "{\"code\":\"InvalidApiKey\",\"message\":\"bad key\",\"request_id\":\"ds_401\"}");
+        } else if (strstr(buf, "X-DashScope-SSE: enable") != NULL || strstr(buf, "x-dashscope-sse: enable") != NULL) {
+            const char *hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+            send_all(cfd, hdr, strlen(hdr));
+            const char *evs =
+                "event: result\ndata: {\"request_id\":\"ds_s1\",\"output\":{\"choices\":[{\"message\":{\"content\":\"hi ds\"}}]}}\n\n"
+                "event: result\ndata: {\"request_id\":\"ds_s1\",\"output\":{\"choices\":[{\"finish_reason\":\"stop\",\"message\":{\"content\":\"\"}}]},\"usage\":{\"input_tokens\":2,\"output_tokens\":2,\"total_tokens\":4}}\n\n";
+            send_all(cfd, evs, strlen(evs));
+        } else {
+            send_json(cfd, 200, "OK", "",
+                      "{\"request_id\":\"ds_0\",\"output\":{\"choices\":[{\"finish_reason\":\"stop\",\"message\":{\"content\":\"ok ds\"}}]},"
+                      "\"usage\":{\"input_tokens\":2,\"output_tokens\":2,\"total_tokens\":4}}");
+        }
+    } else if (strncmp(buf, "POST /api/chat", 14) == 0) {
+        if (strstr(body, "\"stream\":true") != NULL) {
+            const char *hdr = "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nConnection: close\r\n\r\n";
+            send_all(cfd, hdr, strlen(hdr));
+            const char *nd =
+                "{\"model\":\"qwen3\",\"message\":{\"role\":\"assistant\",\"content\":\"hi \"},\"done\":false}\n"
+                "{\"model\":\"qwen3\",\"message\":{\"role\":\"assistant\",\"content\":\"ollama\"},\"done\":false}\n"
+                "{\"model\":\"qwen3\",\"done\":true,\"done_reason\":\"stop\",\"prompt_eval_count\":3,\"eval_count\":4}\n";
+            send_all(cfd, nd, strlen(nd));
+        } else {
+            send_json(cfd, 200, "OK", "",
+                      "{\"model\":\"qwen3\",\"done\":true,\"done_reason\":\"stop\","
+                      "\"message\":{\"role\":\"assistant\",\"content\":\"ok ollama\"},"
+                      "\"prompt_eval_count\":3,\"eval_count\":4}");
+        }
+    } else if (strstr(body, "\"timeout-slow\"") != NULL) {
+        struct timespec ts = { .tv_sec = 0, .tv_nsec = 250000000L };
+        nanosleep(&ts, NULL);
+        send_json(cfd, 200, "OK", "", "{\"id\":\"late\",\"choices\":[{\"finish_reason\":\"stop\",\"message\":{\"content\":\"late\"}}]}");
+    } else if (strstr(body, "\"check-extra-hdr\"") != NULL) {
+        if (strstr(buf, "X-Custom-Trace: trace-123") == NULL && strstr(buf, "x-custom-trace: trace-123") == NULL) {
+            send_json(cfd, 400, "Bad Request", "", "{\"error\":{\"message\":\"missing custom header\",\"code\":\"bad_hdr\"}}");
+        } else {
+            send_json(cfd, 200, "OK", "",
+                      "{\"id\":\"hdr_ok\",\"model\":\"gpt-4o\",\"choices\":[{\"finish_reason\":\"stop\",\"message\":{\"content\":\"hdr ok\"}}]}");
+        }
     } else if (strstr(body, "\"stream-mid-error\"") != NULL) {
         const char *hdr =
             "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";

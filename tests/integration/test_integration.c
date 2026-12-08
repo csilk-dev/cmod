@@ -72,6 +72,82 @@ static cm_client_t *make_test_client(uint16_t port) {
     mr.capabilities.supported = CM_CAP_RERANK;
     cm_client_add_model(c, &mr, NULL);
 
+    cm_model_config_t mds; cm_model_config_init(&mds);
+    mds.id = CM_STR_LIT("ds-chat"); mds.endpoint_id = CM_STR_LIT("ds");
+    mds.remote_model = CM_STR_LIT("qwen-plus");
+    mds.capabilities.known = CM_CAP_CHAT | CM_CAP_STREAM;
+    mds.capabilities.supported = CM_CAP_CHAT | CM_CAP_STREAM;
+    cm_client_add_model(c, &mds, NULL);
+
+#ifdef CMODEL_HAVE_OPENAI_RESPONSES
+    cm_endpoint_config_t ep_or; cm_endpoint_config_init(&ep_or);
+    ep_or.id = CM_STR_LIT("or"); ep_or.protocol = CM_PROTOCOL_OPENAI_RESPONSES;
+    ep_or.base_url = cm_str_from_cstr(url_v1); ep_or.credential_provider = cred_provider;
+    cm_client_add_endpoint(c, &ep_or, NULL);
+    cm_model_config_t mor; cm_model_config_init(&mor);
+    mor.id = CM_STR_LIT("resp-ok"); mor.endpoint_id = CM_STR_LIT("or");
+    mor.remote_model = CM_STR_LIT("gpt-4.1");
+    mor.capabilities.known = CM_CAP_CHAT | CM_CAP_STREAM;
+    mor.capabilities.supported = CM_CAP_CHAT | CM_CAP_STREAM;
+    cm_client_add_model(c, &mor, NULL);
+#endif
+
+#ifdef CMODEL_HAVE_ANTHROPIC
+    cm_endpoint_config_t ep_ant; cm_endpoint_config_init(&ep_ant);
+    ep_ant.id = CM_STR_LIT("ant"); ep_ant.protocol = CM_PROTOCOL_ANTHROPIC;
+    ep_ant.base_url = cm_str_from_cstr(url_ds); ep_ant.credential_provider = cred_provider;
+    cm_client_add_endpoint(c, &ep_ant, NULL);
+    cm_model_config_t mant; cm_model_config_init(&mant);
+    mant.id = CM_STR_LIT("ant-ok"); mant.endpoint_id = CM_STR_LIT("ant");
+    mant.remote_model = CM_STR_LIT("claude-sonnet");
+    mant.capabilities.known = CM_CAP_CHAT | CM_CAP_STREAM;
+    mant.capabilities.supported = CM_CAP_CHAT | CM_CAP_STREAM;
+    cm_client_add_model(c, &mant, NULL);
+#endif
+
+#ifdef CMODEL_HAVE_GEMINI
+    cm_endpoint_config_t ep_gem; cm_endpoint_config_init(&ep_gem);
+    ep_gem.id = CM_STR_LIT("gem"); ep_gem.protocol = CM_PROTOCOL_GEMINI;
+    ep_gem.base_url = cm_str_from_cstr(url_ds); ep_gem.credential_provider = cred_provider;
+    cm_client_add_endpoint(c, &ep_gem, NULL);
+    cm_model_config_t mgem; cm_model_config_init(&mgem);
+    mgem.id = CM_STR_LIT("gem-ok"); mgem.endpoint_id = CM_STR_LIT("gem");
+    mgem.remote_model = CM_STR_LIT("gemini-2.5-flash");
+    mgem.capabilities.known = CM_CAP_CHAT | CM_CAP_STREAM;
+    mgem.capabilities.supported = CM_CAP_CHAT | CM_CAP_STREAM;
+    cm_client_add_model(c, &mgem, NULL);
+#endif
+
+#ifdef CMODEL_HAVE_OLLAMA
+    cm_endpoint_config_t ep_ol; cm_endpoint_config_init(&ep_ol);
+    ep_ol.id = CM_STR_LIT("ol"); ep_ol.protocol = CM_PROTOCOL_OLLAMA;
+    ep_ol.base_url = cm_str_from_cstr(url_ds); /* 无凭证本地调用 */
+    cm_client_add_endpoint(c, &ep_ol, NULL);
+    cm_model_config_t mol; cm_model_config_init(&mol);
+    mol.id = CM_STR_LIT("ol-ok"); mol.endpoint_id = CM_STR_LIT("ol");
+    mol.remote_model = CM_STR_LIT("qwen3");
+    mol.capabilities.known = CM_CAP_CHAT | CM_CAP_STREAM;
+    mol.capabilities.supported = CM_CAP_CHAT | CM_CAP_STREAM;
+    cm_client_add_model(c, &mol, NULL);
+#endif
+
+    cm_endpoint_config_t ep_cfg; cm_endpoint_config_init(&ep_cfg);
+    ep_cfg.id = CM_STR_LIT("oa-cfg"); ep_cfg.protocol = CM_PROTOCOL_OPENAI_CHAT;
+    ep_cfg.base_url = cm_str_from_cstr(url_v1); ep_cfg.credential_provider = cred_provider;
+    ep_cfg.request_timeout_ms = 80;
+    ep_cfg.extra_headers_json = CM_STR_LIT("{\"X-Custom-Trace\":\"trace-123\"}");
+    cm_client_add_endpoint(c, &ep_cfg, NULL);
+    cm_model_config_t m_hdr; cm_model_config_init(&m_hdr);
+    m_hdr.id = CM_STR_LIT("check-extra-hdr"); m_hdr.endpoint_id = CM_STR_LIT("oa-cfg");
+    m_hdr.remote_model = CM_STR_LIT("check-extra-hdr");
+    m_hdr.capabilities.known = CM_CAP_CHAT; m_hdr.capabilities.supported = CM_CAP_CHAT;
+    cm_client_add_model(c, &m_hdr, NULL);
+    cm_model_config_t m_to; cm_model_config_init(&m_to);
+    m_to.id = CM_STR_LIT("timeout-slow"); m_to.endpoint_id = CM_STR_LIT("oa-cfg");
+    m_to.remote_model = CM_STR_LIT("timeout-slow");
+    m_to.capabilities.known = CM_CAP_CHAT; m_to.capabilities.supported = CM_CAP_CHAT;
+    cm_client_add_model(c, &m_to, NULL);
+
     cm_client_start(c, NULL);
     return c;
 }
@@ -190,6 +266,81 @@ static int test_sync_e2e(cm_mock_server_t *srv, cm_client_t *c) {
     sync_stream_acc_t sacc_mid = {0};
     rc = cm_chat_stream(c, &req, NULL, on_sync_ev, &sacc_mid, &err);
     ok = ok && rc == CM_ERR_PROTOCOL;
+
+    /* 8. extra_headers_json 与 provider_metadata_json 端到端 */
+    cm_error_reset(&err);
+    req.model_id = CM_STR_LIT("check-extra-hdr");
+    resp = NULL;
+    rc = cm_chat(c, &req, NULL, &resp, &err);
+    if (rc == CM_OK && resp) {
+        const cm_message_t *m = cm_chat_response_get_message(resp);
+        cm_str_view_t meta = cm_chat_response_get_provider_metadata(resp);
+        ok = ok && m && m->part_count == 1 && strcmp(m->parts[0].as.text.data, "hdr ok") == 0 &&
+             meta.data && strstr(meta.data, "\"gpt-4o\"") != NULL;
+        cm_chat_response_destroy(resp);
+    } else {
+        ok = 0;
+    }
+
+    /* 9. request_timeout_ms 超时映射为 CM_ERR_TIMEOUT */
+    cm_error_reset(&err);
+    req.model_id = CM_STR_LIT("timeout-slow");
+    resp = NULL;
+    ok = ok && cm_chat(c, &req, NULL, &resp, &err) == CM_ERR_TIMEOUT && resp == NULL;
+
+    /* 10. 其余 5 大协议真实 HTTP 同步 + 流式端到端 */
+    struct {
+        const char *model;
+        const char *expect_sync;
+        const char *expect_stream;
+    } proto_cases[] = {
+        { "ds-chat", "ok ds", "hi ds" },
+#ifdef CMODEL_HAVE_OPENAI_RESPONSES
+        { "resp-ok", "ok resp", "hi resp" },
+#endif
+#ifdef CMODEL_HAVE_ANTHROPIC
+        { "ant-ok", "ok ant", "hi ant" },
+#endif
+#ifdef CMODEL_HAVE_GEMINI
+        { "gem-ok", "ok gem", "hi gem" },
+#endif
+#ifdef CMODEL_HAVE_OLLAMA
+        { "ol-ok", "ok ollama", "hi ollama" },
+#endif
+    };
+    for (size_t i = 0; i < sizeof(proto_cases) / sizeof(proto_cases[0]); i++) {
+        cm_error_reset(&err);
+        req.model_id = cm_str_from_cstr(proto_cases[i].model);
+        resp = NULL;
+        rc = cm_chat(c, &req, NULL, &resp, &err);
+        if (rc != CM_OK || !resp) {
+            fprintf(stderr, "proto %s sync failed: %d\n", proto_cases[i].model, rc);
+            ok = 0;
+            break;
+        }
+        const cm_message_t *pm = cm_chat_response_get_message(resp);
+        bool text_match = false;
+        if (pm) {
+            for (size_t j = 0; j < pm->part_count; j++) {
+                if (pm->parts[j].type == CM_PART_TEXT &&
+                    strcmp(pm->parts[j].as.text.data, proto_cases[i].expect_sync) == 0) {
+                    text_match = true;
+                }
+            }
+        }
+        cm_chat_response_destroy(resp);
+        if (!text_match) { ok = 0; break; }
+
+        cm_error_reset(&err);
+        sync_stream_acc_t pacc = {0};
+        rc = cm_chat_stream(c, &req, NULL, on_sync_ev, &pacc, &err);
+        if (rc != CM_OK || strcmp(pacc.text, proto_cases[i].expect_stream) != 0 || !pacc.got_finish) {
+            fprintf(stderr, "proto %s stream failed: rc=%d text='%s' fin=%d\n",
+                    proto_cases[i].model, rc, pacc.text, pacc.got_finish);
+            ok = 0;
+            break;
+        }
+    }
 
     cm_error_cleanup(&err);
     return ok ? 0 : 1;
@@ -440,6 +591,126 @@ static int test_async_libuv(cm_mock_server_t *srv, cm_client_t *c) {
     cm_error_cleanup(&err);
     return ok ? 0 : 1;
 }
+
+#define E2E_MAGIC 0xABCD9876543210EFULL
+typedef struct { uint64_t magic; } e2e_hdr_t;
+typedef struct { size_t live; } e2e_pctx_t;
+
+static void *e2e_malloc(void *ctx, size_t sz) {
+    e2e_pctx_t *c = (e2e_pctx_t *)ctx;
+    e2e_hdr_t *h = (e2e_hdr_t *)malloc(sizeof(e2e_hdr_t) + (sz ? sz : 1));
+    if (!h) return NULL;
+    h->magic = E2E_MAGIC;
+    c->live++;
+    return (void *)(h + 1);
+}
+static void *e2e_realloc(void *ctx, void *ptr, size_t sz) {
+    if (!ptr) return e2e_malloc(ctx, sz);
+    e2e_hdr_t *old = ((e2e_hdr_t *)ptr) - 1;
+    if (old->magic != E2E_MAGIC) abort();
+    e2e_hdr_t *nh = (e2e_hdr_t *)realloc(old, sizeof(e2e_hdr_t) + (sz ? sz : 1));
+    return nh ? (void *)(nh + 1) : NULL;
+}
+static void e2e_free(void *ctx, void *ptr) {
+    if (!ptr) return;
+    e2e_pctx_t *c = (e2e_pctx_t *)ctx;
+    e2e_hdr_t *h = ((e2e_hdr_t *)ptr) - 1;
+    if (h->magic != E2E_MAGIC) abort();
+    h->magic = 0;
+    c->live--;
+    free(h);
+}
+
+static int test_poison_client_e2e(cm_mock_server_t *srv) {
+    e2e_pctx_t pctx = {0};
+    cm_allocator_t alloc = { &pctx, e2e_malloc, e2e_realloc, e2e_free };
+    cm_error_t err; cm_error_init(&err, &alloc);
+
+    cm_client_config_t cfg; cm_client_config_init(&cfg);
+    cfg.allocator = alloc;
+    cm_client_t *c = cm_client_create(&cfg, &err);
+    if (!c) return 1;
+
+    uint16_t port = cm_mock_server_port(srv);
+    char url_v1[128], url_root[128];
+    snprintf(url_v1, sizeof(url_v1), "http://127.0.0.1:%u/v1", port);
+    snprintf(url_root, sizeof(url_root), "http://127.0.0.1:%u", port);
+
+    cm_endpoint_config_t ep; cm_endpoint_config_init(&ep);
+    ep.id = CM_STR_LIT("oa"); ep.protocol = CM_PROTOCOL_OPENAI_CHAT;
+    ep.base_url = cm_str_from_cstr(url_v1); ep.credential_provider = cred_provider;
+    ep.extra_headers_json = CM_STR_LIT("{\"X-Custom-Trace\":\"trace-123\"}");
+    cm_client_add_endpoint(c, &ep, &err);
+
+    cm_model_config_t mc; cm_model_config_init(&mc);
+    mc.id = CM_STR_LIT("gpt-ok"); mc.endpoint_id = CM_STR_LIT("oa");
+    mc.remote_model = CM_STR_LIT("gpt-ok");
+    mc.capabilities.known = CM_CAP_CHAT | CM_CAP_STREAM;
+    mc.capabilities.supported = CM_CAP_CHAT | CM_CAP_STREAM;
+    cm_client_add_model(c, &mc, &err);
+
+#ifdef CMODEL_HAVE_OLLAMA
+    cm_endpoint_config_t ep_ol; cm_endpoint_config_init(&ep_ol);
+    ep_ol.id = CM_STR_LIT("ol"); ep_ol.protocol = CM_PROTOCOL_OLLAMA;
+    ep_ol.base_url = cm_str_from_cstr(url_root);
+    cm_client_add_endpoint(c, &ep_ol, &err);
+    cm_model_config_t mol; cm_model_config_init(&mol);
+    mol.id = CM_STR_LIT("ol-ok"); mol.endpoint_id = CM_STR_LIT("ol");
+    mol.remote_model = CM_STR_LIT("qwen3");
+    mol.capabilities.known = CM_CAP_CHAT | CM_CAP_STREAM;
+    mol.capabilities.supported = CM_CAP_CHAT | CM_CAP_STREAM;
+    cm_client_add_model(c, &mol, &err);
+#endif
+
+    cm_client_start(c, &err);
+
+    cm_content_part_t part; cm_content_part_init(&part, CM_PART_TEXT);
+    part.as.text = CM_STR_LIT("poison");
+    cm_message_t msg; cm_message_init(&msg, CM_ROLE_USER);
+    msg.parts = &part; msg.part_count = 1;
+    cm_chat_request_t req; cm_chat_request_init(&req);
+    req.model_id = CM_STR_LIT("gpt-ok");
+    req.messages = &msg; req.message_count = 1;
+
+    int ok = 1;
+    cm_chat_response_t *resp = NULL;
+    if (cm_chat(c, &req, NULL, &resp, &err) != CM_OK || !resp) ok = 0;
+    cm_chat_response_destroy(resp);
+
+    sync_stream_acc_t sacc = {0};
+    if (cm_chat_stream(c, &req, NULL, on_sync_ev, &sacc, &err) != CM_OK ||
+        strcmp(sacc.text, "hi sse") != 0) ok = 0;
+
+    uv_loop_t loop; uv_loop_init(&loop);
+    if (cm_uv_attach(c, &loop, &err) != CM_OK) ok = 0;
+
+    async_res_t ar = {0};
+    if (cm_chat_async(c, &req, on_async_chat_done, &ar, NULL, &err) != CM_OK) ok = 0;
+#ifdef CMODEL_HAVE_OLLAMA
+    req.model_id = CM_STR_LIT("ol-ok");
+    stream_async_pair_t ol_pair = {0};
+    if (cm_chat_stream_async(c, &req, on_async_stream_ev, on_async_stream_done,
+                             &ol_pair, NULL, &err) != CM_OK) ok = 0;
+#endif
+    uv_run(&loop, UV_RUN_DEFAULT);
+    ok = ok && ar.done_count == 1 && ar.status == CM_OK && strcmp(ar.text, "hello ok") == 0;
+#ifdef CMODEL_HAVE_OLLAMA
+    ok = ok && ol_pair.done.done_count == 1 && ol_pair.done.status == CM_OK &&
+         strcmp(ol_pair.stream.text, "hi ollama") == 0 && ol_pair.stream.got_finish;
+#endif
+
+    if (cm_uv_detach(c, &err) != CM_OK) ok = 0;
+    uv_run(&loop, UV_RUN_DEFAULT);
+    if (uv_loop_close(&loop) != 0) ok = 0;
+
+    cm_client_destroy(c);
+    cm_error_cleanup(&err);
+    if (pctx.live != 0) {
+        fprintf(stderr, "poison client e2e leaked %zu allocations!\n", pctx.live);
+        ok = 0;
+    }
+    return ok ? 0 : 1;
+}
 #endif
 
 int main(void) {
@@ -451,6 +722,7 @@ int main(void) {
     int rc = test_sync_e2e(srv, c);
 #if defined(CMOD_HAVE_LIBUV) && CMOD_HAVE_LIBUV
     if (rc == 0) rc = test_async_libuv(srv, c);
+    if (rc == 0) rc = test_poison_client_e2e(srv);
 #endif
 
     cm_client_destroy(c);
