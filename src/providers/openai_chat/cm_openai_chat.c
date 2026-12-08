@@ -88,18 +88,19 @@ static bool encode_message(yyjson_mut_doc *doc, yyjson_mut_val *arr,
         yyjson_mut_obj_add_strncpy(doc, obj, "content", tbuf, tlen);
         a->free_fn(a->ctx, tbuf);
     } else if (msg->part_count > 0) {
-        bool has_image = false;
+        bool has_rich_media = false;
         size_t text_parts = 0;
         for (size_t i = 0; i < msg->part_count; i++) {
-            if (msg->parts[i].type == CM_PART_IMAGE_URL ||
-                msg->parts[i].type == CM_PART_IMAGE_DATA) {
-                has_image = true;
-            } else if (msg->parts[i].type == CM_PART_TEXT &&
+            cm_part_type_t pt = msg->parts[i].type;
+            if (pt == CM_PART_IMAGE_URL || pt == CM_PART_IMAGE_DATA ||
+                pt == CM_PART_AUDIO_DATA || pt == CM_PART_FILE_DATA) {
+                has_rich_media = true;
+            } else if (pt == CM_PART_TEXT &&
                        msg->parts[i].as.text.data != NULL) {
                 text_parts++;
             }
         }
-        if (!has_image) {
+        if (!has_rich_media) {
             if (text_parts == 1 && msg->part_count == 1) {
                 cm_yy_add_view(doc, obj, "content", msg->parts[0].as.text);
             } else if (text_parts > 0) {
@@ -144,6 +145,34 @@ static bool encode_message(yyjson_mut_doc *doc, yyjson_mut_val *arr,
                     yyjson_mut_obj_add_strncpy(doc, iu, "url", uri, uri_len);
                     a->free_fn(a->ctx, uri);
                     yyjson_mut_obj_add_val(doc, item, "image_url", iu);
+                    yyjson_mut_arr_add_val(carr, item);
+                } else if (p->type == CM_PART_AUDIO_DATA &&
+                           p->as.media_data.bytes.data != NULL) {
+                    size_t b64_len = 0;
+                    char *b64 = cm_base64_encode(a, p->as.media_data.bytes.data,
+                                                 p->as.media_data.bytes.len, &b64_len);
+                    if (b64 == NULL) return false;
+                    yyjson_mut_val *item = yyjson_mut_obj(doc);
+                    yyjson_mut_val *ia = yyjson_mut_obj(doc);
+                    yyjson_mut_obj_add_strcpy(doc, item, "type", "input_audio");
+                    yyjson_mut_obj_add_strncpy(doc, ia, "data", b64, b64_len);
+                    yyjson_mut_obj_add_strcpy(doc, ia, "format",
+                                              cm_audio_format_from_mime(p->as.media_data.mime_type));
+                    a->free_fn(a->ctx, b64);
+                    yyjson_mut_obj_add_val(doc, item, "input_audio", ia);
+                    yyjson_mut_arr_add_val(carr, item);
+                } else if (p->type == CM_PART_FILE_DATA &&
+                           p->as.media_data.bytes.data != NULL) {
+                    size_t uri_len = 0;
+                    char *uri = cm_build_media_data_uri(a, &p->as.media_data,
+                                                        CM_STR_LIT("application/pdf"), &uri_len);
+                    if (uri == NULL) return false;
+                    yyjson_mut_val *item = yyjson_mut_obj(doc);
+                    yyjson_mut_val *fo = yyjson_mut_obj(doc);
+                    yyjson_mut_obj_add_strcpy(doc, item, "type", "file");
+                    yyjson_mut_obj_add_strncpy(doc, fo, "file_data", uri, uri_len);
+                    a->free_fn(a->ctx, uri);
+                    yyjson_mut_obj_add_val(doc, item, "file", fo);
                     yyjson_mut_arr_add_val(carr, item);
                 }
             }

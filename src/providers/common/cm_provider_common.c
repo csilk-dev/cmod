@@ -339,15 +339,19 @@ char *cm_msg_concat_text(const cm_allocator_t *a, const cm_message_t *m, size_t 
     return buf;
 }
 
-char *cm_build_image_data_uri(const cm_allocator_t *a,
-                              const cm_media_data_part_t *md, size_t *out_len) {
+char *cm_build_media_data_uri(const cm_allocator_t *a,
+                              const cm_media_data_part_t *md,
+                              cm_str_view_t fallback_mime,
+                              size_t *out_len) {
     if (md == NULL || md->bytes.data == NULL) return NULL;
     const cm_allocator_t *al = cm_resolve_allocator(a);
     size_t b64_len = 0;
     char *b64 = cm_base64_encode(al, md->bytes.data, md->bytes.len, &b64_len);
     if (b64 == NULL) return NULL;
     cm_str_view_t mime = (md->mime_type.data != NULL && md->mime_type.len > 0)
-        ? md->mime_type : CM_STR_LIT("image/png");
+        ? md->mime_type
+        : ((fallback_mime.data != NULL && fallback_mime.len > 0)
+               ? fallback_mime : CM_STR_LIT("image/png"));
     size_t uri_len = 5 + mime.len + 8 + b64_len;
     char *uri = al->malloc_fn(al->ctx, uri_len + 1);
     if (uri == NULL) {
@@ -362,6 +366,21 @@ char *cm_build_image_data_uri(const cm_allocator_t *a,
     al->free_fn(al->ctx, b64);
     if (out_len != NULL) *out_len = uri_len;
     return uri;
+}
+
+char *cm_build_image_data_uri(const cm_allocator_t *a,
+                              const cm_media_data_part_t *md, size_t *out_len) {
+    return cm_build_media_data_uri(a, md, CM_STR_LIT("image/png"), out_len);
+}
+
+const char *cm_audio_format_from_mime(cm_str_view_t mime) {
+    if (mime.data != NULL && mime.len > 0) {
+        for (size_t i = 0; i + 3 <= mime.len; i++) {
+            if (memcmp(mime.data + i, "mp3", 3) == 0) return "mp3";
+            if (i + 4 <= mime.len && memcmp(mime.data + i, "mpeg", 4) == 0) return "mp3";
+        }
+    }
+    return "wav";
 }
 
 yyjson_mut_val *cm_extract_json_schema(cm_str_view_t response_format_json,

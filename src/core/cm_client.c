@@ -15,8 +15,6 @@
 #include <stdio.h>
 #include <time.h>
 
-#define CM_MAX_ENDPOINTS 64
-#define CM_MAX_MODELS 256
 #define CM_SECRET_BUF_CAP 1024
 
 typedef struct cm_client_str_node {
@@ -38,10 +36,12 @@ struct cm_client {
     cm_client_config_t config;
     const cm_allocator_t *allocator;
 
-    cm_endpoint_entry_t endpoints[CM_MAX_ENDPOINTS];
+    cm_endpoint_entry_t *endpoints;
     size_t endpoint_count;
-    cm_model_entry_t models[CM_MAX_MODELS];
+    size_t endpoint_cap;
+    cm_model_entry_t *models;
     size_t model_count;
+    size_t model_cap;
 
     cm_client_str_node_t *owned_strs;
 
@@ -56,6 +56,21 @@ static const cm_allocator_t *client_resolve_alloc(const cm_allocator_t *a) {
     return (a != NULL && a->malloc_fn != NULL &&
             a->realloc_fn != NULL && a->free_fn != NULL)
         ? a : cm_default_allocator();
+}
+
+static bool ensure_table_cap(const cm_allocator_t *alloc,
+                             void **ptr, size_t *cap,
+                             size_t count, size_t elem_size) {
+    if (count < *cap) return true;
+    if (*cap > SIZE_MAX / 2 / elem_size) return false;
+    size_t new_cap = (*cap == 0) ? 8 : (*cap * 2);
+    void *np = (*ptr == NULL)
+        ? alloc->malloc_fn(alloc->ctx, new_cap * elem_size)
+        : alloc->realloc_fn(alloc->ctx, *ptr, new_cap * elem_size);
+    if (np == NULL) return false;
+    *ptr = np;
+    *cap = new_cap;
+    return true;
 }
 
 static bool client_dup_view(cm_client_t *c, cm_str_view_t *dst, cm_str_view_t src) {
@@ -172,10 +187,14 @@ cm_status_t cm_client_add_endpoint(
             return CM_ERR_INVALID_ARGUMENT;
         }
     }
-    if (client->endpoint_count >= CM_MAX_ENDPOINTS) {
+    if (!ensure_table_cap(client->allocator,
+                          (void **)&client->endpoints,
+                          &client->endpoint_cap,
+                          client->endpoint_count,
+                          sizeof(cm_endpoint_entry_t))) {
         if (error != NULL) {
             error->code = CM_ERR_NO_MEMORY;
-            cm_error_set_message(error, "endpoint table full");
+            cm_error_set_message(error, "failed to grow endpoint table");
         }
         return CM_ERR_NO_MEMORY;
     }
@@ -251,10 +270,14 @@ cm_status_t cm_client_add_model(
             return CM_ERR_INVALID_ARGUMENT;
         }
     }
-    if (client->model_count >= CM_MAX_MODELS) {
+    if (!ensure_table_cap(client->allocator,
+                          (void **)&client->models,
+                          &client->model_cap,
+                          client->model_count,
+                          sizeof(cm_model_entry_t))) {
         if (error != NULL) {
             error->code = CM_ERR_NO_MEMORY;
-            cm_error_set_message(error, "model table full");
+            cm_error_set_message(error, "failed to grow model table");
         }
         return CM_ERR_NO_MEMORY;
     }
@@ -308,6 +331,8 @@ void cm_client_destroy(cm_client_t *client) {
     }
     const cm_allocator_t *allocator = client->allocator;
     if (client->pool != NULL) cm_curl_pool_destroy(client->pool);
+    if (client->endpoints != NULL) allocator->free_fn(allocator->ctx, client->endpoints);
+    if (client->models != NULL) allocator->free_fn(allocator->ctx, client->models);
     cm_client_str_node_t *s = client->owned_strs;
     while (s != NULL) {
         cm_client_str_node_t *next = s->next;
@@ -469,20 +494,52 @@ cm_status_t cm_client_validate_chat_caps(
         }
         return CM_ERR_UNSUPPORTED;
     }
-    if (request->messages != NULL &&
-        (caps->known & CM_CAP_VISION) != 0 &&
-        (caps->supported & CM_CAP_VISION) == 0) {
+    if (request->messages != NULL) {
+        cm_capability_bits_t need_media = 0;
         for (size_t i = 0; i < request->message_count; i++) {
             const cm_message_t *m = &request->messages[i];
             for (size_t j = 0; j < m->part_count; j++) {
-                if (m->parts[j].type == CM_PART_IMAGE_URL ||
-                    m->parts[j].type == CM_PART_IMAGE_DATA) {
-                    if (error != NULL) {
-                        error->code = CM_ERR_UNSUPPORTED;
-                        cm_error_set_message(error, "model does not support vision input");
-                    }
-                    return CM_ERR_UNSUPPORTED;
+                switch (m->parts[j].type) {
+                    case CM_PART_IMAGE_URL:
+                    case CM_PART_IMAGE_DATA:
+                        need_media |= CM_CAP_VISION;
+                        break;
+                    case CM_PART_AUDIO_URL:
+                    case CM_PART_AUDIO_DATA:
+                        need_media |= CM_CAP_AUDIO_INPUT;
+                        break;
+                    case CM_PART_VIDEO_URL:
+                    case CM_PART_VIDEO_FRAME:
+                        need_media |= CM_CAP_VIDEO_INPUT;
+                        break;
+                    case CM_PART_FILE_URL:
+                    case CM_PART_FILE_DATA:
+                        need_media |= CM_CAP_FILE_INPUT;
+                        break;
+                    default:
+                        break;
                 }
+            }
+        }
+        static const struct {
+            cm_capability_bits_t bit;
+            const char *msg;
+        } media_checks[] = {
+            { CM_CAP_VISION, "model does not support vision input" },
+            { CM_CAP_AUDIO_INPUT, "model does not support audio input" },
+            { CM_CAP_VIDEO_INPUT, "model does not support video input" },
+            { CM_CAP_FILE_INPUT, "model does not support file input" },
+        };
+        for (size_t k = 0; k < sizeof(media_checks) / sizeof(media_checks[0]); k++) {
+            cm_capability_bits_t bit = media_checks[k].bit;
+            if ((need_media & bit) != 0 &&
+                (caps->known & bit) != 0 &&
+                (caps->supported & bit) == 0) {
+                if (error != NULL) {
+                    error->code = CM_ERR_UNSUPPORTED;
+                    cm_error_set_message(error, media_checks[k].msg);
+                }
+                return CM_ERR_UNSUPPORTED;
             }
         }
     }

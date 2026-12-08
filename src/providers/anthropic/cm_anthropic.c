@@ -63,29 +63,34 @@ static char *anthropic_build_url(const cm_allocator_t *a, cm_str_view_t base) {
     return cm_url_join(a, trimmed, has_v1 ? "/messages" : CM_ANTHROPIC_PATH);
 }
 
-static bool encode_ant_image_block(yyjson_mut_doc *doc, yyjson_mut_val *arr,
+static bool encode_ant_media_block(yyjson_mut_doc *doc, yyjson_mut_val *arr,
                                    const cm_content_part_t *p,
                                    const cm_allocator_t *a) {
-    if (p->type == CM_PART_IMAGE_URL && p->as.media_url.url.data != NULL) {
+    bool is_doc = (p->type == CM_PART_FILE_URL || p->type == CM_PART_FILE_DATA);
+    const char *block_type = is_doc ? "document" : "image";
+    if ((p->type == CM_PART_IMAGE_URL || p->type == CM_PART_FILE_URL) &&
+        p->as.media_url.url.data != NULL) {
         yyjson_mut_val *b = yyjson_mut_obj(doc);
         yyjson_mut_val *src = yyjson_mut_obj(doc);
-        yyjson_mut_obj_add_strcpy(doc, b, "type", "image");
+        yyjson_mut_obj_add_strcpy(doc, b, "type", block_type);
         yyjson_mut_obj_add_strcpy(doc, src, "type", "url");
         cm_yy_add_view(doc, src, "url", p->as.media_url.url);
         yyjson_mut_obj_add_val(doc, b, "source", src);
         yyjson_mut_arr_add_val(arr, b);
         return true;
     }
-    if (p->type == CM_PART_IMAGE_DATA && p->as.media_data.bytes.data != NULL) {
+    if ((p->type == CM_PART_IMAGE_DATA || p->type == CM_PART_FILE_DATA) &&
+        p->as.media_data.bytes.data != NULL) {
         size_t b64_len = 0;
         char *b64 = cm_base64_encode(a, p->as.media_data.bytes.data,
                                      p->as.media_data.bytes.len, &b64_len);
         if (b64 == NULL) return false;
+        cm_str_view_t def_mime = is_doc ? CM_STR_LIT("application/pdf") : CM_STR_LIT("image/png");
         cm_str_view_t mime = (p->as.media_data.mime_type.data && p->as.media_data.mime_type.len > 0)
-            ? p->as.media_data.mime_type : CM_STR_LIT("image/png");
+            ? p->as.media_data.mime_type : def_mime;
         yyjson_mut_val *b = yyjson_mut_obj(doc);
         yyjson_mut_val *src = yyjson_mut_obj(doc);
-        yyjson_mut_obj_add_strcpy(doc, b, "type", "image");
+        yyjson_mut_obj_add_strcpy(doc, b, "type", block_type);
         yyjson_mut_obj_add_strcpy(doc, src, "type", "base64");
         cm_yy_add_view(doc, src, "media_type", mime);
         yyjson_mut_obj_add_strncpy(doc, src, "data", b64, b64_len);
@@ -124,8 +129,9 @@ static bool encode_ant_user_or_asst_parts(
                 }
                 yyjson_mut_arr_add_val(carr, b);
             }
-        } else if (p->type == CM_PART_IMAGE_URL || p->type == CM_PART_IMAGE_DATA) {
-            if (!encode_ant_image_block(doc, carr, p, a)) return false;
+        } else if (p->type == CM_PART_IMAGE_URL || p->type == CM_PART_IMAGE_DATA ||
+                   p->type == CM_PART_FILE_URL || p->type == CM_PART_FILE_DATA) {
+            if (!encode_ant_media_block(doc, carr, p, a)) return false;
         }
     }
     if (msg->role == CM_ROLE_ASSISTANT && msg->tool_call_count > 0 && msg->tool_calls != NULL) {
@@ -224,7 +230,9 @@ static cm_status_t ant_encode_request(
                 bool has_media = false;
                 for (size_t j = 0; j < tm->part_count; j++) {
                     if (tm->parts[j].type == CM_PART_IMAGE_URL ||
-                        tm->parts[j].type == CM_PART_IMAGE_DATA) {
+                        tm->parts[j].type == CM_PART_IMAGE_DATA ||
+                        tm->parts[j].type == CM_PART_FILE_URL ||
+                        tm->parts[j].type == CM_PART_FILE_DATA) {
                         has_media = true;
                         break;
                     }
@@ -238,8 +246,9 @@ static cm_status_t ant_encode_request(
                             yyjson_mut_obj_add_strcpy(doc, tb, "type", "text");
                             cm_yy_add_view(doc, tb, "text", tp->as.text);
                             yyjson_mut_arr_add_val(tarr, tb);
-                        } else if (tp->type == CM_PART_IMAGE_URL || tp->type == CM_PART_IMAGE_DATA) {
-                            if (!encode_ant_image_block(doc, tarr, tp, a)) {
+                        } else if (tp->type == CM_PART_IMAGE_URL || tp->type == CM_PART_IMAGE_DATA ||
+                                   tp->type == CM_PART_FILE_URL || tp->type == CM_PART_FILE_DATA) {
+                            if (!encode_ant_media_block(doc, tarr, tp, a)) {
                                 yyjson_mut_doc_free(doc);
                                 cm_http_request_free_common(out);
                                 if (error != NULL) error->code = CM_ERR_NO_MEMORY;

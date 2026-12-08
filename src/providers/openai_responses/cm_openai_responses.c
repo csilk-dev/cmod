@@ -82,6 +82,35 @@ static bool encode_resp_input_parts(yyjson_mut_doc *doc, yyjson_mut_val *carr,
             yyjson_mut_obj_add_strncpy(doc, item, "image_url", uri, uri_len);
             a->free_fn(a->ctx, uri);
             yyjson_mut_arr_add_val(carr, item);
+        } else if (!is_asst && p->type == CM_PART_FILE_URL && p->as.media_url.url.data) {
+            yyjson_mut_val *item = yyjson_mut_obj(doc);
+            yyjson_mut_obj_add_strcpy(doc, item, "type", "input_file");
+            cm_yy_add_view(doc, item, "file_url", p->as.media_url.url);
+            yyjson_mut_arr_add_val(carr, item);
+        } else if (!is_asst && p->type == CM_PART_FILE_DATA && p->as.media_data.bytes.data) {
+            size_t uri_len = 0;
+            char *uri = cm_build_media_data_uri(a, &p->as.media_data,
+                                                CM_STR_LIT("application/pdf"), &uri_len);
+            if (!uri) return false;
+            yyjson_mut_val *item = yyjson_mut_obj(doc);
+            yyjson_mut_obj_add_strcpy(doc, item, "type", "input_file");
+            yyjson_mut_obj_add_strncpy(doc, item, "file_data", uri, uri_len);
+            a->free_fn(a->ctx, uri);
+            yyjson_mut_arr_add_val(carr, item);
+        } else if (!is_asst && p->type == CM_PART_AUDIO_DATA && p->as.media_data.bytes.data) {
+            size_t b64_len = 0;
+            char *b64 = cm_base64_encode(a, p->as.media_data.bytes.data,
+                                         p->as.media_data.bytes.len, &b64_len);
+            if (!b64) return false;
+            yyjson_mut_val *item = yyjson_mut_obj(doc);
+            yyjson_mut_val *ia = yyjson_mut_obj(doc);
+            yyjson_mut_obj_add_strcpy(doc, item, "type", "input_audio");
+            yyjson_mut_obj_add_strncpy(doc, ia, "data", b64, b64_len);
+            yyjson_mut_obj_add_strcpy(doc, ia, "format",
+                                      cm_audio_format_from_mime(p->as.media_data.mime_type));
+            a->free_fn(a->ctx, b64);
+            yyjson_mut_obj_add_val(doc, item, "input_audio", ia);
+            yyjson_mut_arr_add_val(carr, item);
         }
     }
     return true;

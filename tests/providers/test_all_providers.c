@@ -744,6 +744,115 @@ static int test_openai_responses(void) {
     return (ok && pctx.live == 0) ? 0 : 1;
 }
 
+static int test_multimodal_file_audio_suite(void) {
+    p_ctx_t pctx = {0};
+    cm_allocator_t alloc = { &pctx, pmalloc, prealloc, pfree };
+    cm_error_t err; cm_error_init(&err, &alloc);
+    cm_credential_t cred = { .raw_secret = "sk-mm", .raw_secret_len = 5 };
+    int ok = 1;
+
+    /* Anthropic: CM_PART_FILE_DATA & CM_PART_FILE_URL */
+    {
+        const cm_protocol_adapter_vtable_t *va = cm_adapter_lookup(CM_PROTOCOL_ANTHROPIC);
+        cm_content_part_t parts[2];
+        cm_content_part_init(&parts[0], CM_PART_FILE_DATA);
+        parts[0].as.media_data.bytes = (cm_bytes_view_t){ (const uint8_t *)"PDF", 3 };
+        cm_content_part_init(&parts[1], CM_PART_FILE_URL);
+        parts[1].as.media_url.url = CM_STR_LIT("https://example.com/a.pdf");
+        cm_message_t msg; cm_message_init(&msg, CM_ROLE_USER);
+        msg.parts = parts; msg.part_count = 2;
+        cm_chat_request_t req; cm_chat_request_init(&req);
+        req.messages = &msg; req.message_count = 1;
+        cm_operation_t op = { .op_type = CM_OP_CHAT, .chat_request = &req,
+                              .base_url = CM_STR_LIT("https://api.anthropic.com"),
+                              .remote_model = CM_STR_LIT("claude-sonnet"), .allocator = &alloc };
+        cm_http_request_t hreq;
+        if (va->encode_request(NULL, &op, &cred, &hreq, &err) != CM_OK) return 1;
+        yyjson_doc *doc = yyjson_read(hreq.body, hreq.body_len, 0);
+        ok = ok && doc != NULL;
+        if (doc) {
+            yyjson_val *carr = yyjson_obj_get(yyjson_arr_get(yyjson_obj_get(yyjson_doc_get_root(doc), "messages"), 0), "content");
+            yyjson_val *b0 = yyjson_arr_get(carr, 0), *b1 = yyjson_arr_get(carr, 1);
+            ok = ok && strcmp(yyjson_get_str(yyjson_obj_get(b0, "type")), "document") == 0 &&
+                 strcmp(yyjson_get_str(yyjson_obj_get(yyjson_obj_get(b0, "source"), "media_type")), "application/pdf") == 0 &&
+                 strcmp(yyjson_get_str(yyjson_obj_get(b1, "type")), "document") == 0 &&
+                 strcmp(yyjson_get_str(yyjson_obj_get(yyjson_obj_get(b1, "source"), "url")), "https://example.com/a.pdf") == 0;
+            yyjson_doc_free(doc);
+        }
+        va->free_http_request(NULL, &hreq);
+    }
+
+    /* Gemini: CM_PART_FILE_DATA, CM_PART_AUDIO_DATA, CM_PART_AUDIO_URL */
+    {
+        const cm_protocol_adapter_vtable_t *vg = cm_adapter_lookup(CM_PROTOCOL_GEMINI);
+        cm_content_part_t parts[3];
+        cm_content_part_init(&parts[0], CM_PART_FILE_DATA);
+        parts[0].as.media_data.bytes = (cm_bytes_view_t){ (const uint8_t *)"PDF", 3 };
+        cm_content_part_init(&parts[1], CM_PART_AUDIO_DATA);
+        parts[1].as.media_data.mime_type = CM_STR_LIT("audio/wav");
+        parts[1].as.media_data.bytes = (cm_bytes_view_t){ (const uint8_t *)"WAV", 3 };
+        cm_content_part_init(&parts[2], CM_PART_AUDIO_URL);
+        parts[2].as.media_url.url = CM_STR_LIT("gs://bucket/clip.mp3");
+        cm_message_t msg; cm_message_init(&msg, CM_ROLE_USER);
+        msg.parts = parts; msg.part_count = 3;
+        cm_chat_request_t req; cm_chat_request_init(&req);
+        req.messages = &msg; req.message_count = 1;
+        cm_operation_t op = { .op_type = CM_OP_CHAT, .chat_request = &req,
+                              .base_url = CM_STR_LIT("https://generativelanguage.googleapis.com"),
+                              .remote_model = CM_STR_LIT("gemini-2.5-flash"), .allocator = &alloc };
+        cm_http_request_t hreq;
+        if (vg->encode_request(NULL, &op, &cred, &hreq, &err) != CM_OK) return 1;
+        yyjson_doc *doc = yyjson_read(hreq.body, hreq.body_len, 0);
+        ok = ok && doc != NULL;
+        if (doc) {
+            yyjson_val *parts_arr = yyjson_obj_get(yyjson_arr_get(yyjson_obj_get(yyjson_doc_get_root(doc), "contents"), 0), "parts");
+            ok = ok && yyjson_arr_size(parts_arr) == 3 &&
+                 strcmp(yyjson_get_str(yyjson_obj_get(yyjson_obj_get(yyjson_arr_get(parts_arr, 0), "inlineData"), "mimeType")), "application/pdf") == 0 &&
+                 strcmp(yyjson_get_str(yyjson_obj_get(yyjson_obj_get(yyjson_arr_get(parts_arr, 1), "inlineData"), "mimeType")), "audio/wav") == 0 &&
+                 strcmp(yyjson_get_str(yyjson_obj_get(yyjson_obj_get(yyjson_arr_get(parts_arr, 2), "fileData"), "mimeType")), "audio/mpeg") == 0;
+            yyjson_doc_free(doc);
+        }
+        vg->free_http_request(NULL, &hreq);
+    }
+
+    /* OpenAI Responses: input_file & input_audio */
+    {
+        const cm_protocol_adapter_vtable_t *vr = cm_adapter_lookup(CM_PROTOCOL_OPENAI_RESPONSES);
+        cm_content_part_t parts[3];
+        cm_content_part_init(&parts[0], CM_PART_FILE_DATA);
+        parts[0].as.media_data.bytes = (cm_bytes_view_t){ (const uint8_t *)"PDF", 3 };
+        cm_content_part_init(&parts[1], CM_PART_FILE_URL);
+        parts[1].as.media_url.url = CM_STR_LIT("https://example.com/doc.pdf");
+        cm_content_part_init(&parts[2], CM_PART_AUDIO_DATA);
+        parts[2].as.media_data.mime_type = CM_STR_LIT("audio/wav");
+        parts[2].as.media_data.bytes = (cm_bytes_view_t){ (const uint8_t *)"WAV", 3 };
+        cm_message_t msg; cm_message_init(&msg, CM_ROLE_USER);
+        msg.parts = parts; msg.part_count = 3;
+        cm_chat_request_t req; cm_chat_request_init(&req);
+        req.messages = &msg; req.message_count = 1;
+        cm_operation_t op = { .op_type = CM_OP_CHAT, .chat_request = &req,
+                              .base_url = CM_STR_LIT("https://api.openai.com/v1"),
+                              .remote_model = CM_STR_LIT("gpt-4.1"), .allocator = &alloc };
+        cm_http_request_t hreq;
+        if (vr->encode_request(NULL, &op, &cred, &hreq, &err) != CM_OK) return 1;
+        yyjson_doc *doc = yyjson_read(hreq.body, hreq.body_len, 0);
+        ok = ok && doc != NULL;
+        if (doc) {
+            yyjson_val *carr = yyjson_obj_get(yyjson_arr_get(yyjson_obj_get(yyjson_doc_get_root(doc), "input"), 0), "content");
+            ok = ok && yyjson_arr_size(carr) == 3 &&
+                 strcmp(yyjson_get_str(yyjson_obj_get(yyjson_arr_get(carr, 0), "type")), "input_file") == 0 &&
+                 strncmp(yyjson_get_str(yyjson_obj_get(yyjson_arr_get(carr, 0), "file_data")), "data:application/pdf;base64,", 28) == 0 &&
+                 strcmp(yyjson_get_str(yyjson_obj_get(yyjson_arr_get(carr, 1), "file_url")), "https://example.com/doc.pdf") == 0 &&
+                 strcmp(yyjson_get_str(yyjson_obj_get(yyjson_obj_get(yyjson_arr_get(carr, 2), "input_audio"), "format")), "wav") == 0;
+            yyjson_doc_free(doc);
+        }
+        vr->free_http_request(NULL, &hreq);
+    }
+
+    cm_error_cleanup(&err);
+    return (ok && pctx.live == 0) ? 0 : 1;
+}
+
 int main(void) {
     if (test_anthropic() != 0) { fprintf(stderr, "anthropic test failed\n"); return 1; }
     if (test_gemini() != 0) { fprintf(stderr, "gemini test failed\n"); return 1; }
@@ -752,6 +861,7 @@ int main(void) {
     if (test_official_alignment_suite() != 0) { fprintf(stderr, "official alignment suite failed\n"); return 1; }
     if (test_provider_edge_cases() != 0) { fprintf(stderr, "provider edge cases failed\n"); return 1; }
     if (test_openai_responses() != 0) { fprintf(stderr, "openai responses test failed\n"); return 1; }
+    if (test_multimodal_file_audio_suite() != 0) { fprintf(stderr, "multimodal file/audio test failed\n"); return 1; }
     printf("test_all_providers: all 6 protocol suites passed\n");
     return 0;
 }

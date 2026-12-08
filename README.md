@@ -75,7 +75,7 @@ cc app.c $(pkg-config --cflags --libs cmodel-uv) -o app
 | `CM_PROTOCOL_OLLAMA` | 支持 | 支持 | 支持 | `CM_ERR_UNSUPPORTED` | NDJSON |
 | `CM_PROTOCOL_OPENAI_RESPONSES` | 支持 | 支持 | `CM_ERR_UNSUPPORTED` | `CM_ERR_UNSUPPORTED` | SSE |
 
-> **v1.x ABI 预留能力说明**：[cm_client.h](include/cmodel/cm_client.h) 与 [cm_message.h](include/cmodel/cm_message.h) 中声明的 `CM_CAP_AUDIO_INPUT` / `CM_CAP_AUDIO_OUTPUT` / `CM_CAP_VIDEO_INPUT` / `CM_CAP_FILE_INPUT` / `CM_CAP_IMAGE_GEN` 及对应 `CM_PART_AUDIO_*` / `CM_PART_VIDEO_*` / `CM_PART_FILE_*` / `CM_PART_REFUSAL` / `CM_PART_JSON` 属于 v1.x ABI 预留位，当前版本尚未实现（未支持协议返回 `CM_ERR_UNSUPPORTED` 或跳过）。Chat 适配器当前完整覆盖 `CM_PART_TEXT`、`CM_PART_THINKING`（含 Anthropic/Gemini 多轮 `signature`）、`CM_PART_IMAGE_URL` 与 `CM_PART_IMAGE_DATA`。
+> **多模态与预留能力说明**：Chat 适配器现完整覆盖 `CM_PART_TEXT`、`CM_PART_THINKING`（含 Anthropic/Gemini 多轮 `signature`）、`CM_PART_IMAGE_URL`、`CM_PART_IMAGE_DATA`，以及 OpenAI Chat / OpenAI Responses / Anthropic / Gemini 的 `CM_PART_FILE_DATA`、`CM_PART_FILE_URL`（PDF 文档）与 `CM_PART_AUDIO_DATA` / `CM_PART_AUDIO_URL` 音频输入，并受 `CM_CAP_FILE_INPUT` / `CM_CAP_AUDIO_INPUT` / `CM_CAP_VIDEO_INPUT` 能力位校验保护。`CM_CAP_AUDIO_OUTPUT`、`CM_CAP_IMAGE_GEN` 与 `CM_PART_VIDEO_FRAME` 等仍为 v1.x ABI 预留位。
 
 ---
 

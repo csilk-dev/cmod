@@ -58,7 +58,8 @@ static char *gemini_build_url(const cm_allocator_t *a, cm_str_view_t base,
     return url;
 }
 
-static cm_str_view_t infer_gemini_mime(cm_str_view_t url, cm_str_view_t detail) {
+static cm_str_view_t infer_gemini_mime(cm_part_type_t type,
+                                       cm_str_view_t url, cm_str_view_t detail) {
     if (detail.data && detail.len > 0 && memchr(detail.data, '/', detail.len) != NULL) {
         return detail;
     }
@@ -70,7 +71,13 @@ static cm_str_view_t infer_gemini_mime(cm_str_view_t url, cm_str_view_t detail) 
         if (len >= 5 && memcmp(url.data + len - 5, ".webp", 5) == 0) return CM_STR_LIT("image/webp");
         if (len >= 4 && memcmp(url.data + len - 4, ".gif", 4) == 0) return CM_STR_LIT("image/gif");
         if (len >= 4 && memcmp(url.data + len - 4, ".pdf", 4) == 0) return CM_STR_LIT("application/pdf");
+        if (len >= 4 && memcmp(url.data + len - 4, ".mp3", 4) == 0) return CM_STR_LIT("audio/mpeg");
+        if (len >= 4 && memcmp(url.data + len - 4, ".wav", 4) == 0) return CM_STR_LIT("audio/wav");
+        if (len >= 4 && memcmp(url.data + len - 4, ".mp4", 4) == 0) return CM_STR_LIT("video/mp4");
     }
+    if (type == CM_PART_FILE_URL) return CM_STR_LIT("application/pdf");
+    if (type == CM_PART_AUDIO_URL) return CM_STR_LIT("audio/mpeg");
+    if (type == CM_PART_VIDEO_URL) return CM_STR_LIT("video/mp4");
     return CM_STR_LIT("image/jpeg");
 }
 
@@ -295,7 +302,8 @@ static cm_status_t gem_encode_request(
                     cm_yy_add_view(doc, po, "thoughtSignature", p->as.thinking.signature);
                 }
                 yyjson_mut_arr_add_val(parts, po);
-            } else if (p->type == CM_PART_IMAGE_DATA && p->as.media_data.bytes.data) {
+            } else if ((p->type == CM_PART_IMAGE_DATA || p->type == CM_PART_AUDIO_DATA ||
+                        p->type == CM_PART_FILE_DATA) && p->as.media_data.bytes.data) {
                 size_t b64_len = 0;
                 char *b64 = cm_base64_encode(a, p->as.media_data.bytes.data,
                                              p->as.media_data.bytes.len, &b64_len);
@@ -305,8 +313,11 @@ static cm_status_t gem_encode_request(
                     if (error) error->code = CM_ERR_NO_MEMORY;
                     return CM_ERR_NO_MEMORY;
                 }
+                cm_str_view_t def_mime = (p->type == CM_PART_FILE_DATA)
+                    ? CM_STR_LIT("application/pdf")
+                    : (p->type == CM_PART_AUDIO_DATA ? CM_STR_LIT("audio/mpeg") : CM_STR_LIT("image/png"));
                 cm_str_view_t mime = (p->as.media_data.mime_type.data && p->as.media_data.mime_type.len > 0)
-                    ? p->as.media_data.mime_type : CM_STR_LIT("image/png");
+                    ? p->as.media_data.mime_type : def_mime;
                 yyjson_mut_val *po = yyjson_mut_obj(doc);
                 yyjson_mut_val *inl = yyjson_mut_obj(doc);
                 cm_yy_add_view(doc, inl, "mimeType", mime);
@@ -314,8 +325,10 @@ static cm_status_t gem_encode_request(
                 a->free_fn(a->ctx, b64);
                 yyjson_mut_obj_add_val(doc, po, "inlineData", inl);
                 yyjson_mut_arr_add_val(parts, po);
-            } else if (p->type == CM_PART_IMAGE_URL && p->as.media_url.url.data) {
-                cm_str_view_t mime = infer_gemini_mime(p->as.media_url.url, p->as.media_url.detail);
+            } else if ((p->type == CM_PART_IMAGE_URL || p->type == CM_PART_AUDIO_URL ||
+                        p->type == CM_PART_VIDEO_URL || p->type == CM_PART_FILE_URL) &&
+                       p->as.media_url.url.data) {
+                cm_str_view_t mime = infer_gemini_mime(p->type, p->as.media_url.url, p->as.media_url.detail);
                 yyjson_mut_val *po = yyjson_mut_obj(doc);
                 yyjson_mut_val *fd = yyjson_mut_obj(doc);
                 cm_yy_add_view(doc, fd, "mimeType", mime);

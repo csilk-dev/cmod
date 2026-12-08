@@ -470,6 +470,57 @@ static int t_retry_after_http_date_and_budget(void) {
     return 0;
 }
 
+static int t_dynamic_tables_and_media_caps(void) {
+    poison_ctx_t pctx = {0};
+    cm_allocator_t alloc = { &pctx, poison_malloc, poison_realloc, poison_free };
+    cm_client_config_t cfg; cm_client_config_init(&cfg);
+    cfg.allocator = alloc;
+    cm_client_t *c = cm_client_create(&cfg, NULL);
+    if (!c) return 1;
+
+    char ep_name[32], m_name[32];
+    for (int i = 0; i < 80; i++) {
+        snprintf(ep_name, sizeof(ep_name), "ep_%d", i);
+        cm_endpoint_config_t ep; cm_endpoint_config_init(&ep);
+        ep.id = cm_str_from_cstr(ep_name);
+        ep.base_url = CM_STR_LIT("http://127.0.0.1:1");
+        if (cm_client_add_endpoint(c, &ep, NULL) != CM_OK) return 1;
+    }
+    for (int i = 0; i < 300; i++) {
+        snprintf(ep_name, sizeof(ep_name), "ep_%d", i % 80);
+        snprintf(m_name, sizeof(m_name), "mod_%d", i);
+        cm_model_config_t m; cm_model_config_init(&m);
+        m.id = cm_str_from_cstr(m_name);
+        m.endpoint_id = cm_str_from_cstr(ep_name);
+        m.remote_model = cm_str_from_cstr(m_name);
+        m.capabilities.known = CM_CAP_CHAT | CM_CAP_AUDIO_INPUT | CM_CAP_FILE_INPUT;
+        m.capabilities.supported = CM_CAP_CHAT;
+        if (cm_client_add_model(c, &m, NULL) != CM_OK) return 1;
+    }
+    if (cm_client_start(c, NULL) != CM_OK) return 1;
+
+    cm_error_t err; cm_error_init(&err, &alloc);
+    cm_content_part_t ap; cm_content_part_init(&ap, CM_PART_AUDIO_DATA);
+    ap.as.media_data.bytes.data = (const uint8_t *)"aud"; ap.as.media_data.bytes.len = 3;
+    cm_message_t msg; cm_message_init(&msg, CM_ROLE_USER);
+    msg.parts = &ap; msg.part_count = 1;
+    cm_chat_request_t req; cm_chat_request_init(&req);
+    req.model_id = CM_STR_LIT("mod_299");
+    req.messages = &msg; req.message_count = 1;
+    cm_chat_response_t *resp = NULL;
+    int ok = (cm_chat(c, &req, NULL, &resp, &err) == CM_ERR_UNSUPPORTED && resp == NULL);
+
+    cm_content_part_t fp; cm_content_part_init(&fp, CM_PART_FILE_DATA);
+    fp.as.media_data.bytes.data = (const uint8_t *)"pdf"; fp.as.media_data.bytes.len = 3;
+    msg.parts = &fp;
+    cm_error_reset(&err);
+    ok = ok && (cm_chat(c, &req, NULL, &resp, &err) == CM_ERR_UNSUPPORTED && resp == NULL);
+
+    cm_error_cleanup(&err);
+    cm_client_destroy(c);
+    return (ok && pctx.live_allocs == 0) ? 0 : 1;
+}
+
 int main(void) {
     cm_str_view_t a = CM_STR_LIT("hello");
     cm_str_view_t b = cm_str_from_cstr("hello");
@@ -496,6 +547,7 @@ int main(void) {
         {"error_allocator_and_credential_guard", t_error_allocator_and_credential_guard},
         {"capability_checks", t_capability_checks},
         {"retry_after_http_date_and_budget", t_retry_after_http_date_and_budget},
+        {"dynamic_tables_and_media_caps", t_dynamic_tables_and_media_caps},
     };
     for (size_t i = 0; i < sizeof(tests) / sizeof(tests[0]); i++) {
         if (tests[i].fn() != 0) {

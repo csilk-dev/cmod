@@ -394,12 +394,63 @@ static int test_openai_edge_cases(void) {
     return (ok && pctx.live == 0) ? 0 : 1;
 }
 
+static int test_openai_multimodal_file_audio(void) {
+    p_ctx_t pctx = {0};
+    cm_allocator_t alloc = { &pctx, p_malloc, p_realloc, p_free };
+    const cm_protocol_adapter_vtable_t *v = cm_adapter_lookup(CM_PROTOCOL_OPENAI_CHAT);
+
+    cm_content_part_t parts[3];
+    cm_content_part_init(&parts[0], CM_PART_TEXT);
+    parts[0].as.text = CM_STR_LIT("inspect");
+    cm_content_part_init(&parts[1], CM_PART_AUDIO_DATA);
+    parts[1].as.media_data.mime_type = CM_STR_LIT("audio/mpeg");
+    parts[1].as.media_data.bytes = (cm_bytes_view_t){ (const uint8_t *)"MP3", 3 };
+    cm_content_part_init(&parts[2], CM_PART_FILE_DATA);
+    parts[2].as.media_data.bytes = (cm_bytes_view_t){ (const uint8_t *)"PDF", 3 };
+
+    cm_message_t msg; cm_message_init(&msg, CM_ROLE_USER);
+    msg.parts = parts; msg.part_count = 3;
+    cm_chat_request_t req; cm_chat_request_init(&req);
+    req.messages = &msg; req.message_count = 1;
+
+    cm_operation_t op = {
+        .op_type = CM_OP_CHAT, .chat_request = &req,
+        .base_url = CM_STR_LIT("https://api.openai.com/v1"),
+        .remote_model = CM_STR_LIT("gpt-4o-audio-preview"),
+        .allocator = &alloc,
+    };
+    cm_credential_t cred = { .raw_secret = "sk-mm", .raw_secret_len = 5 };
+    cm_http_request_t hreq;
+    cm_error_t err; cm_error_init(&err, &alloc);
+    if (v->encode_request(NULL, &op, &cred, &hreq, &err) != CM_OK) return 1;
+
+    int ok = 1;
+    yyjson_doc *doc = yyjson_read(hreq.body, hreq.body_len, 0);
+    ok = ok && doc != NULL;
+    if (doc) {
+        yyjson_val *carr = yyjson_obj_get(yyjson_arr_get(yyjson_obj_get(yyjson_doc_get_root(doc), "messages"), 0), "content");
+        yyjson_val *p1 = yyjson_arr_get(carr, 1);
+        yyjson_val *p2 = yyjson_arr_get(carr, 2);
+        ok = ok && yyjson_arr_size(carr) == 3 &&
+             strcmp(yyjson_get_str(yyjson_obj_get(p1, "type")), "input_audio") == 0 &&
+             strcmp(yyjson_get_str(yyjson_obj_get(yyjson_obj_get(p1, "input_audio"), "format")), "mp3") == 0 &&
+             strcmp(yyjson_get_str(yyjson_obj_get(p2, "type")), "file") == 0 &&
+             strncmp(yyjson_get_str(yyjson_obj_get(yyjson_obj_get(p2, "file"), "file_data")),
+                     "data:application/pdf;base64,", 28) == 0;
+        yyjson_doc_free(doc);
+    }
+    v->free_http_request(NULL, &hreq);
+    cm_error_cleanup(&err);
+    return (ok && pctx.live == 0) ? 0 : 1;
+}
+
 int main(void) {
     if (test_openai_encode_fixes() != 0) { fprintf(stderr, "openai_encode failed\n"); return 1; }
     if (test_openai_decode_and_error() != 0) { fprintf(stderr, "openai_decode failed\n"); return 1; }
     if (test_openai_stream_events() != 0) { fprintf(stderr, "openai_stream failed\n"); return 1; }
     if (test_openai_official_alignment() != 0) { fprintf(stderr, "openai_alignment failed\n"); return 1; }
     if (test_openai_edge_cases() != 0) { fprintf(stderr, "openai_edge_cases failed\n"); return 1; }
+    if (test_openai_multimodal_file_audio() != 0) { fprintf(stderr, "openai_multimodal_file_audio failed\n"); return 1; }
     printf("test_openai_chat: all checks passed\n");
     return 0;
 }
