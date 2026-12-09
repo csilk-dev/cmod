@@ -201,6 +201,14 @@ static void handle_client(cm_mock_server_t *srv, int cfd) {
         const char *ev2 = "data: {broken_json\n\n";
         send_all(cfd, ev1, strlen(ev1));
         send_all(cfd, ev2, strlen(ev2));
+    } else if (strstr(body, "\"quota-429\"") != NULL) {
+        send_json(cfd, 429, "Too Many Requests",
+                  "Retry-After: 0\r\nX-Request-Id: req_quota_429\r\n",
+                  "{\"error\":{\"message\":\"exceeded quota\",\"type\":\"insufficient_quota\",\"code\":\"insufficient_quota\"}}");
+    } else if (strstr(body, "\"cancel-backoff-429\"") != NULL) {
+        send_json(cfd, 429, "Too Many Requests",
+                  "Retry-After: 5\r\nX-Request-Id: req_cancel_429\r\n",
+                  "{\"error\":{\"message\":\"rate limited\",\"code\":\"rate_limit_exceeded\"}}");
     } else if (strstr(body, "\"stream-retry-429\"") != NULL) {
         int seq = atomic_fetch_add(&srv->retry_seq, 1);
         if (seq == 0) {

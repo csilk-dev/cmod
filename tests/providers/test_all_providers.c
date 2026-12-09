@@ -1325,6 +1325,200 @@ static int test_protocol_alignment_v2(void) {
     return (ok && pctx.live == 0) ? 0 : 1;
 }
 
+static int test_protocol_alignment_v3(void) {
+    p_ctx_t pctx = {0};
+    cm_allocator_t alloc = { &pctx, pmalloc, prealloc, pfree };
+    cm_error_t err; cm_error_init(&err, &alloc);
+    cm_credential_t cred = { .raw_secret = "sk-test", .raw_secret_len = 7 };
+    int ok = 1;
+
+    /* 1. OpenAI Responses: quota error HTTP + stream */
+    {
+        const cm_protocol_adapter_vtable_t *vr = cm_adapter_lookup(CM_PROTOCOL_OPENAI_RESPONSES);
+        const char *qbody = "{\"error\":{\"message\":\"quota exceeded\",\"code\":\"insufficient_quota\"}}";
+        cm_http_response_t hq = { .http_status = 429, .body = qbody, .body_len = strlen(qbody) };
+        ok = ok && vr->decode_error(NULL, &hq, &err) == CM_ERR_QUOTA && err.code == CM_ERR_QUOTA;
+        cm_error_reset(&err);
+
+        void *st = NULL;
+        if (vr->stream_state_create(NULL, &alloc, &st, &err) != CM_OK) return 1;
+        acc_t acc = {0};
+        cm_sse_event_t ev = {
+            .event = (char *)"response.failed",
+            .data = (char *)"{\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"insufficient_quota\",\"message\":\"no credit\"}}}"
+        };
+        ok = ok && vr->decode_stream_event(NULL, st, &ev, on_ev, &acc, &err) == CM_ERR_QUOTA &&
+             err.code == CM_ERR_QUOTA;
+        vr->stream_state_destroy(NULL, st);
+        cm_error_reset(&err);
+    }
+
+    /* 2. Anthropic: consecutive tool+user role merge, data URI image, cache_creation+read tokens, billing_error */
+    {
+        const cm_protocol_adapter_vtable_t *va = cm_adapter_lookup(CM_PROTOCOL_ANTHROPIC);
+        cm_content_part_t trp; cm_content_part_init(&trp, CM_PART_TEXT); trp.as.text = CM_STR_LIT("sunny");
+        cm_content_part_t uimg; cm_content_part_init(&uimg, CM_PART_IMAGE_URL); uimg.as.media_url.url = CM_STR_LIT("data:image/jpeg;base64,AAAA");
+        cm_message_t msgs[2];
+        cm_message_init(&msgs[0], CM_ROLE_TOOL);
+        msgs[0].tool_call_id = CM_STR_LIT("tu_1");
+        msgs[0].parts = &trp; msgs[0].part_count = 1;
+        cm_message_init(&msgs[1], CM_ROLE_USER);
+        msgs[1].parts = &uimg; msgs[1].part_count = 1;
+        cm_chat_request_t req; cm_chat_request_init(&req);
+        req.messages = msgs; req.message_count = 2;
+        cm_operation_t op = {
+            .op_type = CM_OP_CHAT, .chat_request = &req,
+            .base_url = CM_STR_LIT("https://api.anthropic.com"),
+            .remote_model = CM_STR_LIT("claude-sonnet-4-5"),
+            .allocator = &alloc,
+        };
+        cm_http_request_t hreq;
+        if (va->encode_request(NULL, &op, &cred, &hreq, &err) != CM_OK) return 1;
+        yyjson_doc *doc = yyjson_read(hreq.body, hreq.body_len, 0);
+        if (doc) {
+            yyjson_val *marr = yyjson_obj_get(yyjson_doc_get_root(doc), "messages");
+            yyjson_val *m0 = yyjson_arr_get(marr, 0);
+            yyjson_val *c = yyjson_obj_get(m0, "content");
+            yyjson_val *b0 = yyjson_arr_get(c, 0);
+            yyjson_val *b1 = yyjson_arr_get(c, 1);
+            yyjson_val *src = yyjson_obj_get(b1, "source");
+            ok = ok && yyjson_arr_size(marr) == 1 &&
+                 strcmp(yyjson_get_str(yyjson_obj_get(m0, "role")), "user") == 0 &&
+                 yyjson_arr_size(c) == 2 &&
+                 strcmp(yyjson_get_str(yyjson_obj_get(b0, "type")), "tool_result") == 0 &&
+                 strcmp(yyjson_get_str(yyjson_obj_get(src, "type")), "base64") == 0 &&
+                 strcmp(yyjson_get_str(yyjson_obj_get(src, "media_type")), "image/jpeg") == 0 &&
+                 strcmp(yyjson_get_str(yyjson_obj_get(src, "data")), "AAAA") == 0;
+            yyjson_doc_free(doc);
+        }
+        va->free_http_request(NULL, &hreq);
+
+        const char *resp_cache =
+            "{\"id\":\"m_c\",\"stop_reason\":\"end_turn\","
+            "\"content\":[{\"type\":\"text\",\"text\":\"ok\"}],"
+            "\"usage\":{\"input_tokens\":10,\"cache_creation_input_tokens\":20,\"cache_read_input_tokens\":30,\"output_tokens\":5}}";
+        cm_http_response_t hrc = { .http_status = 200, .body = resp_cache, .body_len = strlen(resp_cache) };
+        cm_result_t res = {0};
+        ok = ok && va->decode_response(NULL, &hrc, &res, &alloc, &err) == CM_OK &&
+             res.usage.input_tokens == 60 && res.usage.cached_tokens == 30 &&
+             res.usage.output_tokens == 5 && res.usage.total_tokens == 65;
+        cm_result_free(&res);
+
+        void *st = NULL;
+        if (va->stream_state_create(NULL, &alloc, &st, &err) != CM_OK) return 1;
+        acc_t acc = {0};
+        bridge_t br = { va, st, &acc, &err };
+        const char *sse_cache =
+            "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"ms_c\",\"usage\":{\"input_tokens\":10,\"cache_creation_input_tokens\":20,\"cache_read_input_tokens\":30}}}\n\n"
+            "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":5}}\n\n";
+        cm_stream_framer_config_t fc; cm_stream_framer_config_init(&fc);
+        fc.framing = va->stream_framing; fc.allocator = &alloc;
+        cm_stream_framer_t *fr = cm_stream_framer_create(&fc, &err);
+        ok = ok && cm_stream_framer_feed(fr, sse_cache, strlen(sse_cache), on_frame, &br) == CM_OK &&
+             va->stream_state_finish(NULL, st, on_ev, &acc, &err) == CM_OK &&
+             acc.usage.input_tokens == 60 && acc.usage.cached_tokens == 30 &&
+             acc.usage.output_tokens == 5 && acc.usage.total_tokens == 65;
+        cm_stream_framer_destroy(fr);
+        va->stream_state_destroy(NULL, st);
+
+        const char *eb = "{\"type\":\"error\",\"error\":{\"type\":\"billing_error\",\"message\":\"card declined\"}}";
+        cm_http_response_t he = { .http_status = 400, .body = eb, .body_len = strlen(eb) };
+        ok = ok && va->decode_error(NULL, &he, &err) == CM_ERR_QUOTA;
+        cm_error_reset(&err);
+    }
+
+    /* 3. Gemini: consecutive tool+user merge, data URI inlineData, details.reason error mapping */
+    {
+        const cm_protocol_adapter_vtable_t *vg = cm_adapter_lookup(CM_PROTOCOL_GEMINI);
+        cm_content_part_t trp; cm_content_part_init(&trp, CM_PART_TEXT); trp.as.text = CM_STR_LIT("{\"v\":1}");
+        cm_content_part_t uimg; cm_content_part_init(&uimg, CM_PART_IMAGE_URL); uimg.as.media_url.url = CM_STR_LIT("data:image/webp;base64,BBBB");
+        cm_message_t msgs[2];
+        cm_message_init(&msgs[0], CM_ROLE_TOOL); msgs[0].name = CM_STR_LIT("fn"); msgs[0].parts = &trp; msgs[0].part_count = 1;
+        cm_message_init(&msgs[1], CM_ROLE_USER); msgs[1].parts = &uimg; msgs[1].part_count = 1;
+        cm_chat_request_t req; cm_chat_request_init(&req); req.messages = msgs; req.message_count = 2;
+        cm_operation_t op = {
+            .op_type = CM_OP_CHAT, .chat_request = &req,
+            .base_url = CM_STR_LIT("https://generativelanguage.googleapis.com"),
+            .remote_model = CM_STR_LIT("gemini-2.5-flash"),
+            .allocator = &alloc,
+        };
+        cm_http_request_t hreq;
+        if (vg->encode_request(NULL, &op, &cred, &hreq, &err) != CM_OK) return 1;
+        yyjson_doc *doc = yyjson_read(hreq.body, hreq.body_len, 0);
+        if (doc) {
+            yyjson_val *carr = yyjson_obj_get(yyjson_doc_get_root(doc), "contents");
+            yyjson_val *c0 = yyjson_arr_get(carr, 0);
+            yyjson_val *parts = yyjson_obj_get(c0, "parts");
+            yyjson_val *p1 = yyjson_arr_get(parts, 1);
+            yyjson_val *inl = yyjson_obj_get(p1, "inlineData");
+            ok = ok && yyjson_arr_size(carr) == 1 && yyjson_arr_size(parts) == 2 &&
+                 inl != NULL &&
+                 strcmp(yyjson_get_str(yyjson_obj_get(inl, "mimeType")), "image/webp") == 0 &&
+                 strcmp(yyjson_get_str(yyjson_obj_get(inl, "data")), "BBBB") == 0;
+            yyjson_doc_free(doc);
+        }
+        vg->free_http_request(NULL, &hreq);
+
+        const char *g_key = "{\"error\":{\"code\":400,\"status\":\"INVALID_ARGUMENT\",\"message\":\"bad key\",\"details\":[{\"reason\":\"API_KEY_INVALID\"}]}}";
+        cm_http_response_t hk = { .http_status = 400, .body = g_key, .body_len = strlen(g_key) };
+        ok = ok && vg->decode_error(NULL, &hk, &err) == CM_ERR_AUTH;
+        cm_error_reset(&err);
+
+        const char *g_q = "{\"error\":{\"code\":429,\"status\":\"RESOURCE_EXHAUSTED\",\"message\":\"quota\",\"details\":[{\"reason\":\"QUOTA_EXCEEDED\"}]}}";
+        cm_http_response_t hq = { .http_status = 429, .body = g_q, .body_len = strlen(g_q) };
+        ok = ok && vg->decode_error(NULL, &hq, &err) == CM_ERR_QUOTA;
+        cm_error_reset(&err);
+    }
+
+    /* 4. DashScope error code mapping */
+    {
+        const cm_protocol_adapter_vtable_t *vd = cm_adapter_lookup(CM_PROTOCOL_DASHSCOPE);
+        const char *ds_q = "{\"code\":\"Arrearage\",\"message\":\"overdue\"}";
+        cm_http_response_t hq = { .http_status = 400, .body = ds_q, .body_len = strlen(ds_q) };
+        ok = ok && vd->decode_error(NULL, &hq, &err) == CM_ERR_QUOTA;
+        cm_error_reset(&err);
+
+        const char *ds_rl = "{\"code\":\"Throttling.RateQuota\",\"message\":\"throttle\"}";
+        cm_http_response_t hrl = { .http_status = 429, .body = ds_rl, .body_len = strlen(ds_rl) };
+        ok = ok && vd->decode_error(NULL, &hrl, &err) == CM_ERR_RATE_LIMIT;
+        cm_error_reset(&err);
+
+        const char *ds_auth = "{\"code\":\"InvalidApiKey\",\"message\":\"bad\"}";
+        cm_http_response_t ha = { .http_status = 401, .body = ds_auth, .body_len = strlen(ds_auth) };
+        ok = ok && vd->decode_error(NULL, &ha, &err) == CM_ERR_AUTH;
+        cm_error_reset(&err);
+    }
+
+    /* 5. Ollama: data URI image extraction */
+    {
+        const cm_protocol_adapter_vtable_t *vo = cm_adapter_lookup(CM_PROTOCOL_OLLAMA);
+        cm_content_part_t img; cm_content_part_init(&img, CM_PART_IMAGE_URL);
+        img.as.media_url.url = CM_STR_LIT("data:image/png;base64,CCCC");
+        cm_message_t msg; cm_message_init(&msg, CM_ROLE_USER); msg.parts = &img; msg.part_count = 1;
+        cm_chat_request_t req; cm_chat_request_init(&req); req.messages = &msg; req.message_count = 1;
+        cm_operation_t op = {
+            .op_type = CM_OP_CHAT, .chat_request = &req,
+            .base_url = CM_STR_LIT("http://127.0.0.1:11434"),
+            .remote_model = CM_STR_LIT("llava"),
+            .allocator = &alloc,
+        };
+        cm_http_request_t hreq;
+        if (vo->encode_request(NULL, &op, NULL, &hreq, &err) != CM_OK) return 1;
+        yyjson_doc *doc = yyjson_read(hreq.body, hreq.body_len, 0);
+        if (doc) {
+            yyjson_val *m0 = yyjson_arr_get(yyjson_obj_get(yyjson_doc_get_root(doc), "messages"), 0);
+            yyjson_val *imgs = yyjson_obj_get(m0, "images");
+            ok = ok && imgs != NULL && yyjson_arr_size(imgs) == 1 &&
+                 strcmp(yyjson_get_str(yyjson_arr_get(imgs, 0)), "CCCC") == 0;
+            yyjson_doc_free(doc);
+        }
+        vo->free_http_request(NULL, &hreq);
+    }
+
+    cm_error_cleanup(&err);
+    return (ok && pctx.live == 0) ? 0 : 1;
+}
+
 int main(void) {
     if (test_anthropic() != 0) { fprintf(stderr, "anthropic test failed\n"); return 1; }
     if (test_gemini() != 0) { fprintf(stderr, "gemini test failed\n"); return 1; }
@@ -1335,6 +1529,7 @@ int main(void) {
     if (test_openai_responses() != 0) { fprintf(stderr, "openai responses test failed\n"); return 1; }
     if (test_multimodal_file_audio_suite() != 0) { fprintf(stderr, "multimodal file/audio test failed\n"); return 1; }
     if (test_protocol_alignment_v2() != 0) { fprintf(stderr, "protocol alignment v2 test failed\n"); return 1; }
+    if (test_protocol_alignment_v3() != 0) { fprintf(stderr, "protocol alignment v3 test failed\n"); return 1; }
     printf("test_all_providers: all 6 protocol suites passed\n");
     return 0;
 }

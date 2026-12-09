@@ -514,6 +514,34 @@ static int test_openai_protocol_alignment_v2(void) {
     return (ok && pctx.live == 0) ? 0 : 1;
 }
 
+static int test_openai_error_code_mapping_v3(void) {
+    p_ctx_t pctx = {0};
+    cm_allocator_t alloc = { &pctx, p_malloc, p_realloc, p_free };
+    const cm_protocol_adapter_vtable_t *v = cm_adapter_lookup(CM_PROTOCOL_OPENAI_CHAT);
+    cm_error_t err; cm_error_init(&err, &alloc);
+    int ok = 1;
+
+    const char *q429 = "{\"error\":{\"message\":\"You exceeded your current quota\",\"type\":\"insufficient_quota\",\"code\":\"insufficient_quota\"}}";
+    cm_http_response_t hq = { .http_status = 429, .body = q429, .body_len = strlen(q429) };
+    ok = ok && v->decode_error(NULL, &hq, &err) == CM_ERR_QUOTA && err.code == CM_ERR_QUOTA;
+
+    cm_error_reset(&err);
+    const char *b429 = "{\"error\":{\"message\":\"Hard limit\",\"code\":\"billing_hard_limit_reached\"}}";
+    cm_http_response_t hb = { .http_status = 429, .body = b429, .body_len = strlen(b429) };
+    ok = ok && v->decode_error(NULL, &hb, &err) == CM_ERR_QUOTA && err.code == CM_ERR_QUOTA;
+
+    cm_error_reset(&err);
+    const char *auth200 = "{\"error\":{\"message\":\"Invalid key\",\"code\":\"invalid_api_key\"}}";
+    cm_http_response_t ha = { .http_status = 200, .body = auth200, .body_len = strlen(auth200) };
+    cm_result_t res = {0};
+    ok = ok && v->decode_response(NULL, &ha, &res, &alloc, &err) == CM_ERR_AUTH &&
+         err.code == CM_ERR_AUTH;
+    cm_result_free(&res);
+
+    cm_error_cleanup(&err);
+    return (ok && pctx.live == 0) ? 0 : 1;
+}
+
 int main(void) {
     if (test_openai_encode_fixes() != 0) { fprintf(stderr, "openai_encode failed\n"); return 1; }
     if (test_openai_decode_and_error() != 0) { fprintf(stderr, "openai_decode failed\n"); return 1; }
@@ -522,6 +550,7 @@ int main(void) {
     if (test_openai_edge_cases() != 0) { fprintf(stderr, "openai_edge_cases failed\n"); return 1; }
     if (test_openai_multimodal_file_audio() != 0) { fprintf(stderr, "openai_multimodal_file_audio failed\n"); return 1; }
     if (test_openai_protocol_alignment_v2() != 0) { fprintf(stderr, "openai_protocol_alignment_v2 failed\n"); return 1; }
+    if (test_openai_error_code_mapping_v3() != 0) { fprintf(stderr, "openai_error_code_mapping_v3 failed\n"); return 1; }
     printf("test_openai_chat: all checks passed\n");
     return 0;
 }

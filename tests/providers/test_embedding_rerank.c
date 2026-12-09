@@ -192,10 +192,57 @@ static int test_client_capability_rejection(void) {
             eresp == NULL && rresp == NULL) ? 0 : 1;
 }
 
+static int test_malformed_embeddings_rejected(void) {
+    p_ctx_t pctx = {0};
+    cm_allocator_t alloc = { &pctx, pmalloc, prealloc, pfree };
+    cm_error_t err; cm_error_init(&err, &alloc);
+    int ok = 1;
+
+    struct {
+        cm_protocol_t proto;
+        const char *body;
+    } cases[] = {
+        /* OpenAI: empty, ragged, non-numeric, out-of-range index, duplicate index */
+        { CM_PROTOCOL_OPENAI_CHAT, "{\"data\":[]}" },
+        { CM_PROTOCOL_OPENAI_CHAT, "{\"data\":[{\"index\":0,\"embedding\":[1.0,2.0]},{\"index\":1,\"embedding\":[3.0]}]}" },
+        { CM_PROTOCOL_OPENAI_CHAT, "{\"data\":[{\"index\":0,\"embedding\":[1.0,\"x\"]}]}" },
+        { CM_PROTOCOL_OPENAI_CHAT, "{\"data\":[{\"index\":5,\"embedding\":[1.0,2.0]}]}" },
+        { CM_PROTOCOL_OPENAI_CHAT, "{\"data\":[{\"index\":0,\"embedding\":[1.0]},{\"index\":0,\"embedding\":[2.0]}]}" },
+        /* Gemini: empty single/batch, ragged, non-numeric */
+        { CM_PROTOCOL_GEMINI, "{\"embedding\":{\"values\":[]}}" },
+        { CM_PROTOCOL_GEMINI, "{\"embeddings\":[]}" },
+        { CM_PROTOCOL_GEMINI, "{\"embeddings\":[{\"values\":[1.0,2.0]},{\"values\":[3.0]}]}" },
+        { CM_PROTOCOL_GEMINI, "{\"embeddings\":[{\"values\":[1.0,null]}]}" },
+        /* DashScope: empty, ragged, non-numeric, oob/duplicate text_index */
+        { CM_PROTOCOL_DASHSCOPE, "{\"output\":{\"embeddings\":[]}}" },
+        { CM_PROTOCOL_DASHSCOPE, "{\"output\":{\"embeddings\":[{\"text_index\":0,\"embedding\":[1.0,2.0]},{\"text_index\":1,\"embedding\":[3.0]}]}}" },
+        { CM_PROTOCOL_DASHSCOPE, "{\"output\":{\"embeddings\":[{\"text_index\":2,\"embedding\":[1.0]}]}}" },
+        { CM_PROTOCOL_DASHSCOPE, "{\"output\":{\"embeddings\":[{\"text_index\":0,\"embedding\":[1.0]},{\"text_index\":0,\"embedding\":[2.0]}]}}" },
+        /* Ollama: empty, ragged, non-numeric */
+        { CM_PROTOCOL_OLLAMA, "{\"embeddings\":[]}" },
+        { CM_PROTOCOL_OLLAMA, "{\"embeddings\":[[1.0,2.0],[3.0]]}" },
+        { CM_PROTOCOL_OLLAMA, "{\"embeddings\":[[1.0,\"bad\"]]}" },
+    };
+
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        const cm_protocol_adapter_vtable_t *v = cm_adapter_lookup(cases[i].proto);
+        cm_http_response_t hr = { .http_status = 200, .body = cases[i].body, .body_len = strlen(cases[i].body) };
+        cm_result_t res = {0};
+        cm_error_reset(&err);
+        cm_status_t rc = v->decode_response(NULL, &hr, &res, &alloc, &err);
+        ok = ok && rc == CM_ERR_PROTOCOL && res.embeddings == NULL && err.code == CM_ERR_PROTOCOL;
+        cm_result_free(&res);
+    }
+
+    cm_error_cleanup(&err);
+    return (ok && pctx.live == 0) ? 0 : 1;
+}
+
 int main(void) {
     if (test_openai_embedding() != 0) { fprintf(stderr, "openai emb failed\n"); return 1; }
     if (test_gemini_dashscope_ollama_emb_rerank() != 0) { fprintf(stderr, "multi emb/rerank failed\n"); return 1; }
     if (test_client_capability_rejection() != 0) { fprintf(stderr, "cap rejection failed\n"); return 1; }
+    if (test_malformed_embeddings_rejected() != 0) { fprintf(stderr, "malformed embeddings check failed\n"); return 1; }
     printf("test_embedding_rerank: all checks passed\n");
     return 0;
 }

@@ -1093,6 +1093,145 @@ static int test_transport_hardening(cm_mock_server_t *srv) {
     return ok ? 0 : 1;
 }
 
+typedef struct {
+    cm_cancel_token_t *tok;
+} cancel_tok_arg_t;
+
+static void *cancel_token_thread_fn(void *arg) {
+    cancel_tok_arg_t *a = (cancel_tok_arg_t *)arg;
+    struct timespec ts = { .tv_sec = 0, .tv_nsec = 80000000L };
+    nanosleep(&ts, NULL);
+    cm_cancel_token_cancel(a->tok);
+    return NULL;
+}
+
+typedef struct {
+    int done_count;
+    cm_status_t status;
+    bool err_retryable;
+} quota_async_res_t;
+
+static void on_quota_async_done(cm_request_t *req, cm_status_t status,
+                                const cm_chat_response_t *resp,
+                                const cm_error_t *err, void *ud) {
+    (void)req; (void)resp;
+    quota_async_res_t *r = (quota_async_res_t *)ud;
+    r->done_count++;
+    r->status = status;
+    if (err) r->err_retryable = err->retryable;
+}
+
+static int test_retry_and_quota_hardening(cm_mock_server_t *srv) {
+    uint16_t port = cm_mock_server_port(srv);
+    char url_v1[128];
+    snprintf(url_v1, sizeof(url_v1), "http://127.0.0.1:%u/v1", port);
+
+    cm_error_t err;
+    cm_error_init(&err, NULL);
+    cm_client_config_t cfg; cm_client_config_init(&cfg);
+    cfg.retry_max_attempts = 3;
+    cfg.retry_base_delay_ms = 20;
+    cfg.retry_total_budget_ms = 10000;
+    cm_client_t *c = cm_client_create(&cfg, &err);
+    if (!c) return 1;
+
+    cm_endpoint_config_t ep; cm_endpoint_config_init(&ep);
+    ep.id = CM_STR_LIT("oa");
+    ep.protocol = CM_PROTOCOL_OPENAI_CHAT;
+    ep.base_url = cm_str_from_cstr(url_v1);
+    ep.credential_provider = cred_provider;
+    if (cm_client_add_endpoint(c, &ep, &err) != CM_OK) return 1;
+
+    const char *mods[] = { "quota-429", "stream-retry-429", "cancel-backoff-429" };
+    for (size_t i = 0; i < 3; i++) {
+        cm_model_config_t m; cm_model_config_init(&m);
+        m.id = cm_str_from_cstr(mods[i]);
+        m.endpoint_id = CM_STR_LIT("oa");
+        m.remote_model = m.id;
+        m.capabilities.known = CM_CAP_CHAT | CM_CAP_STREAM;
+        m.capabilities.supported = CM_CAP_CHAT | CM_CAP_STREAM;
+        if (cm_client_add_model(c, &m, &err) != CM_OK) return 1;
+    }
+    if (cm_client_start(c, &err) != CM_OK) return 1;
+
+    int ok = 1;
+    cm_content_part_t p; cm_content_part_init(&p, CM_PART_TEXT);
+    p.as.text = CM_STR_LIT("probe");
+    cm_message_t msg; cm_message_init(&msg, CM_ROLE_USER);
+    msg.parts = &p; msg.part_count = 1;
+    cm_chat_request_t req; cm_chat_request_init(&req);
+    req.messages = &msg; req.message_count = 1;
+
+    /* 1. Quota 429 must never retry (sync, stream, and async). */
+    req.model_id = CM_STR_LIT("quota-429");
+    cm_chat_response_t *resp = NULL;
+    cm_mock_server_reset_counts(srv);
+    cm_error_reset(&err);
+    cm_status_t rc = cm_chat(c, &req, NULL, &resp, &err);
+    ok = ok && rc == CM_ERR_QUOTA && resp == NULL &&
+         err.code == CM_ERR_QUOTA && !err.retryable &&
+         cm_mock_server_request_count(srv) == 1;
+
+    sync_stream_acc_t sacc = {0};
+    cm_mock_server_reset_counts(srv);
+    cm_error_reset(&err);
+    rc = cm_chat_stream(c, &req, NULL, on_sync_ev, &sacc, &err);
+    ok = ok && rc == CM_ERR_QUOTA && err.code == CM_ERR_QUOTA &&
+         !err.retryable && cm_mock_server_request_count(srv) == 1;
+
+    quota_async_res_t qar = {0};
+    cm_mock_server_reset_counts(srv);
+    cm_error_reset(&err);
+    if (cm_chat_async(c, &req, on_quota_async_done, &qar, NULL, &err) != CM_OK) return 1;
+    for (;;) {
+        int active = 0;
+        if (cm_client_poll(c, 200, &active, &err) != CM_OK) { ok = 0; break; }
+        if (active == 0) break;
+    }
+    ok = ok && qar.done_count == 1 && qar.status == CM_ERR_QUOTA &&
+         !qar.err_retryable && cm_mock_server_request_count(srv) == 1;
+
+    /* 2. Async streaming pre-emit retry recreates framer + stream_state cleanly. */
+    req.model_id = CM_STR_LIT("stream-retry-429");
+    stream_async_pair_t sap = {0};
+    cm_mock_server_reset_counts(srv);
+    cm_error_reset(&err);
+    if (cm_chat_stream_async(c, &req, on_async_stream_ev, on_async_stream_done,
+                             &sap, NULL, &err) != CM_OK) return 1;
+    for (;;) {
+        int active = 0;
+        if (cm_client_poll(c, 200, &active, &err) != CM_OK) { ok = 0; break; }
+        if (active == 0) break;
+    }
+    ok = ok && sap.done.done_count == 1 && sap.done.status == CM_OK &&
+         sap.stream.got_finish && strcmp(sap.stream.text, "hi retried") == 0 &&
+         cm_mock_server_request_count(srv) == 2;
+
+    /* 3. Cancel token wakes sync backoff sleep promptly without waiting full Retry-After (5s). */
+    req.model_id = CM_STR_LIT("cancel-backoff-429");
+    cm_cancel_token_t *tok = cm_cancel_token_create(NULL);
+    cancel_tok_arg_t carg = { .tok = tok };
+    pthread_t ctid;
+    struct timespec t0, t1;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    pthread_create(&ctid, NULL, cancel_token_thread_fn, &carg);
+    cm_mock_server_reset_counts(srv);
+    cm_error_reset(&err);
+    resp = NULL;
+    rc = cm_chat(c, &req, tok, &resp, &err);
+    pthread_join(ctid, NULL);
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    int64_t elapsed_ms = ((int64_t)t1.tv_sec - (int64_t)t0.tv_sec) * 1000LL +
+                         ((int64_t)t1.tv_nsec - (int64_t)t0.tv_nsec) / 1000000LL;
+    ok = ok && rc == CM_ERR_CANCELLED && resp == NULL && elapsed_ms < 1000 &&
+         cm_mock_server_request_count(srv) == 1;
+    cm_cancel_token_destroy(tok);
+
+    cm_error_cleanup(&err);
+    cm_client_destroy(c);
+    return ok ? 0 : 1;
+}
+
 int main(void) {
     cm_mock_server_t *srv = cm_mock_server_start();
     if (!srv) return 1;
@@ -1102,6 +1241,7 @@ int main(void) {
     int rc = test_sync_e2e(srv, c);
     if (rc == 0) rc = test_standalone_poll(srv);
     if (rc == 0) rc = test_transport_hardening(srv);
+    if (rc == 0) rc = test_retry_and_quota_hardening(srv);
 #if defined(CMOD_HAVE_LIBUV) && CMOD_HAVE_LIBUV
     if (rc == 0) rc = test_async_libuv(srv, c);
     if (rc == 0) rc = test_poison_client_e2e(srv);

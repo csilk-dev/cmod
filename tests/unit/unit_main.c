@@ -7,6 +7,7 @@
 #include "cm_error_internal.h"
 #include "cm_credential.h"
 #include "cm_orchestration_internal.h"
+#include "../../src/providers/common/cm_provider_common.h"
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
@@ -604,6 +605,34 @@ static int t_retry_policy_alignment(void) {
     return ok ? 0 : 1;
 }
 
+static int t_provider_common_v3(void) {
+    cm_str_view_t mime = {0}, b64 = {0};
+    int ok = cm_parse_base64_data_uri(CM_STR_LIT("data:image/jpeg;base64,/9j/4AAQ"), &mime, &b64) &&
+             cm_str_view_eq(mime, CM_STR_LIT("image/jpeg")) &&
+             cm_str_view_eq(b64, CM_STR_LIT("/9j/4AAQ"));
+    ok = ok && cm_parse_base64_data_uri(CM_STR_LIT("DATA:application/pdf;base64,JVBERi0="), &mime, &b64) &&
+         cm_str_view_eq(mime, CM_STR_LIT("application/pdf")) &&
+         cm_str_view_eq(b64, CM_STR_LIT("JVBERi0="));
+    ok = ok && cm_parse_base64_data_uri(CM_STR_LIT("data:;base64,AAAA"), &mime, &b64) &&
+         mime.len == 0 && cm_str_view_eq(b64, CM_STR_LIT("AAAA"));
+    ok = ok && !cm_parse_base64_data_uri(CM_STR_LIT("data:image/png;base64,"), &mime, &b64) &&
+         !cm_parse_base64_data_uri(CM_STR_LIT("https://example.com/a.png"), &mime, &b64) &&
+         !cm_parse_base64_data_uri(CM_STR_LIT("data:text/plain,hello"), &mime, &b64);
+
+    double row[2] = {0};
+    yyjson_doc *d_ok = yyjson_read("[1.5, -2]", 9, 0);
+    yyjson_doc *d_str = yyjson_read("[1.5, \"bad\"]", 12, 0);
+    yyjson_doc *d_len = yyjson_read("[1.5]", 5, 0);
+    ok = ok && cm_yy_copy_f64_row(yyjson_doc_get_root(d_ok), row, 2) &&
+         row[0] == 1.5 && row[1] == -2.0 &&
+         !cm_yy_copy_f64_row(yyjson_doc_get_root(d_str), row, 2) &&
+         !cm_yy_copy_f64_row(yyjson_doc_get_root(d_len), row, 2);
+    yyjson_doc_free(d_ok);
+    yyjson_doc_free(d_str);
+    yyjson_doc_free(d_len);
+    return ok ? 0 : 1;
+}
+
 int main(void) {
     cm_str_view_t a = CM_STR_LIT("hello");
     cm_str_view_t b = cm_str_from_cstr("hello");
@@ -634,6 +663,7 @@ int main(void) {
         {"dynamic_tables_and_media_caps", t_dynamic_tables_and_media_caps},
         {"sse_spec_edge_cases", t_sse_spec_edge_cases},
         {"retry_policy_alignment", t_retry_policy_alignment},
+        {"provider_common_v3", t_provider_common_v3},
     };
     for (size_t i = 0; i < sizeof(tests) / sizeof(tests[0]); i++) {
         if (tests[i].fn() != 0) {
