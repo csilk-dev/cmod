@@ -258,6 +258,16 @@ cm_status_t cm_multi_xfer_schedule_retry(
     int64_t delay_ms);
 
 /**
+ * @brief Update the stream framer pointer associated with @p xfer.
+ *
+ * Used by async retry logic when recreating a fresh stream framer prior to resubmit.
+ *
+ * @param xfer   Transfer handle (no-op if NULL).
+ * @param framer New stream framer pointer (or NULL).
+ */
+void cm_multi_xfer_set_framer(cm_multi_xfer_t *xfer, cm_stream_framer_t *framer);
+
+/**
  * @brief Cancel an asynchronous transfer from any thread.
  *
  * Thread-safe: sets the atomic cancelled flag, pushes @p xfer onto the

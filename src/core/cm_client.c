@@ -166,15 +166,28 @@ static const cm_endpoint_entry_t *find_endpoint(cm_client_t *c, cm_str_view_t id
 }
 
 /**
- * @brief Sleep for @p ms milliseconds during synchronous retry backoff.
+ * @brief Sleep for up to @p ms milliseconds while polling @p cancel_token.
  *
- * @param ms Sleep duration in milliseconds (no-op if <= 0).
+ * @param ms           Sleep duration in milliseconds (no-op if <= 0).
+ * @param cancel_token Optional cancellation token checked every <= 50 ms.
+ * @return true if the full delay elapsed, or false if cancelled.
  */
-static void msleep(int64_t ms) {
-    if (ms <= 0) return;
-    struct timespec ts = { .tv_sec = ms / 1000,
-                           .tv_nsec = (long)(ms % 1000) * 1000000L };
-    nanosleep(&ts, NULL);
+static bool msleep_cancellable(int64_t ms, cm_cancel_token_t *cancel_token) {
+    if (ms <= 0) {
+        return !(cancel_token && cm_cancel_token_is_cancelled(cancel_token));
+    }
+    int64_t end_ms = cm_monotonic_ms() + ms;
+    for (;;) {
+        if (cancel_token && cm_cancel_token_is_cancelled(cancel_token)) {
+            return false;
+        }
+        int64_t rem = end_ms - cm_monotonic_ms();
+        if (rem <= 0) return true;
+        int64_t chunk = (cancel_token != NULL && rem > 50) ? 50 : rem;
+        struct timespec ts = { .tv_sec = chunk / 1000,
+                               .tv_nsec = (long)(chunk % 1000) * 1000000L };
+        nanosleep(&ts, NULL);
+    }
 }
 
 /* ========================================================================
@@ -889,6 +902,22 @@ cm_status_t cm_client_exec_sync(
                                       &tres, error);
             r.adapter->free_http_request(NULL, &http_req);
 
+            bool decoded_err = false;
+            if (rc != CM_OK && tres.http_status >= 300 && r.adapter->decode_error != NULL) {
+                cm_error_t tmp_err;
+                cm_error_t *target_err = error;
+                if (target_err == NULL) {
+                    cm_error_init(&tmp_err, client->allocator);
+                    target_err = &tmp_err;
+                }
+                cm_status_t dec_rc = r.adapter->decode_error(NULL, &tres.resp, target_err);
+                if (dec_rc != CM_OK) rc = dec_rc;
+                if (error == NULL) {
+                    cm_error_cleanup(&tmp_err);
+                }
+                decoded_err = true;
+            }
+
             bool retryable = cm_should_retry(rc, tres.http_status,
                                              tres.request_sent, false);
             int64_t delay = 0;
@@ -907,7 +936,7 @@ cm_status_t cm_client_exec_sync(
                     memset(out_result, 0, sizeof(*out_result));
                     rc = r.adapter->decode_response(NULL, &tres.resp, out_result,
                                                     client->allocator, error);
-                } else if (tres.http_status >= 300 && r.adapter->decode_error != NULL) {
+                } else if (!decoded_err && tres.http_status >= 300 && r.adapter->decode_error != NULL) {
                     r.adapter->decode_error(NULL, &tres.resp, error);
                 }
                 if (error != NULL && tres.retry_after_ms > 0) {
@@ -919,7 +948,8 @@ cm_status_t cm_client_exec_sync(
             }
 
             cm_transport_result_free(&tres);
-            if (cancel_token && cm_cancel_token_is_cancelled(cancel_token)) {
+            if (error != NULL) cm_error_reset(error);
+            if (!msleep_cancellable(delay, cancel_token)) {
                 if (error != NULL) {
                     error->code = CM_ERR_CANCELLED;
                     cm_error_set_message(error, "cancelled during retry backoff");
@@ -927,7 +957,6 @@ cm_status_t cm_client_exec_sync(
                 rc = CM_ERR_CANCELLED;
                 goto cleanup_secret;
             }
-            msleep(delay);
         }
     }
 
@@ -1166,6 +1195,23 @@ cm_status_t cm_chat_stream(
                                              0, framer, framer_to_adapter_cb, &actx,
                                              &http_status, &sent, &err_resp, error);
 
+            bool decoded_err = false;
+            if (rc != CM_OK && !wrap.emitted_payload && !wrap.stop &&
+                http_status >= 300 && r.adapter->decode_error != NULL) {
+                cm_error_t tmp_err;
+                cm_error_t *target_err = error;
+                if (target_err == NULL) {
+                    cm_error_init(&tmp_err, client->allocator);
+                    target_err = &tmp_err;
+                }
+                cm_status_t dec_rc = r.adapter->decode_error(NULL, &err_resp.resp, target_err);
+                if (dec_rc != CM_OK) rc = dec_rc;
+                if (error == NULL) {
+                    cm_error_cleanup(&tmp_err);
+                }
+                decoded_err = true;
+            }
+
             bool retryable = cm_should_retry(rc, http_status, sent, wrap.emitted_payload);
             int64_t delay = 0;
             bool within_budget = false;
@@ -1184,7 +1230,7 @@ cm_status_t cm_chat_stream(
                 cm_stream_framer_destroy(framer);
                 r.adapter->free_http_request(NULL, &http_req);
                 if (error != NULL) cm_error_reset(error);
-                if (cancel_token && cm_cancel_token_is_cancelled(cancel_token)) {
+                if (!msleep_cancellable(delay, cancel_token)) {
                     cm_secure_zero(secret, sizeof(secret));
                     if (error != NULL) {
                         error->code = CM_ERR_CANCELLED;
@@ -1192,7 +1238,6 @@ cm_status_t cm_chat_stream(
                     }
                     return CM_ERR_CANCELLED;
                 }
-                msleep(delay);
                 continue;
             }
 
@@ -1202,11 +1247,11 @@ cm_status_t cm_chat_stream(
             if (rc == CM_OK && !wrap.stop) {
                 rc = r.adapter->stream_state_finish(NULL, stream_state,
                                                     emit_trampoline, &wrap, error);
-            } else if (http_status >= 300 && r.adapter->decode_error != NULL) {
+            } else if (!decoded_err && http_status >= 300 && r.adapter->decode_error != NULL) {
                 r.adapter->decode_error(NULL, &err_resp.resp, error);
-                if (error != NULL && err_resp.retry_after_ms > 0) {
-                    error->retry_after_ms = err_resp.retry_after_ms;
-                }
+            }
+            if (http_status >= 300 && error != NULL && err_resp.retry_after_ms > 0) {
+                error->retry_after_ms = err_resp.retry_after_ms;
             }
             if (error != NULL) error->retryable = retryable;
             cm_transport_result_free(&err_resp);

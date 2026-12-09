@@ -442,6 +442,44 @@ static void on_multi_retry(cm_multi_xfer_t *xfer, void *userdata) {
     cm_error_t err;
     cm_error_init(&err, req->allocator);
 
+    if (req->stream) {
+        if (req->stream_state && req->target.adapter &&
+            req->target.adapter->stream_state_destroy) {
+            req->target.adapter->stream_state_destroy(NULL, req->stream_state);
+            req->stream_state = NULL;
+        }
+        if (req->framer) {
+            cm_stream_framer_destroy(req->framer);
+            req->framer = NULL;
+        }
+        cm_multi_xfer_set_framer(xfer, NULL);
+
+        cm_stream_framer_config_t fc;
+        cm_stream_framer_config_init(&fc);
+        fc.framing = req->target.adapter->stream_framing;
+        fc.allocator = req->allocator;
+        req->framer = cm_stream_framer_create(&fc, &err);
+        if (!req->framer) {
+            if (err.code == CM_OK) err.code = CM_ERR_NO_MEMORY;
+            finish_and_notify(req, err.code, NULL, NULL, NULL, &err);
+            cm_error_cleanup(&err);
+            return;
+        }
+        cm_status_t src = req->target.adapter->stream_state_create(
+            NULL, req->allocator, &req->stream_state, &err);
+        if (src != CM_OK) {
+            cm_stream_framer_destroy(req->framer);
+            req->framer = NULL;
+            if (err.code == CM_OK) err.code = src;
+            finish_and_notify(req, src, NULL, NULL, NULL, &err);
+            cm_error_cleanup(&err);
+            return;
+        }
+        cm_multi_xfer_set_framer(xfer, req->framer);
+        req->has_stream_err = false;
+        cm_error_reset(&req->stream_err);
+    }
+
     cm_http_request_t http_req;
     cm_status_t rc = async_encode_current(req, &http_req, &err);
     if (rc != CM_OK) {
@@ -453,6 +491,12 @@ static void on_multi_retry(cm_multi_xfer_t *xfer, void *userdata) {
     rc = cm_multi_xfer_resubmit(req->engine, xfer, &http_req, req->target.endpoint, &err);
     req->target.adapter->free_http_request(NULL, &http_req);
     if (rc != CM_OK) {
+        if (rc == CM_ERR_CANCELLED) {
+            err.code = CM_ERR_CANCELLED;
+            if (err.message.data == NULL) {
+                cm_error_set_message(&err, "cancelled");
+            }
+        }
         finish_and_notify(req, rc, NULL, NULL, NULL, &err);
     }
     cm_error_cleanup(&err);
@@ -484,6 +528,21 @@ static void on_multi_done(cm_multi_xfer_t *xfer,
     cm_request_t *req = (cm_request_t *)userdata;
     long http_status = http_resp ? http_resp->http_status : 0;
 
+    cm_error_t err;
+    cm_error_init(&err, req->allocator);
+
+    bool decoded_err = false;
+    if (status != CM_OK && !req->stream_stopped && http_status >= 300 &&
+        !(req->stream && req->has_stream_err && status != CM_ERR_CANCELLED) &&
+        req->target.adapter->decode_error != NULL) {
+        cm_status_t dec_rc = req->target.adapter->decode_error(NULL, http_resp, &err);
+        if (dec_rc != CM_OK) {
+            status = dec_rc;
+        }
+        if (err.code == CM_OK) err.code = status;
+        decoded_err = true;
+    }
+
     /* For streaming requests, retry is allowed only before any non-START payload event is emitted */
     bool retryable = cm_should_retry(status, http_status, request_sent,
                                      req->stream && req->emitted_payload);
@@ -495,13 +554,12 @@ static void on_multi_done(cm_multi_xfer_t *xfer,
         if (elapsed + delay <= req->retry_policy.total_budget_ms) {
             req->attempt++;
             if (cm_multi_xfer_schedule_retry(req->engine, xfer, delay) == CM_OK) {
+                cm_error_cleanup(&err);
                 return;
             }
         }
     }
 
-    cm_error_t err;
-    cm_error_init(&err, req->allocator);
     cm_chat_response_t *chat_resp = NULL;
     cm_embedding_response_t *emb_resp = NULL;
     cm_rerank_response_t *rerank_resp = NULL;
@@ -539,8 +597,9 @@ static void on_multi_done(cm_multi_xfer_t *xfer,
     /* Propagate stream decode error recorded inside async_framer_cb before generic transport errors */
     } else if (req->stream && req->has_stream_err && !req->stream_stopped &&
                status != CM_ERR_CANCELLED) {
-        if (req->stream_err.code == CM_OK) req->stream_err.code = status;
-        finish_and_notify(req, status, NULL, NULL, NULL, &req->stream_err);
+        cm_status_t fin_status = (req->stream_err.code != CM_OK) ? req->stream_err.code : status;
+        if (req->stream_err.code == CM_OK) req->stream_err.code = fin_status;
+        finish_and_notify(req, fin_status, NULL, NULL, NULL, &req->stream_err);
         cm_error_cleanup(&err);
         return;
     } else {
@@ -548,17 +607,24 @@ static void on_multi_done(cm_multi_xfer_t *xfer,
         err.http_status = http_status;
         err.retry_after_ms = retry_after_ms;
         err.retryable = retryable;
-        if (status == CM_ERR_CANCELLED && req->stream_stopped) {
-            cm_error_set_message(&err, "stream stopped by callback");
-        } else if (curl_err_msg) {
-            cm_error_set_message(&err, curl_err_msg);
-        } else if (http_status >= 300) {
+        if (!decoded_err) {
+            if (status == CM_ERR_CANCELLED && req->stream_stopped) {
+                cm_error_set_message(&err, "stream stopped by callback");
+            } else if (curl_err_msg) {
+                cm_error_set_message(&err, curl_err_msg);
+            } else if (http_status >= 300) {
+                char msg[128];
+                snprintf(msg, sizeof(msg), "HTTP %ld", http_status);
+                cm_error_set_message(&err, msg);
+            }
+            if (http_status >= 300 && req->target.adapter->decode_error) {
+                req->target.adapter->decode_error(NULL, http_resp, &err);
+                if (err.code != CM_OK) status = err.code;
+            }
+        } else if (err.message.data == NULL && http_status >= 300) {
             char msg[128];
             snprintf(msg, sizeof(msg), "HTTP %ld", http_status);
             cm_error_set_message(&err, msg);
-        }
-        if (http_status >= 300 && req->target.adapter->decode_error) {
-            req->target.adapter->decode_error(NULL, http_resp, &err);
         }
     }
 

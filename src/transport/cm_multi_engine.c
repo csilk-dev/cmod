@@ -742,6 +742,12 @@ cm_multi_xfer_t *cm_multi_engine_submit(
     return x;
 }
 
+void cm_multi_xfer_set_framer(cm_multi_xfer_t *xfer, cm_stream_framer_t *framer) {
+    if (xfer != NULL) {
+        xfer->framer = framer;
+    }
+}
+
 cm_status_t cm_multi_xfer_resubmit(
     cm_multi_engine_t *engine,
     cm_multi_xfer_t *xfer,
@@ -751,13 +757,20 @@ cm_status_t cm_multi_xfer_resubmit(
 {
     if (!engine || !xfer || !http_req || !endpoint) return CM_ERR_INVALID_ARGUMENT;
     if (atomic_load(&xfer->cancelled)) {
-        complete_xfer(engine, xfer, CM_ERR_CANCELLED, 0, 0, false, NULL);
+        if (error) {
+            error->code = CM_ERR_CANCELLED;
+            cm_error_set_message(error, "cancelled");
+        }
         return CM_ERR_CANCELLED;
     }
     xfer->next = engine->xfers;
     engine->xfers = xfer;
     engine->active_count++;
-    return setup_easy_for_xfer(engine, xfer, http_req, endpoint, error);
+    cm_status_t rc = setup_easy_for_xfer(engine, xfer, http_req, endpoint, error);
+    if (rc != CM_OK && !xfer->finished) {
+        remove_xfer_from_list(engine, xfer);
+    }
+    return rc;
 }
 
 /**
@@ -789,7 +802,6 @@ cm_status_t cm_multi_xfer_schedule_retry(
 {
     if (!engine || !xfer || !engine->driver.start_retry_timer) return CM_ERR_UNSUPPORTED;
     if (atomic_load(&xfer->cancelled)) {
-        complete_xfer(engine, xfer, CM_ERR_CANCELLED, 0, 0, false, NULL);
         return CM_ERR_CANCELLED;
     }
     /* Keep xfer in the active list until the retry timer fires or is cancelled. */

@@ -15,6 +15,7 @@
 #include "cm_multi_engine.h"
 #include <string.h>
 #include <stdlib.h>
+#include <pthread.h>
 
 /**
  * @brief Per-socket libuv poll wrapper stored as libcurl's socket_ctx.
@@ -50,6 +51,7 @@ typedef struct cm_uv_ctx {
     cm_multi_engine_t *engine;       /**< Multi engine driven by this adapter (NULL once detached). */
     int open_handles;                /**< Reference count of active/closing libuv handles on ctx. */
     bool detaching;                  /**< True once teardown has begun; blocks new handle creation. */
+    pthread_mutex_t wake_lock;       /**< Synchronizes cross-thread wake_loop with wake_async close. */
 } cm_uv_ctx_t;
 
 /**
@@ -59,6 +61,7 @@ typedef struct cm_uv_ctx {
  */
 static void maybe_free_uv_ctx(cm_uv_ctx_t *ctx) {
     if (ctx->detaching && ctx->open_handles == 0 && ctx->engine == NULL) {
+        pthread_mutex_destroy(&ctx->wake_lock);
         ctx->allocator->free_fn(ctx->allocator->ctx, ctx);
     }
 }
@@ -213,9 +216,12 @@ static void on_wake_async(uv_async_t *async) {
  */
 static void uv_driver_wake_loop(void *driver_ctx) {
     cm_uv_ctx_t *ctx = (cm_uv_ctx_t *)driver_ctx;
-    if (ctx && !ctx->detaching) {
+    if (!ctx) return;
+    pthread_mutex_lock(&ctx->wake_lock);
+    if (!ctx->detaching) {
         uv_async_send(&ctx->wake_async);
     }
+    pthread_mutex_unlock(&ctx->wake_lock);
 }
 
 /**
@@ -333,8 +339,10 @@ cm_status_t cm_uv_attach(cm_client_t *client, uv_loop_t *loop, cm_error_t *error
     memset(ctx, 0, sizeof(*ctx));
     ctx->allocator = a;
     ctx->loop = loop;
+    pthread_mutex_init(&ctx->wake_lock, NULL);
 
     if (uv_timer_init(loop, &ctx->multi_timer) != 0) {
+        pthread_mutex_destroy(&ctx->wake_lock);
         a->free_fn(a->ctx, ctx);
         if (error) error->code = CM_ERR_INTERNAL;
         return CM_ERR_INTERNAL;
@@ -343,7 +351,9 @@ cm_status_t cm_uv_attach(cm_client_t *client, uv_loop_t *loop, cm_error_t *error
     ctx->open_handles++;
 
     if (uv_async_init(loop, &ctx->wake_async, on_wake_async) != 0) {
+        pthread_mutex_lock(&ctx->wake_lock);
         ctx->detaching = true;
+        pthread_mutex_unlock(&ctx->wake_lock);
         uv_close((uv_handle_t *)&ctx->multi_timer, on_core_handle_closed);
         if (error) error->code = CM_ERR_INTERNAL;
         return CM_ERR_INTERNAL;
@@ -363,7 +373,9 @@ cm_status_t cm_uv_attach(cm_client_t *client, uv_loop_t *loop, cm_error_t *error
     };
     ctx->engine = cm_multi_engine_create(cm_client_pool(client), a, &driver, error);
     if (!ctx->engine) {
+        pthread_mutex_lock(&ctx->wake_lock);
         ctx->detaching = true;
+        pthread_mutex_unlock(&ctx->wake_lock);
         uv_close((uv_handle_t *)&ctx->multi_timer, on_core_handle_closed);
         uv_close((uv_handle_t *)&ctx->wake_async, on_core_handle_closed);
         return error && error->code != CM_OK ? error->code : CM_ERR_NO_MEMORY;
@@ -404,7 +416,9 @@ cm_status_t cm_uv_detach(cm_client_t *client, cm_error_t *error) {
     }
 
     cm_client_set_loop_bridge(client, NULL, NULL, NULL);
+    pthread_mutex_lock(&ctx->wake_lock);
     ctx->detaching = true;
+    pthread_mutex_unlock(&ctx->wake_lock);
     /* Destroy the CURLM engine first so cleanup callbacks cannot fire after handles reach zero or allocate new polls. */
     if (ctx->engine) {
         cm_multi_engine_t *eng = ctx->engine;
