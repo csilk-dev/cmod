@@ -1,6 +1,6 @@
 # cmodel
 
-`cmodel` is a general-purpose C23 unified adapter SDK (`v1.1.0`) for multi-model LLM inference, embedding, and rerank services:
+`cmodel` is a general-purpose C23 unified adapter SDK (`v0.1.0`) for multi-model LLM inference, embedding, and rerank services:
 
 - **Public Headers**: `include/cmodel/*.h` strictly conforms to a **C11 / C++11 (`extern "C"`)** compatible subset (`#include <cmodel/cmodel.h>` or `#include "cmodel.h"`).
 - **Internal Implementation**: ISO C23 (`-std=c23`), built with `-fvisibility=hidden` so only `CM_API` symbols are exported.
@@ -64,7 +64,7 @@ cc app.c $(pkg-config --cflags --libs cmodel-uv) -o app
 
 ---
 
-## 3. Protocol and Capability Matrix (v1.1.0)
+## 3. Protocol and Capability Matrix (v0.1.0)
 
 | Protocol (`cm_protocol_t`) | Sync / Stream Chat | Async (`poll` / `cmodel_uv`) | Embedding (Sync / Async) | Rerank (Sync / Async) | Stream Framing |
 | :--- | :---: | :---: | :---: | :---: | :--- |
@@ -75,7 +75,7 @@ cc app.c $(pkg-config --cflags --libs cmodel-uv) -o app
 | `CM_PROTOCOL_OLLAMA` | Supported | Supported | Supported | `CM_ERR_UNSUPPORTED` | NDJSON |
 | `CM_PROTOCOL_OPENAI_RESPONSES` | Supported | Supported | `CM_ERR_UNSUPPORTED` | `CM_ERR_UNSUPPORTED` | SSE |
 
-> **Multimodal & Reserved Capabilities**: Chat adapters cover `CM_PART_TEXT`, `CM_PART_THINKING` (including Anthropic/Gemini multi-turn `signature`), `CM_PART_IMAGE_URL`, `CM_PART_IMAGE_DATA`, as well as `CM_PART_FILE_DATA`, `CM_PART_FILE_URL` (PDF documents), and `CM_PART_AUDIO_DATA` / `CM_PART_AUDIO_URL` inputs across OpenAI Chat, OpenAI Responses, Anthropic, and Gemini, guarded by `CM_CAP_FILE_INPUT` / `CM_CAP_AUDIO_INPUT` / `CM_CAP_VIDEO_INPUT` capability checks. `CM_CAP_AUDIO_OUTPUT`, `CM_CAP_IMAGE_GEN`, and `CM_PART_VIDEO_FRAME` remain reserved v1.x ABI placeholders.
+> **Multimodal & Reserved Capabilities**: Chat adapters cover `CM_PART_TEXT`, `CM_PART_THINKING` (including Anthropic/Gemini multi-turn `signature`), `CM_PART_IMAGE_URL`, `CM_PART_IMAGE_DATA`, as well as `CM_PART_FILE_DATA`, `CM_PART_FILE_URL` (PDF documents), and `CM_PART_AUDIO_DATA` / `CM_PART_AUDIO_URL` inputs across OpenAI Chat, OpenAI Responses, Anthropic, and Gemini, guarded by `CM_CAP_FILE_INPUT` / `CM_CAP_AUDIO_INPUT` / `CM_CAP_VIDEO_INPUT` capability checks. `CM_CAP_AUDIO_OUTPUT`, `CM_CAP_IMAGE_GEN`, and `CM_PART_VIDEO_FRAME` remain reserved future ABI placeholders.
 
 ---
 

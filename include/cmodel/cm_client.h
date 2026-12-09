@@ -83,7 +83,7 @@ typedef uint64_t cm_capability_bits_t;
 /**
  * @brief Capability flag bits used in `cm_capabilities_t`.
  *
- * @note `CM_CAP_AUDIO_OUTPUT` and `CM_CAP_IMAGE_GEN` are reserved v1.x ABI
+ * @note `CM_CAP_AUDIO_OUTPUT` and `CM_CAP_IMAGE_GEN` are reserved future ABI
  *       placeholders.
  */
 enum {
@@ -95,13 +95,13 @@ enum {
     CM_CAP_JSON_SCHEMA   = 1ULL << 5,  /**< Supports JSON Schema constrained output. */
     CM_CAP_VISION        = 1ULL << 6,  /**< Supports image URL/data inputs. */
     CM_CAP_AUDIO_INPUT   = 1ULL << 7,  /**< Supports audio URL/data inputs. */
-    CM_CAP_AUDIO_OUTPUT  = 1ULL << 8,  /**< Reserved v1.x ABI placeholder for audio output. */
+    CM_CAP_AUDIO_OUTPUT  = 1ULL << 8,  /**< Reserved future ABI placeholder for audio output. */
     CM_CAP_VIDEO_INPUT   = 1ULL << 9,  /**< Supports video URL inputs. */
     CM_CAP_FILE_INPUT    = 1ULL << 10, /**< Supports file/PDF URL/data inputs. */
     CM_CAP_REASONING     = 1ULL << 11, /**< Supports reasoning/thinking tokens and signatures. */
     CM_CAP_EMBEDDING     = 1ULL << 12, /**< Supports vector embedding generation. */
     CM_CAP_RERANK        = 1ULL << 13, /**< Supports document relevance reranking. */
-    CM_CAP_IMAGE_GEN     = 1ULL << 14  /**< Reserved v1.x ABI placeholder for image generation. */
+    CM_CAP_IMAGE_GEN     = 1ULL << 14  /**< Reserved future ABI placeholder for image generation. */
 };
 
 /**

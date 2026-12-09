@@ -10,7 +10,7 @@
  *       fields are borrowed (non-owning) and not guaranteed NUL-terminated.
  *       Keep caller-supplied buffers valid until synchronous calls return;
  *       async calls deep-copy message graphs internally.
- * @note `CM_PART_VIDEO_FRAME` is a reserved v1.x ABI placeholder; multimodal
+ * @note `CM_PART_VIDEO_FRAME` is a reserved future ABI placeholder; multimodal
  *       inputs are gated by `cm_capabilities_t` checks on the model.
  * @note Strictly compatible with ISO C11 and C++11 (`extern "C"`).
  */
@@ -53,7 +53,7 @@ typedef enum {
     CM_PART_AUDIO_URL,   /**< Audio referenced by URL (`as.media_url`). */
     CM_PART_AUDIO_DATA,  /**< Inline binary audio payload + MIME type (`as.media_data`). */
     CM_PART_VIDEO_URL,   /**< Video referenced by URL (`as.media_url`). */
-    CM_PART_VIDEO_FRAME, /**< Reserved v1.x ABI placeholder for video frame inputs. */
+    CM_PART_VIDEO_FRAME, /**< Reserved future ABI placeholder for video frame inputs. */
     CM_PART_FILE_URL,    /**< File/document (e.g., PDF) referenced by URL (`as.media_url`). */
     CM_PART_FILE_DATA,   /**< Inline binary file/document payload + MIME type (`as.media_data`). */
     CM_PART_THINKING,    /**< Model reasoning/thinking content and optional signature (`as.thinking`). */

@@ -1,7 +1,7 @@
 # cmodel 架构状态与改进计划
 
 > **文档状态**：Current / Maintained（与代码库当前状态同步）  
-> **当前版本**：v1.1.0  
+> **当前版本**：v0.1.0  
 > **语言标准**：公共头文件 C11 / C++11 (`extern "C"`)；内部实现 ISO C23  
 > **核心依赖**：libcurl、yyjson、Threads；可选 libuv（零核心强制依赖）
 
@@ -9,7 +9,7 @@
 
 ---
 
-## 1. 当前架构状态（v1.1.0）
+## 1. 当前架构状态（v0.1.0）
 
 ### 1.1 模块分层与依赖方向
 
@@ -83,8 +83,8 @@ flowchart TB
 | Embedding | ✅ (/embeddings) | ❌ | ❌ | ✅ (embedContent) | ✅ (text-embedding) | ✅ (/api/embed) |
 | Rerank | ❌ | ❌ | ❌ | ❌ | ✅ (text-rerank) | ❌ |
 | 工具调用 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| 多模态 (图像/音频/文件) | ✅ | ✅ | ✅ | ✅ | ⚠️ | ⚠️ |
-| 思考/推理链 | ✅ (o1/o3/o4/gpt-5) | ⚠️ | ✅ (thinking.signature) | ✅ (thoughtSignature) | ⚠️ | ⚠️ |
+| 多模态 (图像/音频/文件) | ✅ | ✅ | ✅ | ✅ | ✅ | ⚠️ |
+| 思考/推理链 | ✅ (o1/o3/o4/gpt-5) | ✅ (reasoning summary/signature) | ✅ (thinking.signature) | ✅ (thoughtSignature) | ⚠️ | ✅ (thinking) |
 | 流式分帧 | SSE | SSE | SSE (event:) | SSE | SSE | NDJSON |
 | 认证策略 | Bearer | Bearer | x-api-key | x-goog-api-key | Bearer | 可选 Bearer |
 
@@ -143,7 +143,7 @@ flowchart TB
 | 低 | **公共头访问器对齐** | `cm_embedding.h` 访问器已与 `cm_response.h` 模式对齐，可考虑补充 `get_provider_metadata` 等访问器保持一致性 | `include/cmodel/cm_embedding.h` |
 | 低 | **性能基准回归** | 在 CI 中加入 `tests/benchmark/` 的性能回归检查，防止帧解码/JSON 编码性能退化 | `.github/workflows/ci.yml` |
 
-> **近期已完成项（v1.1.x）**：异步 Embedding/Rerank（`cm_embeddings_async` / `cm_rerank_async`）、独立 `cm_client_poll` 多任务示例（`examples/async_poll.c`）、跨平台 `cm_secure_zero()` 擦除封装，以及 libcurl 传输安全加固（`CURLOPT_NOSIGNAL`、`http/https` 协议限制、默认禁用 3xx 重定向与 opt-in `follow_redirects`、非流式 `Accept-Encoding` 自动解压、`CURLOPT_POSTFIELDSIZE_LARGE`）。
+> **v0.1.0 已完成加固项**：异步 Embedding/Rerank（`cm_embeddings_async` / `cm_rerank_async`）、独立 `cm_client_poll` 多任务示例（`examples/async_poll.c`）、跨平台 `cm_secure_zero()` 擦除封装、libcurl 传输安全加固（`CURLOPT_NOSIGNAL`、`http/https` 协议限制、默认禁用 3xx 重定向与 opt-in `follow_redirects`、非流式 `Accept-Encoding` 自动解压、`CURLOPT_POSTFIELDSIZE_LARGE`）、先解包错误再判断重试（`CM_ERR_QUOTA` 禁重试 / 529 可重试）与可取消退避休眠、libuv 跨线程唤醒互斥同步，以及 6 大厂商官方协议（流式顺序、多模态计数、Data URI、同角色合并、Prompt Caching、畸形 Embedding 拒绝）全面对齐。
 
 ---
 

@@ -15,7 +15,9 @@ int main(void) {
     cm_client_config_init(&cfg);
 
     cm_str_view_t s = CM_STR_LIT("c11-compat");
-    if (s.len != 10 || strcmp(cm_status_str(CM_OK), "OK") != 0) {
+    if (s.len != 10 || strcmp(cm_status_str(CM_OK), "OK") != 0 ||
+        CMOD_VERSION_MAJOR != 0 || CMOD_VERSION_MINOR != 1 ||
+        CMOD_VERSION_PATCH != 0 || strcmp(CMOD_VERSION_STRING, "0.1.0") != 0) {
         cm_error_cleanup(&err);
         return 1;
     }
