@@ -202,12 +202,41 @@ void cm_populate_error_common(cm_error_t *error,
 const char *cm_role_name(cm_role_t role);
 
 /**
+ * @brief Parse a base64-encoded `data:[<mime>];base64,<payload>` URI (zero-copy).
+ *
+ * Rejects non-data URIs, non-base64 data URIs, and empty payloads.
+ *
+ * @param uri      Candidate URI view.
+ * @param out_mime Optional output receiving the MIME slice (empty if omitted in URI).
+ * @param out_b64  Optional output receiving the non-empty base64 payload slice.
+ * @return true if @p uri is a valid base64 data URI, false otherwise.
+ */
+bool cm_parse_base64_data_uri(cm_str_view_t uri,
+                              cm_str_view_t *out_mime,
+                              cm_str_view_t *out_b64);
+
+/**
+ * @brief Validate, overflow-check, allocate, and zero an embedding matrix (@p count * @p dim).
+ *
+ * @param a     Allocator (falls back to default if incomplete/NULL).
+ * @param count Number of embedding vectors (must be > 0).
+ * @param dim   Vector dimensionality (must be > 0).
+ * @param error Optional error sink populated with CM_ERR_PROTOCOL or CM_ERR_NO_MEMORY.
+ * @return Newly allocated zeroed matrix, or NULL on validation failure or OOM.
+ */
+double *cm_alloc_embedding_matrix(const cm_allocator_t *a,
+                                  size_t count, size_t dim,
+                                  cm_error_t *error);
+
+/**
  * @brief Copy a JSON array of numbers into a contiguous @c double buffer.
+ *
+ * Rejects arrays of mismatched length or any non-numeric element.
  *
  * @param arr Parsed yyjson array value.
  * @param dst Destination buffer of length @p dim.
  * @param dim Expected vector dimension.
- * @return True if @p arr is an array of size @p dim and all elements were copied.
+ * @return True if @p arr is an array of size @p dim containing only numbers.
  */
 bool cm_yy_copy_f64_row(yyjson_val *arr, double *dst, size_t dim);
 

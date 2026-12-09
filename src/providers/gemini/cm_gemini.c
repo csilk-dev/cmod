@@ -332,6 +332,8 @@ static cm_status_t gem_encode_request(
     const cm_chat_request_t *req = op->chat_request;
     yyjson_mut_val *sys_parts = yyjson_mut_arr(doc);
     yyjson_mut_val *contents = yyjson_mut_arr(doc);
+    const char *last_role = NULL;
+    yyjson_mut_val *last_parts = NULL;
 
     for (size_t i = 0; i < req->message_count; i++) {
         const cm_message_t *m = &req->messages[i];
@@ -349,10 +351,19 @@ static cm_status_t gem_encode_request(
         }
 
         if (m->role == CM_ROLE_TOOL) {
-            /* Merge parallel tool results from the same turn into a single user content parts array. */
-            yyjson_mut_val *c = yyjson_mut_obj(doc);
-            yyjson_mut_obj_add_strcpy(doc, c, "role", "user");
-            yyjson_mut_val *parts = yyjson_mut_arr(doc);
+            /* Merge adjacent user/tool parts so Gemini never sees consecutive same-role turns. */
+            yyjson_mut_val *parts = NULL;
+            if (last_role != NULL && strcmp(last_role, "user") == 0 && last_parts != NULL) {
+                parts = last_parts;
+            } else {
+                yyjson_mut_val *c = yyjson_mut_obj(doc);
+                yyjson_mut_obj_add_strcpy(doc, c, "role", "user");
+                parts = yyjson_mut_arr(doc);
+                yyjson_mut_obj_add_val(doc, c, "parts", parts);
+                yyjson_mut_arr_add_val(contents, c);
+                last_role = "user";
+                last_parts = parts;
+            }
             while (i < req->message_count && req->messages[i].role == CM_ROLE_TOOL) {
                 const cm_message_t *tm = &req->messages[i];
                 yyjson_mut_val *po = yyjson_mut_obj(doc);
@@ -392,14 +403,10 @@ static cm_status_t gem_encode_request(
                 i++;
             }
             i--; /* Outer loop advances past the last merged tool message. */
-            yyjson_mut_obj_add_val(doc, c, "parts", parts);
-            yyjson_mut_arr_add_val(contents, c);
             continue;
         }
 
-        yyjson_mut_val *c = yyjson_mut_obj(doc);
-        yyjson_mut_obj_add_strcpy(doc, c, "role",
-                                  m->role == CM_ROLE_ASSISTANT ? "model" : "user");
+        const char *wire_role = (m->role == CM_ROLE_ASSISTANT) ? "model" : "user";
         yyjson_mut_val *parts = yyjson_mut_arr(doc);
         cm_str_view_t fc_sig = {0};
 
@@ -459,14 +466,26 @@ static cm_status_t gem_encode_request(
             } else if ((p->type == CM_PART_IMAGE_URL || p->type == CM_PART_AUDIO_URL ||
                         p->type == CM_PART_VIDEO_URL || p->type == CM_PART_FILE_URL) &&
                        p->as.media_url.url.data) {
-                /* URL-backed media uses Gemini fileData with an inferred or explicit MIME type. */
-                cm_str_view_t mime = infer_gemini_mime(p->type, p->as.media_url.url, p->as.media_url.detail);
-                yyjson_mut_val *po = yyjson_mut_obj(doc);
-                yyjson_mut_val *fd = yyjson_mut_obj(doc);
-                cm_yy_add_view(doc, fd, "mimeType", mime);
-                cm_yy_add_view(doc, fd, "fileUri", p->as.media_url.url);
-                yyjson_mut_obj_add_val(doc, po, "fileData", fd);
-                yyjson_mut_arr_add_val(parts, po);
+                /* Data URIs map to Gemini inlineData; remote URIs map to fileData. */
+                cm_str_view_t data_mime = {0}, data_b64 = {0};
+                if (cm_parse_base64_data_uri(p->as.media_url.url, &data_mime, &data_b64)) {
+                    cm_str_view_t def_mime = infer_gemini_mime(p->type, p->as.media_url.url, p->as.media_url.detail);
+                    cm_str_view_t mime = (data_mime.data && data_mime.len > 0) ? data_mime : def_mime;
+                    yyjson_mut_val *po = yyjson_mut_obj(doc);
+                    yyjson_mut_val *inl = yyjson_mut_obj(doc);
+                    cm_yy_add_view(doc, inl, "mimeType", mime);
+                    cm_yy_add_view(doc, inl, "data", data_b64);
+                    yyjson_mut_obj_add_val(doc, po, "inlineData", inl);
+                    yyjson_mut_arr_add_val(parts, po);
+                } else {
+                    cm_str_view_t mime = infer_gemini_mime(p->type, p->as.media_url.url, p->as.media_url.detail);
+                    yyjson_mut_val *po = yyjson_mut_obj(doc);
+                    yyjson_mut_val *fd = yyjson_mut_obj(doc);
+                    cm_yy_add_view(doc, fd, "mimeType", mime);
+                    cm_yy_add_view(doc, fd, "fileUri", p->as.media_url.url);
+                    yyjson_mut_obj_add_val(doc, po, "fileData", fd);
+                    yyjson_mut_arr_add_val(parts, po);
+                }
             }
         }
         if (m->role == CM_ROLE_ASSISTANT && m->tool_call_count > 0 && m->tool_calls) {
@@ -491,8 +510,23 @@ static cm_status_t gem_encode_request(
                 yyjson_mut_arr_add_val(parts, po);
             }
         }
-        yyjson_mut_obj_add_val(doc, c, "parts", parts);
-        yyjson_mut_arr_add_val(contents, c);
+        if (yyjson_mut_arr_size(parts) == 0) {
+            continue;
+        }
+        if (last_role != NULL && strcmp(last_role, wire_role) == 0 && last_parts != NULL) {
+            size_t add_n = yyjson_mut_arr_size(parts);
+            for (size_t k = 0; k < add_n; k++) {
+                yyjson_mut_val *part = yyjson_mut_arr_remove_first(parts);
+                if (part != NULL) yyjson_mut_arr_add_val(last_parts, part);
+            }
+        } else {
+            yyjson_mut_val *c = yyjson_mut_obj(doc);
+            yyjson_mut_obj_add_strcpy(doc, c, "role", wire_role);
+            yyjson_mut_obj_add_val(doc, c, "parts", parts);
+            yyjson_mut_arr_add_val(contents, c);
+            last_role = wire_role;
+            last_parts = parts;
+        }
     }
 
     if (yyjson_mut_arr_size(sys_parts) > 0) {
@@ -648,6 +682,43 @@ static void gem_free_http_request(void *adapter_ctx, cm_http_request_t *req) {
  * @param error       Output error struct to populate.
  * @return Mapped cm_status_t derived from the HTTP status code.
  */
+/** @brief Refine Gemini error status from RPC status string and details[].reason. */
+static cm_status_t map_gem_error_status(cm_status_t base, yyjson_val *err) {
+    if (!err || !yyjson_is_obj(err)) return base != CM_OK ? base : CM_ERR_PROVIDER;
+    cm_str_view_t st = gy_v(yyjson_obj_get(err, "status"));
+    cm_status_t res = base != CM_OK ? base : CM_ERR_PROVIDER;
+    if (cm_str_view_eq(st, CM_STR_LIT("UNAUTHENTICATED")) ||
+        cm_str_view_eq(st, CM_STR_LIT("PERMISSION_DENIED"))) {
+        res = CM_ERR_AUTH;
+    } else if (cm_str_view_eq(st, CM_STR_LIT("RESOURCE_EXHAUSTED"))) {
+        res = CM_ERR_RATE_LIMIT;
+    } else if (cm_str_view_eq(st, CM_STR_LIT("INVALID_ARGUMENT"))) {
+        res = CM_ERR_PROTOCOL;
+    } else if (cm_str_view_eq(st, CM_STR_LIT("DEADLINE_EXCEEDED"))) {
+        res = CM_ERR_TIMEOUT;
+    } else if (cm_str_view_eq(st, CM_STR_LIT("UNAVAILABLE")) ||
+               cm_str_view_eq(st, CM_STR_LIT("INTERNAL"))) {
+        res = CM_ERR_PROVIDER;
+    }
+    yyjson_val *details = yyjson_obj_get(err, "details");
+    if (yyjson_is_arr(details)) {
+        size_t n = yyjson_arr_size(details);
+        for (size_t i = 0; i < n; i++) {
+            yyjson_val *d = yyjson_arr_get(details, i);
+            if (!d || !yyjson_is_obj(d)) continue;
+            cm_str_view_t reason = gy_v(yyjson_obj_get(d, "reason"));
+            if (cm_str_view_eq(reason, CM_STR_LIT("API_KEY_INVALID"))) {
+                return CM_ERR_AUTH;
+            }
+            if (cm_str_view_eq(reason, CM_STR_LIT("QUOTA_EXCEEDED")) ||
+                cm_str_view_eq(reason, CM_STR_LIT("BILLING_DISABLED"))) {
+                return CM_ERR_QUOTA;
+            }
+        }
+    }
+    return res;
+}
+
 static cm_status_t gem_decode_error(
     void *adapter_ctx, const cm_http_response_t *http, cm_error_t *error)
 {
@@ -673,6 +744,7 @@ static cm_status_t gem_decode_error(
             cm_str_view_t mv = gy_v(yyjson_obj_get(err, "message"));
             pcode = st.data; pcode_len = st.len;
             msg = mv.data; msg_len = mv.len;
+            status = map_gem_error_status(status, err);
         }
     }
     cm_populate_error_common(error, http, status, pcode, pcode_len, msg, msg_len, NULL, 0);
@@ -750,36 +822,53 @@ static cm_status_t gem_decode_response(
         out->op_type = CM_OP_EMBEDDING;
         yyjson_val *vals = yyjson_obj_get(single_emb, "values");
         size_t dim = yyjson_is_arr(vals) ? yyjson_arr_size(vals) : 0;
-        if (dim > 0) {
-            out->embeddings = out->allocator->malloc_fn(out->allocator->ctx, sizeof(double) * dim);
-            if (!out->embeddings) { yyjson_doc_free(doc); if (error) error->code = CM_ERR_NO_MEMORY; return CM_ERR_NO_MEMORY; }
-            cm_yy_copy_f64_row(vals, out->embeddings, dim);
-            out->embedding_count = 1;
-            out->embedding_dimension = dim;
+        out->embeddings = cm_alloc_embedding_matrix(out->allocator, 1, dim, error);
+        if (!out->embeddings) {
+            yyjson_doc_free(doc);
+            return (error && error->code != CM_OK) ? error->code : CM_ERR_PROTOCOL;
         }
+        if (!cm_yy_copy_f64_row(vals, out->embeddings, dim)) {
+            out->allocator->free_fn(out->allocator->ctx, out->embeddings);
+            out->embeddings = NULL;
+            yyjson_doc_free(doc);
+            if (error) {
+                error->code = CM_ERR_PROTOCOL;
+                cm_error_set_message(error, "malformed gemini embedding vector");
+            }
+            return CM_ERR_PROTOCOL;
+        }
+        out->embedding_count = 1;
+        out->embedding_dimension = dim;
         yyjson_doc_free(doc);
         return CM_OK;
     }
     if (batch_emb && yyjson_is_arr(batch_emb)) {
         out->op_type = CM_OP_EMBEDDING;
         size_t n = yyjson_arr_size(batch_emb);
-        if (n > 0) {
-            yyjson_val *e0 = yyjson_arr_get(batch_emb, 0);
-            yyjson_val *v0 = e0 ? yyjson_obj_get(e0, "values") : NULL;
-            size_t dim = yyjson_is_arr(v0) ? yyjson_arr_size(v0) : 0;
-            if (dim > 0) {
-                out->embeddings = out->allocator->malloc_fn(out->allocator->ctx, sizeof(double) * n * dim);
-                if (!out->embeddings) { yyjson_doc_free(doc); if (error) error->code = CM_ERR_NO_MEMORY; return CM_ERR_NO_MEMORY; }
-                memset(out->embeddings, 0, sizeof(double) * n * dim);
-                for (size_t i = 0; i < n; i++) {
-                    yyjson_val *item = yyjson_arr_get(batch_emb, i);
-                    yyjson_val *vals = item ? yyjson_obj_get(item, "values") : NULL;
-                    cm_yy_copy_f64_row(vals, out->embeddings + i * dim, dim);
+        yyjson_val *e0 = (n > 0) ? yyjson_arr_get(batch_emb, 0) : NULL;
+        yyjson_val *v0 = e0 ? yyjson_obj_get(e0, "values") : NULL;
+        size_t dim = yyjson_is_arr(v0) ? yyjson_arr_size(v0) : 0;
+        out->embeddings = cm_alloc_embedding_matrix(out->allocator, n, dim, error);
+        if (!out->embeddings) {
+            yyjson_doc_free(doc);
+            return (error && error->code != CM_OK) ? error->code : CM_ERR_PROTOCOL;
+        }
+        for (size_t i = 0; i < n; i++) {
+            yyjson_val *item = yyjson_arr_get(batch_emb, i);
+            yyjson_val *vals = item ? yyjson_obj_get(item, "values") : NULL;
+            if (!cm_yy_copy_f64_row(vals, out->embeddings + i * dim, dim)) {
+                out->allocator->free_fn(out->allocator->ctx, out->embeddings);
+                out->embeddings = NULL;
+                yyjson_doc_free(doc);
+                if (error) {
+                    error->code = CM_ERR_PROTOCOL;
+                    cm_error_set_message(error, "malformed gemini batch embedding vector");
                 }
-                out->embedding_count = n;
-                out->embedding_dimension = dim;
+                return CM_ERR_PROTOCOL;
             }
         }
+        out->embedding_count = n;
+        out->embedding_dimension = dim;
         yyjson_doc_free(doc);
         return CM_OK;
     }

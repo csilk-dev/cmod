@@ -494,6 +494,29 @@ static void resp_free_http_request(void *adapter_ctx, cm_http_request_t *req) {
  * @param error       Error sink populated with status, provider code, and message.
  * @return Mapped @c cm_status_t corresponding to @c http->http_status.
  */
+/** @brief Refine HTTP/stream error status using OpenAI error.code / error.type. */
+static cm_status_t map_resp_error_status(cm_status_t base,
+                                         cm_str_view_t code,
+                                         cm_str_view_t type) {
+    if (cm_str_view_eq(code, CM_STR_LIT("insufficient_quota")) ||
+        cm_str_view_eq(type, CM_STR_LIT("insufficient_quota")) ||
+        cm_str_view_eq(code, CM_STR_LIT("billing_hard_limit_reached")) ||
+        cm_str_view_eq(type, CM_STR_LIT("billing_hard_limit_reached"))) {
+        return CM_ERR_QUOTA;
+    }
+    if (cm_str_view_eq(code, CM_STR_LIT("invalid_api_key")) ||
+        cm_str_view_eq(type, CM_STR_LIT("invalid_api_key")) ||
+        cm_str_view_eq(code, CM_STR_LIT("authentication_error")) ||
+        cm_str_view_eq(type, CM_STR_LIT("authentication_error"))) {
+        return CM_ERR_AUTH;
+    }
+    if (cm_str_view_eq(code, CM_STR_LIT("rate_limit_exceeded")) ||
+        cm_str_view_eq(type, CM_STR_LIT("rate_limit_exceeded"))) {
+        return CM_ERR_RATE_LIMIT;
+    }
+    return base != CM_OK ? base : CM_ERR_PROVIDER;
+}
+
 static cm_status_t resp_decode_error(
     void *adapter_ctx, const cm_http_response_t *http, cm_error_t *error)
 {
@@ -512,8 +535,12 @@ static cm_status_t resp_decode_error(
         yyjson_val *err = yyjson_is_obj(root) ? yyjson_obj_get(root, "error") : NULL;
         if (err && yyjson_is_obj(err)) {
             msg = rv(yyjson_obj_get(err, "message"));
-            pcode = rv(yyjson_obj_get(err, "code"));
-            if (!pcode.data || pcode.len == 0) pcode = rv(yyjson_obj_get(err, "type"));
+            cm_str_view_t cv = rv(yyjson_obj_get(err, "code"));
+            cm_str_view_t tv = rv(yyjson_obj_get(err, "type"));
+            pcode = (cv.data && cv.len > 0) ? cv : tv;
+            if ((cv.data && cv.len > 0) || (tv.data && tv.len > 0)) {
+                status = map_resp_error_status(status, cv, tv);
+            }
         }
     }
     cm_populate_error_common(error, http, status, pcode.data, pcode.len, msg.data, msg.len, NULL, 0);
@@ -837,15 +864,18 @@ static cm_status_t resp_decode_stream_event(
             yyjson_val *resp = yyjson_obj_get(root, "response");
             if (resp && yyjson_is_obj(resp)) err = yyjson_obj_get(resp, "error");
         }
-        cm_str_view_t pcode = (err && yyjson_is_obj(err)) ? rv(yyjson_obj_get(err, "code")) : rv(yyjson_obj_get(root, "code"));
+        cm_str_view_t cv = (err && yyjson_is_obj(err)) ? rv(yyjson_obj_get(err, "code")) : rv(yyjson_obj_get(root, "code"));
+        cm_str_view_t tv = (err && yyjson_is_obj(err)) ? rv(yyjson_obj_get(err, "type")) : rv(yyjson_obj_get(root, "type"));
+        cm_str_view_t pcode = (cv.data && cv.len > 0) ? cv : tv;
         cm_str_view_t msg = (err && yyjson_is_obj(err)) ? rv(yyjson_obj_get(err, "message")) : rv(yyjson_obj_get(root, "message"));
+        cm_status_t est = map_resp_error_status(CM_ERR_PROVIDER, cv, tv);
         if (error) {
-            error->code = CM_ERR_PROVIDER;
+            error->code = est;
             if (pcode.data && pcode.len > 0) cm_error_set_provider_code_n(error, pcode.data, pcode.len);
             if (msg.data && msg.len > 0) cm_error_set_message_n(error, msg.data, msg.len);
         }
         yyjson_doc_free(doc);
-        return CM_ERR_PROVIDER;
+        return est;
     }
     st->saw_event = true;
 

@@ -214,6 +214,12 @@ static cm_status_t ol_encode_request(
                     yyjson_mut_arr_add_strncpy(doc, imgs, b64, b64_len);
                     a->free_fn(a->ctx, b64);
                 }
+            } else if (p->type == CM_PART_IMAGE_URL && p->as.media_url.url.data) {
+                cm_str_view_t data_b64 = {0};
+                if (cm_parse_base64_data_uri(p->as.media_url.url, NULL, &data_b64)) {
+                    if (!imgs) imgs = yyjson_mut_arr(doc);
+                    cm_yy_arr_add_view(doc, imgs, data_b64);
+                }
             } else if (m->role == CM_ROLE_ASSISTANT && p->type == CM_PART_THINKING &&
                        p->as.thinking.text.data && p->as.thinking.text.len > 0) {
                 cm_str_append_n(a, &think_buf, &think_total,
@@ -485,20 +491,27 @@ static cm_status_t ol_decode_response(
     if (embs && yyjson_is_arr(embs)) {
         out->op_type = CM_OP_EMBEDDING;
         size_t n = yyjson_arr_size(embs);
-        if (n > 0) {
-            yyjson_val *v0 = yyjson_arr_get(embs, 0);
-            size_t dim = yyjson_is_arr(v0) ? yyjson_arr_size(v0) : 0;
-            if (dim > 0) {
-                out->embeddings = out->allocator->malloc_fn(out->allocator->ctx, sizeof(double) * n * dim);
-                if (!out->embeddings) { yyjson_doc_free(doc); if (error) error->code = CM_ERR_NO_MEMORY; return CM_ERR_NO_MEMORY; }
-                memset(out->embeddings, 0, sizeof(double) * n * dim);
-                for (size_t i = 0; i < n; i++) {
-                    cm_yy_copy_f64_row(yyjson_arr_get(embs, i), out->embeddings + i * dim, dim);
+        yyjson_val *v0 = (n > 0) ? yyjson_arr_get(embs, 0) : NULL;
+        size_t dim = yyjson_is_arr(v0) ? yyjson_arr_size(v0) : 0;
+        out->embeddings = cm_alloc_embedding_matrix(out->allocator, n, dim, error);
+        if (!out->embeddings) {
+            yyjson_doc_free(doc);
+            return (error && error->code != CM_OK) ? error->code : CM_ERR_PROTOCOL;
+        }
+        for (size_t i = 0; i < n; i++) {
+            if (!cm_yy_copy_f64_row(yyjson_arr_get(embs, i), out->embeddings + i * dim, dim)) {
+                out->allocator->free_fn(out->allocator->ctx, out->embeddings);
+                out->embeddings = NULL;
+                yyjson_doc_free(doc);
+                if (error) {
+                    error->code = CM_ERR_PROTOCOL;
+                    cm_error_set_message(error, "malformed ollama embedding vector");
                 }
-                out->embedding_count = n;
-                out->embedding_dimension = dim;
+                return CM_ERR_PROTOCOL;
             }
         }
+        out->embedding_count = n;
+        out->embedding_dimension = dim;
         yyjson_doc_free(doc);
         return CM_OK;
     }

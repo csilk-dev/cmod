@@ -46,6 +46,9 @@ typedef struct {
     char req_id[256];                /**< Cached Anthropic message ID from message_start. */
     size_t req_id_len;               /**< Byte length of @p req_id. */
     cm_usage_t usage;                /**< Accumulated token usage across message_start/delta. */
+    uint64_t raw_input_tokens;       /**< Non-cached base input_tokens from Anthropic usage. */
+    uint64_t cache_creation_tokens;  /**< Prompt cache creation input tokens. */
+    uint64_t cache_read_tokens;      /**< Prompt cache read input tokens. */
     bool saw_event;                  /**< True once at least one SSE JSON frame has been decoded. */
     bool saw_tool_use;               /**< True if any tool_use content block appeared in the stream. */
     bool usage_emitted;              /**< Guards against duplicate CM_EVENT_USAGE emission. */
@@ -128,11 +131,20 @@ static bool encode_ant_media_block(yyjson_mut_doc *doc, yyjson_mut_val *arr,
     const char *block_type = is_doc ? "document" : "image";
     if ((p->type == CM_PART_IMAGE_URL || p->type == CM_PART_FILE_URL) &&
         p->as.media_url.url.data != NULL) {
+        cm_str_view_t def_mime = is_doc ? CM_STR_LIT("application/pdf") : CM_STR_LIT("image/png");
+        cm_str_view_t data_mime = {0}, data_b64 = {0};
         yyjson_mut_val *b = yyjson_mut_obj(doc);
         yyjson_mut_val *src = yyjson_mut_obj(doc);
         yyjson_mut_obj_add_strcpy(doc, b, "type", block_type);
-        yyjson_mut_obj_add_strcpy(doc, src, "type", "url");
-        cm_yy_add_view(doc, src, "url", p->as.media_url.url);
+        if (cm_parse_base64_data_uri(p->as.media_url.url, &data_mime, &data_b64)) {
+            cm_str_view_t mime = (data_mime.data && data_mime.len > 0) ? data_mime : def_mime;
+            yyjson_mut_obj_add_strcpy(doc, src, "type", "base64");
+            cm_yy_add_view(doc, src, "media_type", mime);
+            cm_yy_add_view(doc, src, "data", data_b64);
+        } else {
+            yyjson_mut_obj_add_strcpy(doc, src, "type", "url");
+            cm_yy_add_view(doc, src, "url", p->as.media_url.url);
+        }
         yyjson_mut_obj_add_val(doc, b, "source", src);
         yyjson_mut_arr_add_val(arr, b);
         return true;
@@ -291,6 +303,8 @@ static cm_status_t ant_encode_request(
 
     yyjson_mut_val *sys_arr = yyjson_mut_arr(doc);
     yyjson_mut_val *msgs = yyjson_mut_arr(doc);
+    const char *last_role = NULL;
+    yyjson_mut_val *last_carr = NULL;
 
     for (size_t i = 0; i < req->message_count; i++) {
         const cm_message_t *m = &req->messages[i];
@@ -309,10 +323,19 @@ static cm_status_t ant_encode_request(
         }
 
         if (m->role == CM_ROLE_TOOL) {
-            /* The official Messages API requires multiple tool_result blocks from the same turn to be merged into a single user message. */
-            yyjson_mut_val *mobj = yyjson_mut_obj(doc);
-            yyjson_mut_obj_add_strcpy(doc, mobj, "role", "user");
-            yyjson_mut_val *carr = yyjson_mut_arr(doc);
+            /* Anthropic requires strictly alternating user/assistant turns; reuse trailing user content array if consecutive. */
+            yyjson_mut_val *carr = NULL;
+            if (last_role != NULL && strcmp(last_role, "user") == 0 && last_carr != NULL) {
+                carr = last_carr;
+            } else {
+                yyjson_mut_val *mobj = yyjson_mut_obj(doc);
+                yyjson_mut_obj_add_strcpy(doc, mobj, "role", "user");
+                carr = yyjson_mut_arr(doc);
+                yyjson_mut_obj_add_val(doc, mobj, "content", carr);
+                yyjson_mut_arr_add_val(msgs, mobj);
+                last_role = "user";
+                last_carr = carr;
+            }
             while (i < req->message_count && req->messages[i].role == CM_ROLE_TOOL) {
                 const cm_message_t *tm = &req->messages[i];
                 yyjson_mut_val *tr = yyjson_mut_obj(doc);
@@ -366,14 +389,10 @@ static cm_status_t ant_encode_request(
                 i++;
             }
             i--; /* Outer for-loop will increment i past the last merged tool message. */
-            yyjson_mut_obj_add_val(doc, mobj, "content", carr);
-            yyjson_mut_arr_add_val(msgs, mobj);
             continue;
         }
 
-        yyjson_mut_val *mobj = yyjson_mut_obj(doc);
-        yyjson_mut_obj_add_strcpy(doc, mobj, "role",
-                                  m->role == CM_ROLE_ASSISTANT ? "assistant" : "user");
+        const char *wire_role = (m->role == CM_ROLE_ASSISTANT) ? "assistant" : "user";
         yyjson_mut_val *carr = yyjson_mut_arr(doc);
         if (!encode_ant_user_or_asst_parts(doc, carr, m, a, &alc)) {
             yyjson_mut_doc_free(doc);
@@ -381,8 +400,23 @@ static cm_status_t ant_encode_request(
             if (error != NULL) error->code = CM_ERR_NO_MEMORY;
             return CM_ERR_NO_MEMORY;
         }
-        yyjson_mut_obj_add_val(doc, mobj, "content", carr);
-        yyjson_mut_arr_add_val(msgs, mobj);
+        if (yyjson_mut_arr_size(carr) == 0) {
+            continue;
+        }
+        if (last_role != NULL && strcmp(last_role, wire_role) == 0 && last_carr != NULL) {
+            size_t add_n = yyjson_mut_arr_size(carr);
+            for (size_t k = 0; k < add_n; k++) {
+                yyjson_mut_val *blk = yyjson_mut_arr_remove_first(carr);
+                if (blk != NULL) yyjson_mut_arr_add_val(last_carr, blk);
+            }
+        } else {
+            yyjson_mut_val *mobj = yyjson_mut_obj(doc);
+            yyjson_mut_obj_add_strcpy(doc, mobj, "role", wire_role);
+            yyjson_mut_obj_add_val(doc, mobj, "content", carr);
+            yyjson_mut_arr_add_val(msgs, mobj);
+            last_role = wire_role;
+            last_carr = carr;
+        }
     }
 
     if (yyjson_mut_arr_size(sys_arr) > 0) {
@@ -520,6 +554,29 @@ static void ant_free_http_request(void *adapter_ctx, cm_http_request_t *req) {
  * @param error       Output error struct to populate.
  * @return Mapped cm_status_t derived from the HTTP status code.
  */
+/** @brief Refine HTTP/stream status code using Anthropic error.type string. */
+static cm_status_t map_ant_error_status(cm_status_t base, cm_str_view_t pcode) {
+    if (cm_str_view_eq(pcode, CM_STR_LIT("authentication_error")) ||
+        cm_str_view_eq(pcode, CM_STR_LIT("permission_error"))) {
+        return CM_ERR_AUTH;
+    }
+    if (cm_str_view_eq(pcode, CM_STR_LIT("rate_limit_error"))) {
+        return CM_ERR_RATE_LIMIT;
+    }
+    if (cm_str_view_eq(pcode, CM_STR_LIT("billing_error")) ||
+        cm_str_view_eq(pcode, CM_STR_LIT("insufficient_quota"))) {
+        return CM_ERR_QUOTA;
+    }
+    if (cm_str_view_eq(pcode, CM_STR_LIT("invalid_request_error")) ||
+        cm_str_view_eq(pcode, CM_STR_LIT("request_too_large"))) {
+        return CM_ERR_PROTOCOL;
+    }
+    if (cm_str_view_eq(pcode, CM_STR_LIT("overloaded_error"))) {
+        return CM_ERR_PROVIDER;
+    }
+    return base != CM_OK ? base : CM_ERR_PROVIDER;
+}
+
 static cm_status_t ant_decode_error(
     void *adapter_ctx,
     const cm_http_response_t *http,
@@ -547,6 +604,9 @@ static cm_status_t ant_decode_error(
                 cm_str_view_t m = yy_v(yyjson_obj_get(err, "message"));
                 pcode = t.data; pcode_len = t.len;
                 msg = m.data; msg_len = m.len;
+                if (t.data && t.len > 0) {
+                    status = map_ant_error_status(status, t);
+                }
             }
         }
     }
@@ -625,11 +685,15 @@ static cm_status_t ant_decode_response(
     if (usage && yyjson_is_obj(usage)) {
         yyjson_val *it = yyjson_obj_get(usage, "input_tokens");
         yyjson_val *ot = yyjson_obj_get(usage, "output_tokens");
+        yyjson_val *cc = yyjson_obj_get(usage, "cache_creation_input_tokens");
         yyjson_val *cr = yyjson_obj_get(usage, "cache_read_input_tokens");
-        out->usage.input_tokens = it ? yyjson_get_uint(it) : 0;
+        uint64_t raw_in = it ? yyjson_get_uint(it) : 0;
+        uint64_t cache_create = cc ? yyjson_get_uint(cc) : 0;
+        uint64_t cache_read = cr ? yyjson_get_uint(cr) : 0;
+        out->usage.input_tokens = raw_in + cache_create + cache_read;
         out->usage.output_tokens = ot ? yyjson_get_uint(ot) : 0;
         out->usage.total_tokens = out->usage.input_tokens + out->usage.output_tokens;
-        out->usage.cached_tokens = cr ? yyjson_get_uint(cr) : 0;
+        out->usage.cached_tokens = cache_read;
         out->usage.available = true;
     }
 
@@ -856,13 +920,14 @@ static cm_status_t ant_decode_stream_event(
         yyjson_val *err = yyjson_obj_get(root, "error");
         cm_str_view_t msg = err ? yy_v(yyjson_obj_get(err, "message")) : (cm_str_view_t){0};
         cm_str_view_t pcode = err ? yy_v(yyjson_obj_get(err, "type")) : (cm_str_view_t){0};
+        cm_status_t est = map_ant_error_status(CM_ERR_PROVIDER, pcode);
         if (error) {
-            error->code = CM_ERR_PROVIDER;
+            error->code = est;
             cm_error_set_provider_code_n(error, pcode.data, pcode.len);
             cm_error_set_message_n(error, msg.data, msg.len);
         }
         yyjson_doc_free(doc);
-        return CM_ERR_PROVIDER;
+        return est;
     } else if (ev_type && strcmp(ev_type, "message_start") == 0) {
         /* Capture the request/message ID and initial input/cached token counts. */
         yyjson_val *msg = yyjson_obj_get(root, "message");
@@ -878,10 +943,15 @@ static cm_status_t ant_decode_stream_event(
             if (u) {
                 yyjson_val *it = yyjson_obj_get(u, "input_tokens");
                 yyjson_val *ot = yyjson_obj_get(u, "output_tokens");
+                yyjson_val *cc = yyjson_obj_get(u, "cache_creation_input_tokens");
                 yyjson_val *cr = yyjson_obj_get(u, "cache_read_input_tokens");
-                st->usage.input_tokens = it ? yyjson_get_uint(it) : 0;
-                st->usage.output_tokens = ot ? yyjson_get_uint(ot) : 0;
-                st->usage.cached_tokens = cr ? yyjson_get_uint(cr) : 0;
+                if (it) st->raw_input_tokens = yyjson_get_uint(it);
+                if (cc) st->cache_creation_tokens = yyjson_get_uint(cc);
+                if (cr) st->cache_read_tokens = yyjson_get_uint(cr);
+                if (ot) st->usage.output_tokens = yyjson_get_uint(ot);
+                st->usage.input_tokens = st->raw_input_tokens + st->cache_creation_tokens + st->cache_read_tokens;
+                st->usage.cached_tokens = st->cache_read_tokens;
+                st->usage.total_tokens = st->usage.input_tokens + st->usage.output_tokens;
                 st->usage.available = true;
             }
         }
@@ -1010,10 +1080,14 @@ static cm_status_t ant_decode_stream_event(
         if (u) {
             yyjson_val *it = yyjson_obj_get(u, "input_tokens");
             yyjson_val *ot = yyjson_obj_get(u, "output_tokens");
+            yyjson_val *cc = yyjson_obj_get(u, "cache_creation_input_tokens");
             yyjson_val *cr = yyjson_obj_get(u, "cache_read_input_tokens");
-            if (it) st->usage.input_tokens = yyjson_get_uint(it);
+            if (it) st->raw_input_tokens = yyjson_get_uint(it);
+            if (cc) st->cache_creation_tokens = yyjson_get_uint(cc);
+            if (cr) st->cache_read_tokens = yyjson_get_uint(cr);
             if (ot) st->usage.output_tokens = yyjson_get_uint(ot);
-            if (cr) st->usage.cached_tokens = yyjson_get_uint(cr);
+            st->usage.input_tokens = st->raw_input_tokens + st->cache_creation_tokens + st->cache_read_tokens;
+            st->usage.cached_tokens = st->cache_read_tokens;
             st->usage.total_tokens = st->usage.input_tokens + st->usage.output_tokens;
             st->usage.available = true;
             st->usage_emitted = true;

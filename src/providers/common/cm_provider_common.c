@@ -11,6 +11,7 @@
 #include "cm_credential.h"
 #include <string.h>
 #include <ctype.h>
+#include <stdint.h>
 
 /** @brief Return @p a if all three allocator callbacks are present, else the default allocator. */
 const cm_allocator_t *cm_resolve_allocator(const cm_allocator_t *a) {
@@ -364,6 +365,78 @@ const char *cm_role_name(cm_role_t role) {
     return "user";
 }
 
+bool cm_parse_base64_data_uri(cm_str_view_t uri,
+                              cm_str_view_t *out_mime,
+                              cm_str_view_t *out_b64) {
+    if (out_mime != NULL) *out_mime = (cm_str_view_t){0};
+    if (out_b64 != NULL) *out_b64 = (cm_str_view_t){0};
+    if (uri.data == NULL || uri.len < 13) return false;
+    if ((uri.data[0] != 'd' && uri.data[0] != 'D') ||
+        (uri.data[1] != 'a' && uri.data[1] != 'A') ||
+        (uri.data[2] != 't' && uri.data[2] != 'T') ||
+        (uri.data[3] != 'a' && uri.data[3] != 'A') ||
+        uri.data[4] != ':') {
+        return false;
+    }
+    static const char marker[] = ";base64,";
+    const size_t marker_len = sizeof(marker) - 1;
+    for (size_t i = 5; i + marker_len < uri.len; i++) {
+        if (uri.data[i] != ';') continue;
+        bool match = true;
+        for (size_t j = 0; j < marker_len; j++) {
+            if (tolower((unsigned char)uri.data[i + j]) != marker[j]) {
+                match = false;
+                break;
+            }
+        }
+        if (match) {
+            size_t b64_off = i + marker_len;
+            size_t b64_len = uri.len - b64_off;
+            if (b64_len == 0) return false;
+            if (out_mime != NULL) {
+                size_t mlen = 0;
+                while (5 + mlen < i && uri.data[5 + mlen] != ';') mlen++;
+                *out_mime = (mlen > 0)
+                    ? (cm_str_view_t){ .data = uri.data + 5, .len = mlen }
+                    : (cm_str_view_t){0};
+            }
+            if (out_b64 != NULL) {
+                *out_b64 = (cm_str_view_t){ .data = uri.data + b64_off, .len = b64_len };
+            }
+            return true;
+        }
+    }
+    return false;
+}
+
+double *cm_alloc_embedding_matrix(const cm_allocator_t *a,
+                                  size_t count, size_t dim,
+                                  cm_error_t *error) {
+    if (count == 0 || dim == 0) {
+        if (error != NULL) {
+            error->code = CM_ERR_PROTOCOL;
+            cm_error_set_message(error, "empty embedding response or zero dimension");
+        }
+        return NULL;
+    }
+    if (count > SIZE_MAX / dim || count * dim > SIZE_MAX / sizeof(double)) {
+        if (error != NULL) {
+            error->code = CM_ERR_NO_MEMORY;
+            cm_error_set_message(error, "embedding matrix size overflow");
+        }
+        return NULL;
+    }
+    const cm_allocator_t *al = cm_resolve_allocator(a);
+    size_t total = sizeof(double) * count * dim;
+    double *mat = al->malloc_fn(al->ctx, total);
+    if (mat == NULL) {
+        if (error != NULL) error->code = CM_ERR_NO_MEMORY;
+        return NULL;
+    }
+    memset(mat, 0, total);
+    return mat;
+}
+
 /** @brief Copy a JSON numeric array into a contiguous @c double row. */
 bool cm_yy_copy_f64_row(yyjson_val *arr, double *dst, size_t dim) {
     if (!arr || !yyjson_is_arr(arr) || yyjson_arr_size(arr) != dim || !dst) {
@@ -371,6 +444,7 @@ bool cm_yy_copy_f64_row(yyjson_val *arr, double *dst, size_t dim) {
     }
     for (size_t i = 0; i < dim; i++) {
         yyjson_val *v = yyjson_arr_get(arr, i);
+        if (!yyjson_is_num(v)) return false;
         dst[i] = yyjson_get_num(v);
     }
     return true;

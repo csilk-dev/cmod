@@ -533,6 +533,29 @@ static void ds_free_http_request(void *adapter_ctx, cm_http_request_t *req) {
  * @param error       Output error struct to populate.
  * @return Mapped cm_status_t derived from the HTTP status code.
  */
+/** @brief Refine HTTP error status using DashScope error code strings. */
+static cm_status_t map_ds_error_status(cm_status_t base, cm_str_view_t pcode) {
+    if (cm_str_view_eq(pcode, CM_STR_LIT("Arrearage")) ||
+        cm_str_view_eq(pcode, CM_STR_LIT("QuotaExceeded")) ||
+        cm_str_view_eq(pcode, CM_STR_LIT("AllocationQuota.FreeTierOnly"))) {
+        return CM_ERR_QUOTA;
+    }
+    if (cm_str_view_eq(pcode, CM_STR_LIT("Throttling")) ||
+        cm_str_view_eq(pcode, CM_STR_LIT("Throttling.RateQuota")) ||
+        cm_str_view_eq(pcode, CM_STR_LIT("Throttling.AllocationQuota"))) {
+        return CM_ERR_RATE_LIMIT;
+    }
+    if (cm_str_view_eq(pcode, CM_STR_LIT("InvalidApiKey")) ||
+        cm_str_view_eq(pcode, CM_STR_LIT("AccessDenied"))) {
+        return CM_ERR_AUTH;
+    }
+    if (cm_str_view_eq(pcode, CM_STR_LIT("InvalidParameter")) ||
+        cm_str_view_eq(pcode, CM_STR_LIT("DataInspectionFailed"))) {
+        return CM_ERR_PROTOCOL;
+    }
+    return base != CM_OK ? base : CM_ERR_PROVIDER;
+}
+
 static cm_status_t ds_decode_error(
     void *adapter_ctx, const cm_http_response_t *http, cm_error_t *error)
 {
@@ -552,6 +575,9 @@ static cm_status_t ds_decode_error(
             pcode = ds_v(yyjson_obj_get(root, "code"));
             msg = ds_v(yyjson_obj_get(root, "message"));
             rid = ds_v(yyjson_obj_get(root, "request_id"));
+            if (pcode.data && pcode.len > 0) {
+                status = map_ds_error_status(status, pcode);
+            }
         }
     }
     cm_populate_error_common(error, http, status, pcode.data, pcode.len,
@@ -626,26 +652,58 @@ static cm_status_t ds_decode_response(
     if (embs && yyjson_is_arr(embs)) {
         out->op_type = CM_OP_EMBEDDING;
         size_t n = yyjson_arr_size(embs);
-        if (n > 0) {
-            yyjson_val *e0 = yyjson_arr_get(embs, 0);
-            yyjson_val *v0 = e0 ? yyjson_obj_get(e0, "embedding") : NULL;
-            size_t dim = yyjson_is_arr(v0) ? yyjson_arr_size(v0) : 0;
-            if (dim > 0) {
-                out->embeddings = out->allocator->malloc_fn(out->allocator->ctx, sizeof(double) * n * dim);
-                if (!out->embeddings) { yyjson_doc_free(doc); if (error) error->code = CM_ERR_NO_MEMORY; return CM_ERR_NO_MEMORY; }
-                memset(out->embeddings, 0, sizeof(double) * n * dim);
-                for (size_t i = 0; i < n; i++) {
-                    yyjson_val *item = yyjson_arr_get(embs, i);
-                    yyjson_val *idxv = item ? yyjson_obj_get(item, "text_index") : NULL;
-                    size_t idx = (idxv && yyjson_is_uint(idxv) && yyjson_get_uint(idxv) < n)
-                        ? (size_t)yyjson_get_uint(idxv) : i;
-                    yyjson_val *vec = item ? yyjson_obj_get(item, "embedding") : NULL;
-                    cm_yy_copy_f64_row(vec, out->embeddings + idx * dim, dim);
-                }
-                out->embedding_count = n;
-                out->embedding_dimension = dim;
-            }
+        yyjson_val *e0 = (n > 0) ? yyjson_arr_get(embs, 0) : NULL;
+        yyjson_val *v0 = e0 ? yyjson_obj_get(e0, "embedding") : NULL;
+        size_t dim = yyjson_is_arr(v0) ? yyjson_arr_size(v0) : 0;
+        out->embeddings = cm_alloc_embedding_matrix(out->allocator, n, dim, error);
+        if (!out->embeddings) {
+            yyjson_doc_free(doc);
+            return (error && error->code != CM_OK) ? error->code : CM_ERR_PROTOCOL;
         }
+        uint8_t *seen = out->allocator->malloc_fn(out->allocator->ctx, n);
+        if (!seen) {
+            out->allocator->free_fn(out->allocator->ctx, out->embeddings);
+            out->embeddings = NULL;
+            yyjson_doc_free(doc);
+            if (error) error->code = CM_ERR_NO_MEMORY;
+            return CM_ERR_NO_MEMORY;
+        }
+        memset(seen, 0, n);
+        for (size_t i = 0; i < n; i++) {
+            yyjson_val *item = yyjson_arr_get(embs, i);
+            yyjson_val *idxv = item ? yyjson_obj_get(item, "text_index") : NULL;
+            size_t idx = i;
+            if (idxv != NULL && !yyjson_is_null(idxv)) {
+                if (!yyjson_is_uint(idxv) || yyjson_get_uint(idxv) >= n) {
+                    out->allocator->free_fn(out->allocator->ctx, seen);
+                    out->allocator->free_fn(out->allocator->ctx, out->embeddings);
+                    out->embeddings = NULL;
+                    yyjson_doc_free(doc);
+                    if (error) {
+                        error->code = CM_ERR_PROTOCOL;
+                        cm_error_set_message(error, "invalid dashscope embedding index");
+                    }
+                    return CM_ERR_PROTOCOL;
+                }
+                idx = (size_t)yyjson_get_uint(idxv);
+            }
+            yyjson_val *vec = item ? yyjson_obj_get(item, "embedding") : NULL;
+            if (seen[idx] || !cm_yy_copy_f64_row(vec, out->embeddings + idx * dim, dim)) {
+                out->allocator->free_fn(out->allocator->ctx, seen);
+                out->allocator->free_fn(out->allocator->ctx, out->embeddings);
+                out->embeddings = NULL;
+                yyjson_doc_free(doc);
+                if (error) {
+                    error->code = CM_ERR_PROTOCOL;
+                    cm_error_set_message(error, "malformed or duplicate dashscope embedding vector");
+                }
+                return CM_ERR_PROTOCOL;
+            }
+            seen[idx] = 1;
+        }
+        out->allocator->free_fn(out->allocator->ctx, seen);
+        out->embedding_count = n;
+        out->embedding_dimension = dim;
         yyjson_doc_free(doc);
         return CM_OK;
     }

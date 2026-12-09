@@ -544,6 +544,29 @@ static void openai_free_http_request(void *adapter_ctx, cm_http_request_t *out) 
  * @param error       Target error object to populate.
  * @return Mapped @c cm_status_t corresponding to @c http->http_status.
  */
+/** @brief Refine mapped HTTP error status using OpenAI error.code / error.type. */
+static cm_status_t map_openai_error_status(cm_status_t base,
+                                           cm_str_view_t code,
+                                           cm_str_view_t type) {
+    if (cm_str_view_eq(code, CM_STR_LIT("insufficient_quota")) ||
+        cm_str_view_eq(type, CM_STR_LIT("insufficient_quota")) ||
+        cm_str_view_eq(code, CM_STR_LIT("billing_hard_limit_reached")) ||
+        cm_str_view_eq(type, CM_STR_LIT("billing_hard_limit_reached"))) {
+        return CM_ERR_QUOTA;
+    }
+    if (cm_str_view_eq(code, CM_STR_LIT("invalid_api_key")) ||
+        cm_str_view_eq(type, CM_STR_LIT("invalid_api_key")) ||
+        cm_str_view_eq(code, CM_STR_LIT("authentication_error")) ||
+        cm_str_view_eq(type, CM_STR_LIT("authentication_error"))) {
+        return CM_ERR_AUTH;
+    }
+    if (cm_str_view_eq(code, CM_STR_LIT("rate_limit_exceeded")) ||
+        cm_str_view_eq(type, CM_STR_LIT("rate_limit_exceeded"))) {
+        return CM_ERR_RATE_LIMIT;
+    }
+    return base != CM_OK ? base : CM_ERR_PROVIDER;
+}
+
 static cm_status_t openai_decode_error(
     void *adapter_ctx,
     const cm_http_response_t *http,
@@ -561,27 +584,26 @@ static cm_status_t openai_decode_error(
 
     const char *msg = NULL;
     size_t msg_len = 0;
-    const char *pcode = NULL;
-    size_t pcode_len = 0;
+    cm_str_view_t pcode = {0};
 
     if (doc != NULL) {
         yyjson_val *root = yyjson_doc_get_root(doc);
         yyjson_val *err = yyjson_is_obj(root) ? yyjson_obj_get(root, "error") : NULL;
         if (err != NULL && yyjson_is_obj(err)) {
             yyjson_val *mv = yyjson_obj_get(err, "message");
-            yyjson_val *cv = yyjson_obj_get(err, "code");
-            if (cv == NULL || yyjson_is_null(cv)) cv = yyjson_obj_get(err, "type");
+            cm_str_view_t cv = yy_to_view(yyjson_obj_get(err, "code"));
+            cm_str_view_t tv = yy_to_view(yyjson_obj_get(err, "type"));
+            pcode = (cv.data != NULL && cv.len > 0) ? cv : tv;
             if (mv != NULL && yyjson_is_str(mv)) {
                 msg = yyjson_get_str(mv);
                 msg_len = yyjson_get_len(mv);
             }
-            if (cv != NULL && yyjson_is_str(cv)) {
-                pcode = yyjson_get_str(cv);
-                pcode_len = yyjson_get_len(cv);
+            if ((cv.data && cv.len > 0) || (tv.data && tv.len > 0)) {
+                status = map_openai_error_status(status, cv, tv);
             }
         }
     }
-    cm_populate_error_common(error, http, status, pcode, pcode_len, msg, msg_len, NULL, 0);
+    cm_populate_error_common(error, http, status, pcode.data, pcode.len, msg, msg_len, NULL, 0);
     if (doc != NULL) yyjson_doc_free(doc);
     return status;
 }
@@ -704,30 +726,58 @@ static cm_status_t openai_decode_response(
         /* Embeddings response: place each vector at its reported index (or array position). */
         out->op_type = CM_OP_EMBEDDING;
         size_t n = yyjson_arr_size(data_arr);
-        if (n > 0) {
-            yyjson_val *e0 = yyjson_arr_get(data_arr, 0);
-            yyjson_val *v0 = e0 ? yyjson_obj_get(e0, "embedding") : NULL;
-            size_t dim = yyjson_is_arr(v0) ? yyjson_arr_size(v0) : 0;
-            if (dim > 0) {
-                out->embeddings = out->allocator->malloc_fn(out->allocator->ctx, sizeof(double) * n * dim);
-                if (!out->embeddings) {
-                    yyjson_doc_free(doc);
-                    if (error) error->code = CM_ERR_NO_MEMORY;
-                    return CM_ERR_NO_MEMORY;
-                }
-                memset(out->embeddings, 0, sizeof(double) * n * dim);
-                for (size_t i = 0; i < n; i++) {
-                    yyjson_val *item = yyjson_arr_get(data_arr, i);
-                    yyjson_val *idxv = item ? yyjson_obj_get(item, "index") : NULL;
-                    size_t idx = (idxv && yyjson_is_uint(idxv) && yyjson_get_uint(idxv) < n)
-                        ? (size_t)yyjson_get_uint(idxv) : i;
-                    yyjson_val *vec = item ? yyjson_obj_get(item, "embedding") : NULL;
-                    cm_yy_copy_f64_row(vec, out->embeddings + idx * dim, dim);
-                }
-                out->embedding_count = n;
-                out->embedding_dimension = dim;
-            }
+        yyjson_val *e0 = (n > 0) ? yyjson_arr_get(data_arr, 0) : NULL;
+        yyjson_val *v0 = e0 ? yyjson_obj_get(e0, "embedding") : NULL;
+        size_t dim = yyjson_is_arr(v0) ? yyjson_arr_size(v0) : 0;
+        out->embeddings = cm_alloc_embedding_matrix(out->allocator, n, dim, error);
+        if (!out->embeddings) {
+            yyjson_doc_free(doc);
+            return (error && error->code != CM_OK) ? error->code : CM_ERR_PROTOCOL;
         }
+        uint8_t *seen = out->allocator->malloc_fn(out->allocator->ctx, n);
+        if (!seen) {
+            out->allocator->free_fn(out->allocator->ctx, out->embeddings);
+            out->embeddings = NULL;
+            yyjson_doc_free(doc);
+            if (error) error->code = CM_ERR_NO_MEMORY;
+            return CM_ERR_NO_MEMORY;
+        }
+        memset(seen, 0, n);
+        for (size_t i = 0; i < n; i++) {
+            yyjson_val *item = yyjson_arr_get(data_arr, i);
+            yyjson_val *idxv = item ? yyjson_obj_get(item, "index") : NULL;
+            size_t idx = i;
+            if (idxv != NULL && !yyjson_is_null(idxv)) {
+                if (!yyjson_is_uint(idxv) || yyjson_get_uint(idxv) >= n) {
+                    out->allocator->free_fn(out->allocator->ctx, seen);
+                    out->allocator->free_fn(out->allocator->ctx, out->embeddings);
+                    out->embeddings = NULL;
+                    yyjson_doc_free(doc);
+                    if (error) {
+                        error->code = CM_ERR_PROTOCOL;
+                        cm_error_set_message(error, "invalid embedding index");
+                    }
+                    return CM_ERR_PROTOCOL;
+                }
+                idx = (size_t)yyjson_get_uint(idxv);
+            }
+            yyjson_val *vec = item ? yyjson_obj_get(item, "embedding") : NULL;
+            if (seen[idx] || !cm_yy_copy_f64_row(vec, out->embeddings + idx * dim, dim)) {
+                out->allocator->free_fn(out->allocator->ctx, seen);
+                out->allocator->free_fn(out->allocator->ctx, out->embeddings);
+                out->embeddings = NULL;
+                yyjson_doc_free(doc);
+                if (error) {
+                    error->code = CM_ERR_PROTOCOL;
+                    cm_error_set_message(error, "malformed or duplicate embedding vector");
+                }
+                return CM_ERR_PROTOCOL;
+            }
+            seen[idx] = 1;
+        }
+        out->allocator->free_fn(out->allocator->ctx, seen);
+        out->embedding_count = n;
+        out->embedding_dimension = dim;
         yyjson_doc_free(doc);
         return CM_OK;
     }
