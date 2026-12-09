@@ -47,12 +47,15 @@ typedef struct {
     bool got_finish;
     int usage_count;
     int finish_count;
+    int event_order[16];
+    int event_count;
     cm_finish_reason_t finish_reason;
     cm_usage_t usage;
 } acc_t;
 
 static cm_stream_action_t on_ev(const cm_event_t *ev, void *ud) {
     acc_t *a = (acc_t *)ud;
+    if (a->event_count < 16) a->event_order[a->event_count++] = (int)ev->type;
     switch (ev->type) {
         case CM_EVENT_TEXT_DELTA: strncat(a->text, ev->as.text.data, ev->as.text.len); break;
         case CM_EVENT_THINKING_DELTA: strncat(a->thinking, ev->as.text.data, ev->as.text.len); break;
@@ -1041,6 +1044,287 @@ static int test_multimodal_file_audio_suite(void) {
     return (ok && pctx.live == 0) ? 0 : 1;
 }
 
+static int test_protocol_alignment_v2(void) {
+    p_ctx_t pctx = {0};
+    cm_allocator_t alloc = { &pctx, pmalloc, prealloc, pfree };
+    cm_error_t err; cm_error_init(&err, &alloc);
+    cm_credential_t cred = { .raw_secret = "sk-align", .raw_secret_len = 8 };
+    int ok = 1;
+
+    /* 1. OpenAI Responses: reasoning/refusal roundtrip, format meta, filename, stream output_item.done */
+    {
+        const cm_protocol_adapter_vtable_t *vr = cm_adapter_lookup(CM_PROTOCOL_OPENAI_RESPONSES);
+        cm_content_part_t ap[3];
+        cm_content_part_init(&ap[0], CM_PART_THINKING);
+        ap[0].as.thinking.text = CM_STR_LIT("summary step");
+        ap[0].as.thinking.signature = CM_STR_LIT("enc_blob_1");
+        cm_content_part_init(&ap[1], CM_PART_TEXT);
+        ap[1].as.text = CM_STR_LIT("ok");
+        cm_content_part_init(&ap[2], CM_PART_REFUSAL);
+        ap[2].as.text = CM_STR_LIT("nope");
+
+        cm_content_part_t uf; cm_content_part_init(&uf, CM_PART_FILE_DATA);
+        uf.as.media_data.mime_type = CM_STR_LIT("text/plain");
+        uf.as.media_data.bytes = (cm_bytes_view_t){ (const uint8_t *)"abc", 3 };
+
+        cm_message_t msgs[2];
+        cm_message_init(&msgs[0], CM_ROLE_USER); msgs[0].parts = &uf; msgs[0].part_count = 1;
+        cm_message_init(&msgs[1], CM_ROLE_ASSISTANT); msgs[1].parts = ap; msgs[1].part_count = 3;
+
+        cm_chat_request_t req; cm_chat_request_init(&req);
+        req.messages = msgs; req.message_count = 2;
+        req.response_format_json = CM_STR_LIT("{\"type\":\"json_schema\",\"json_schema\":{\"name\":\"my_schema\",\"strict\":true,\"schema\":{\"type\":\"object\"}}}");
+        cm_operation_t op = {
+            .op_type = CM_OP_CHAT, .chat_request = &req,
+            .base_url = CM_STR_LIT("https://api.openai.com/v1"),
+            .remote_model = CM_STR_LIT("gpt-5"),
+            .model_max_output_tokens = 1024,
+            .allocator = &alloc,
+        };
+        cm_http_request_t hreq;
+        if (vr->encode_request(NULL, &op, &cred, &hreq, &err) != CM_OK) return 1;
+        yyjson_doc *doc = yyjson_read(hreq.body, hreq.body_len, 0);
+        ok = ok && doc != NULL;
+        if (doc) {
+            yyjson_val *root = yyjson_doc_get_root(doc);
+            ok = ok && yyjson_get_int(yyjson_obj_get(root, "max_output_tokens")) == 1024;
+            yyjson_val *fmt = yyjson_obj_get(yyjson_obj_get(root, "text"), "format");
+            ok = ok && strcmp(yyjson_get_str(yyjson_obj_get(fmt, "name")), "my_schema") == 0 &&
+                 yyjson_get_bool(yyjson_obj_get(fmt, "strict")) == true;
+            yyjson_val *inp = yyjson_obj_get(root, "input");
+            ok = ok && yyjson_arr_size(inp) == 3;
+            yyjson_val *u0 = yyjson_arr_get(yyjson_obj_get(yyjson_arr_get(inp, 0), "content"), 0);
+            ok = ok && strcmp(yyjson_get_str(yyjson_obj_get(u0, "filename")), "document.txt") == 0;
+            yyjson_val *r1 = yyjson_arr_get(inp, 1);
+            ok = ok && strcmp(yyjson_get_str(yyjson_obj_get(r1, "type")), "reasoning") == 0 &&
+                 strcmp(yyjson_get_str(yyjson_obj_get(r1, "encrypted_content")), "enc_blob_1") == 0;
+            yyjson_doc_free(doc);
+        }
+        vr->free_http_request(NULL, &hreq);
+
+        /* incomplete status overrides function_call finish_reason */
+        const char *inc_fc =
+            "{\"id\":\"r_inc\",\"status\":\"incomplete\",\"incomplete_details\":{\"reason\":\"max_output_tokens\"},"
+            "\"output\":[{\"type\":\"function_call\",\"id\":\"fc_1\",\"call_id\":\"c1\",\"name\":\"f\",\"arguments\":\"{}\"}]}";
+        cm_http_response_t hr = { .http_status = 200, .body = inc_fc, .body_len = strlen(inc_fc) };
+        cm_result_t res = {0};
+        if (vr->decode_response(NULL, &hr, &res, &alloc, &err) != CM_OK) return 1;
+        ok = ok && res.finish_reason == CM_FINISH_LENGTH;
+        cm_result_free(&res);
+
+        /* response.reasoning_text.delta + response.output_item.done */
+        void *st = NULL;
+        if (vr->stream_state_create(NULL, &alloc, &st, &err) != CM_OK) return 1;
+        acc_t acc = {0};
+        bridge_t br = { vr, st, &acc, &err };
+        cm_sse_event_t evs[3] = {
+            { .event = (char *)"response.reasoning_text.delta",
+              .data = (char *)"{\"type\":\"response.reasoning_text.delta\",\"delta\":\"rt\"}" },
+            { .event = (char *)"response.output_item.done",
+              .data = (char *)"{\"type\":\"response.output_item.done\",\"item\":{\"type\":\"reasoning\",\"encrypted_content\":\"enc_s1\"}}" },
+            { .event = (char *)"response.output_item.done",
+              .data = (char *)"{\"type\":\"response.output_item.done\",\"item\":{\"type\":\"function_call\",\"id\":\"fc_2\",\"call_id\":\"c2\",\"name\":\"fn2\",\"arguments\":\"{\\\"x\\\":2}\"}}" },
+        };
+        for (size_t i = 0; i < 3; i++) {
+            ok = ok && on_frame(&evs[i], &br) == CM_OK;
+        }
+        ok = ok && strcmp(acc.thinking, "rt") == 0 && strcmp(acc.signature, "enc_s1") == 0 &&
+             acc.got_ready && strcmp(acc.tool_id, "c2") == 0 && strcmp(acc.tool_args, "{\"x\":2}") == 0;
+        vr->stream_state_destroy(NULL, st);
+    }
+
+    /* 2. Anthropic: root.request_id in error + model_context_window_exceeded + tool flush on message_stop */
+    {
+        const cm_protocol_adapter_vtable_t *va = cm_adapter_lookup(CM_PROTOCOL_ANTHROPIC);
+        const char *ebody = "{\"type\":\"error\",\"request_id\":\"req_ant_body\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"busy\"}}";
+        cm_http_response_t er = { .http_status = 529, .body = ebody, .body_len = strlen(ebody) };
+        cm_error_reset(&err);
+        ok = ok && va->decode_error(NULL, &er, &err) == CM_ERR_PROVIDER &&
+             err.request_id.data && strcmp(err.request_id.data, "req_ant_body") == 0;
+
+        const char *ctx_resp = "{\"id\":\"m_ctx\",\"stop_reason\":\"model_context_window_exceeded\",\"content\":[{\"type\":\"text\",\"text\":\"cut\"}]}";
+        cm_http_response_t cr = { .http_status = 200, .body = ctx_resp, .body_len = strlen(ctx_resp) };
+        cm_result_t res = {0};
+        if (va->decode_response(NULL, &cr, &res, &alloc, &err) != CM_OK) return 1;
+        ok = ok && res.finish_reason == CM_FINISH_LENGTH;
+        cm_result_free(&res);
+
+        void *st = NULL;
+        if (va->stream_state_create(NULL, &alloc, &st, &err) != CM_OK) return 1;
+        acc_t acc = {0};
+        bridge_t br = { va, st, &acc, &err };
+        cm_sse_event_t evs[2] = {
+            { .event = (char *)"content_block_start",
+              .data = (char *)"{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"tu_f\",\"name\":\"f\"}}" },
+            { .event = (char *)"message_stop", .data = (char *)"{\"type\":\"message_stop\"}" },
+        };
+        ok = ok && on_frame(&evs[0], &br) == CM_OK && on_frame(&evs[1], &br) == CM_OK &&
+             acc.got_ready && strcmp(acc.tool_id, "tu_f") == 0 && strcmp(acc.tool_args, "{}") == 0 &&
+             acc.got_finish && acc.finish_reason == CM_FINISH_TOOL_CALL;
+        va->stream_state_destroy(NULL, st);
+    }
+
+    /* 3. Gemini: /v1 dedup + nested merge + auto tool name + array error + promptTokensDetails + stream promptFeedback */
+    {
+        const cm_protocol_adapter_vtable_t *vg = cm_adapter_lookup(CM_PROTOCOL_GEMINI);
+        cm_tool_call_t tc = { .id = CM_STR_LIT("call_real_1"), .name = CM_STR_LIT("weather"), .arguments_json = CM_STR_LIT("{}") };
+        cm_content_part_t trp; cm_content_part_init(&trp, CM_PART_TEXT); trp.as.text = CM_STR_LIT("ok");
+        cm_message_t msgs[2];
+        cm_message_init(&msgs[0], CM_ROLE_ASSISTANT); msgs[0].tool_calls = &tc; msgs[0].tool_call_count = 1;
+        cm_message_init(&msgs[1], CM_ROLE_TOOL); msgs[1].tool_call_id = CM_STR_LIT("call_real_1");
+        msgs[1].parts = &trp; msgs[1].part_count = 1;
+        cm_chat_request_t req; cm_chat_request_init(&req);
+        req.messages = msgs; req.message_count = 2;
+        req.options.has_temperature = true; req.options.temperature = 0.2;
+        req.provider_options_json = CM_STR_LIT("{\"gemini\":{\"generationConfig\":{\"temperature\":0.9,\"thinkingConfig\":{\"thinkingBudget\":128}}}}");
+        cm_operation_t op = {
+            .op_type = CM_OP_CHAT, .chat_request = &req,
+            .base_url = CM_STR_LIT("https://proxy.example/v1"),
+            .remote_model = CM_STR_LIT("gemini-2.5-flash"),
+            .allocator = &alloc,
+        };
+        cm_http_request_t hreq;
+        if (vg->encode_request(NULL, &op, NULL, &hreq, &err) != CM_OK) return 1;
+        ok = ok && strcmp(hreq.url, "https://proxy.example/v1/models/gemini-2.5-flash:generateContent") == 0;
+        yyjson_doc *doc = yyjson_read(hreq.body, hreq.body_len, 0);
+        if (doc) {
+            yyjson_val *root = yyjson_doc_get_root(doc);
+            yyjson_val *gc = yyjson_obj_get(root, "generationConfig");
+            ok = ok && yyjson_get_real(yyjson_obj_get(gc, "temperature")) < 0.3 &&
+                 yyjson_get_int(yyjson_obj_get(yyjson_obj_get(gc, "thinkingConfig"), "thinkingBudget")) == 128;
+            yyjson_val *fr = yyjson_obj_get(yyjson_arr_get(yyjson_obj_get(yyjson_arr_get(yyjson_obj_get(root, "contents"), 1), "parts"), 0), "functionResponse");
+            ok = ok && strcmp(yyjson_get_str(yyjson_obj_get(fr, "name")), "weather") == 0 &&
+                 strcmp(yyjson_get_str(yyjson_obj_get(fr, "id")), "call_real_1") == 0;
+            yyjson_doc_free(doc);
+        }
+        vg->free_http_request(NULL, &hreq);
+
+        const char *arr_err = "[{\"error\":{\"status\":\"INVALID_ARGUMENT\",\"message\":\"bad\"}}]";
+        cm_http_response_t aresp = { .http_status = 400, .body = arr_err, .body_len = strlen(arr_err) };
+        cm_error_reset(&err);
+        ok = ok && vg->decode_error(NULL, &aresp, &err) == CM_ERR_PROTOCOL &&
+             err.provider_code.data && strcmp(err.provider_code.data, "INVALID_ARGUMENT") == 0;
+
+        const char *mm_usage =
+            "{\"candidates\":[{\"finishReason\":\"MAX_TOKENS\",\"content\":{\"parts\":[{\"functionCall\":{\"name\":\"ping\"}}]}}],"
+            "\"usageMetadata\":{\"promptTokenCount\":20,\"candidatesTokenCount\":5,\"promptTokensDetails\":[{\"modality\":\"IMAGE\",\"tokenCount\":12},{\"modality\":\"AUDIO\",\"tokenCount\":3}]}}";
+        cm_http_response_t mresp = { .http_status = 200, .body = mm_usage, .body_len = strlen(mm_usage) };
+        cm_result_t res = {0};
+        if (vg->decode_response(NULL, &mresp, &res, &alloc, &err) != CM_OK) return 1;
+        ok = ok && res.finish_reason == CM_FINISH_LENGTH &&
+             res.usage.image_tokens == 12 && res.usage.audio_tokens == 3 &&
+             res.tool_call_count == 1 && strcmp(res.tool_calls[0].arguments_json.data, "{}") == 0;
+        cm_result_free(&res);
+
+        void *st = NULL;
+        if (vg->stream_state_create(NULL, &alloc, &st, &err) != CM_OK) return 1;
+        acc_t acc = {0};
+        bridge_t br = { vg, st, &acc, &err };
+        cm_sse_event_t pf_ev = { .data = (char *)"{\"promptFeedback\":{\"blockReason\":\"SAFETY\"}}" };
+        ok = ok && on_frame(&pf_ev, &br) == CM_OK && acc.got_finish && acc.finish_reason == CM_FINISH_CONTENT_FILTER;
+        vg->stream_state_destroy(NULL, st);
+    }
+
+    /* 4. DashScope: audio/video multimodal + canonical stream ordering + legacy output.text */
+    {
+        const cm_protocol_adapter_vtable_t *vd = cm_adapter_lookup(CM_PROTOCOL_DASHSCOPE);
+        cm_content_part_t parts[2];
+        cm_content_part_init(&parts[0], CM_PART_AUDIO_URL); parts[0].as.media_url.url = CM_STR_LIT("https://a.mp3");
+        cm_content_part_init(&parts[1], CM_PART_VIDEO_URL); parts[1].as.media_url.url = CM_STR_LIT("https://v.mp4");
+        cm_message_t msg; cm_message_init(&msg, CM_ROLE_USER); msg.parts = parts; msg.part_count = 2;
+        cm_chat_request_t req; cm_chat_request_init(&req); req.messages = &msg; req.message_count = 1;
+        cm_operation_t op = {
+            .op_type = CM_OP_CHAT, .chat_request = &req,
+            .base_url = CM_STR_LIT("https://dashscope.aliyuncs.com"),
+            .remote_model = CM_STR_LIT("qwen-omni-turbo"),
+            .allocator = &alloc,
+        };
+        cm_http_request_t hreq;
+        if (vd->encode_request(NULL, &op, &cred, &hreq, &err) != CM_OK) return 1;
+        ok = ok && strstr(hreq.url, "/multimodal-generation/generation") != NULL;
+        vd->free_http_request(NULL, &hreq);
+
+        const char *legacy_resp = "{\"output\":{\"text\":\"legacy ok\",\"finish_reason\":\"stop\"},\"usage\":{\"input_tokens\":2,\"output_tokens\":3,\"image_tokens\":1,\"output_tokens_details\":{\"reasoning_tokens\":2}}}";
+        cm_http_response_t lr = { .http_status = 200, .body = legacy_resp, .body_len = strlen(legacy_resp) };
+        cm_result_t res = {0};
+        if (vd->decode_response(NULL, &lr, &res, &alloc, &err) != CM_OK) return 1;
+        ok = ok && res.message_text.data && strcmp(res.message_text.data, "legacy ok") == 0 &&
+             res.usage.image_tokens == 1 && res.usage.reasoning_tokens == 2;
+        cm_result_free(&res);
+
+        void *st = NULL;
+        if (vd->stream_state_create(NULL, &alloc, &st, &err) != CM_OK) return 1;
+        acc_t acc = {0};
+        bridge_t br = { vd, st, &acc, &err };
+        cm_sse_event_t evs[2] = {
+            { .data = (char *)"{\"output\":{\"choices\":[{\"message\":{\"tool_calls\":[{\"index\":0,\"id\":\"d1\",\"function\":{\"name\":\"fn\",\"arguments\":\"{}\"}}]},\"finish_reason\":\"null\"}]}}" },
+            { .data = (char *)"{\"output\":{\"choices\":[{\"message\":{},\"finish_reason\":\"tool_calls\"}]},\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}" },
+        };
+        ok = ok && on_frame(&evs[0], &br) == CM_OK && on_frame(&evs[1], &br) == CM_OK;
+        ok = ok && vd->stream_state_finish(NULL, st, on_ev, &acc, &err) == CM_OK;
+        int idx_r = -1, idx_u = -1, idx_f = -1;
+        for (int i = 0; i < acc.event_count; i++) {
+            if (acc.event_order[i] == CM_EVENT_TOOL_CALL_READY) idx_r = i;
+            if (acc.event_order[i] == CM_EVENT_USAGE) idx_u = i;
+            if (acc.event_order[i] == CM_EVENT_FINISH) idx_f = i;
+        }
+        ok = ok && idx_r >= 0 && idx_u > idx_r && idx_f > idx_u && acc.finish_count == 1;
+        vd->stream_state_destroy(NULL, st);
+    }
+
+    /* 5. Ollama: /api dedup + auto tool_name + assistant thinking + nested options + EOF fallback */
+    {
+        const cm_protocol_adapter_vtable_t *vo = cm_adapter_lookup(CM_PROTOCOL_OLLAMA);
+        cm_content_part_t th; cm_content_part_init(&th, CM_PART_THINKING); th.as.thinking.text = CM_STR_LIT("step");
+        cm_tool_call_t tc = { .id = CM_STR_LIT("tc_1"), .name = CM_STR_LIT("calc"), .arguments_json = CM_STR_LIT("{}") };
+        cm_content_part_t trp; cm_content_part_init(&trp, CM_PART_TEXT); trp.as.text = CM_STR_LIT("42");
+        cm_message_t msgs[2];
+        cm_message_init(&msgs[0], CM_ROLE_ASSISTANT); msgs[0].parts = &th; msgs[0].part_count = 1;
+        msgs[0].tool_calls = &tc; msgs[0].tool_call_count = 1;
+        cm_message_init(&msgs[1], CM_ROLE_TOOL); msgs[1].tool_call_id = CM_STR_LIT("tc_1");
+        msgs[1].parts = &trp; msgs[1].part_count = 1;
+        cm_chat_request_t req; cm_chat_request_init(&req);
+        req.messages = msgs; req.message_count = 2;
+        req.provider_options_json = CM_STR_LIT("{\"ollama\":{\"options\":{\"num_ctx\":8192}}}");
+        cm_operation_t op = {
+            .op_type = CM_OP_CHAT, .chat_request = &req,
+            .base_url = CM_STR_LIT("http://127.0.0.1:11434/api/"),
+            .remote_model = CM_STR_LIT("qwen3"),
+            .model_max_output_tokens = 256,
+            .allocator = &alloc,
+        };
+        cm_http_request_t hreq;
+        if (vo->encode_request(NULL, &op, NULL, &hreq, &err) != CM_OK) return 1;
+        ok = ok && strcmp(hreq.url, "http://127.0.0.1:11434/api/chat") == 0;
+        yyjson_doc *doc = yyjson_read(hreq.body, hreq.body_len, 0);
+        if (doc) {
+            yyjson_val *root = yyjson_doc_get_root(doc);
+            yyjson_val *m0 = yyjson_arr_get(yyjson_obj_get(root, "messages"), 0);
+            yyjson_val *m1 = yyjson_arr_get(yyjson_obj_get(root, "messages"), 1);
+            yyjson_val *opts = yyjson_obj_get(root, "options");
+            ok = ok && strcmp(yyjson_get_str(yyjson_obj_get(m0, "thinking")), "step") == 0 &&
+                 strcmp(yyjson_get_str(yyjson_obj_get(m1, "tool_name")), "calc") == 0 &&
+                 yyjson_get_int(yyjson_obj_get(opts, "num_predict")) == 256 &&
+                 yyjson_get_int(yyjson_obj_get(opts, "num_ctx")) == 8192;
+            yyjson_doc_free(doc);
+        }
+        vo->free_http_request(NULL, &hreq);
+
+        void *st = NULL;
+        if (vo->stream_state_create(NULL, &alloc, &st, &err) != CM_OK) return 1;
+        acc_t acc = {0};
+        bridge_t br = { vo, st, &acc, &err };
+        cm_sse_event_t ev = { .data = (char *)"{\"message\":{\"role\":\"assistant\",\"content\":\"partial\"},\"done\":false}" };
+        ok = ok && on_frame(&ev, &br) == CM_OK &&
+             vo->stream_state_finish(NULL, st, on_ev, &acc, &err) == CM_OK &&
+             acc.got_finish && acc.finish_count == 1 && acc.finish_reason == CM_FINISH_STOP;
+        vo->stream_state_destroy(NULL, st);
+    }
+
+    cm_error_cleanup(&err);
+    return (ok && pctx.live == 0) ? 0 : 1;
+}
+
 int main(void) {
     if (test_anthropic() != 0) { fprintf(stderr, "anthropic test failed\n"); return 1; }
     if (test_gemini() != 0) { fprintf(stderr, "gemini test failed\n"); return 1; }
@@ -1050,6 +1334,7 @@ int main(void) {
     if (test_provider_edge_cases() != 0) { fprintf(stderr, "provider edge cases failed\n"); return 1; }
     if (test_openai_responses() != 0) { fprintf(stderr, "openai responses test failed\n"); return 1; }
     if (test_multimodal_file_audio_suite() != 0) { fprintf(stderr, "multimodal file/audio test failed\n"); return 1; }
+    if (test_protocol_alignment_v2() != 0) { fprintf(stderr, "protocol alignment v2 test failed\n"); return 1; }
     printf("test_all_providers: all 6 protocol suites passed\n");
     return 0;
 }

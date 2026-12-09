@@ -162,7 +162,7 @@ yyjson_doc *cm_yy_read_view(cm_str_view_t v, const yyjson_alc *alc) {
  * @param dst Destination mutable JSON object.
  * @param src Source immutable JSON object.
  */
-static void merge_obj_keys(yyjson_mut_doc *doc, yyjson_mut_val *dst, yyjson_val *src) {
+static void merge_obj_keys(yyjson_mut_doc *doc, yyjson_mut_val *dst, yyjson_val *src, int depth) {
     if (!yyjson_is_obj(src)) return;
     yyjson_obj_iter it;
     yyjson_val *k;
@@ -173,7 +173,12 @@ static void merge_obj_keys(yyjson_mut_doc *doc, yyjson_mut_val *dst, yyjson_val 
         size_t klen = yyjson_get_len(k);
         if (kstr == NULL || klen == 0) continue;
         yyjson_mut_val *existing = yyjson_mut_obj_getn(dst, kstr, klen);
-        if (existing != NULL) continue; /* Never overwrite explicitly encoded core request fields. */
+        if (existing != NULL) {
+            if (yyjson_mut_is_obj(existing) && yyjson_is_obj(v) && depth < 8) {
+                merge_obj_keys(doc, existing, v, depth + 1);
+            }
+            continue; /* Never overwrite explicitly encoded core leaf fields. */
+        }
         yyjson_mut_val *kcopy = yyjson_mut_strncpy(doc, kstr, klen);
         yyjson_mut_val *vcopy = yyjson_val_mut_copy(doc, v);
         if (kcopy && vcopy) {
@@ -198,7 +203,7 @@ void cm_yy_merge_provider_options(yyjson_mut_doc *doc,
         if (ns_key != NULL) {
             yyjson_val *ns = yyjson_obj_get(root, ns_key);
             if (ns != NULL && yyjson_is_obj(ns)) {
-                merge_obj_keys(doc, target, ns);
+                merge_obj_keys(doc, target, ns, 0);
             }
         }
     }
@@ -482,6 +487,77 @@ yyjson_mut_val *cm_extract_json_schema(cm_str_view_t response_format_json,
     }
     yyjson_doc_free(doc);
     return schema;
+}
+
+const char *cm_default_filename_for_mime(cm_str_view_t mime) {
+    if (mime.data == NULL || mime.len == 0) return "document.pdf";
+    if (cm_str_view_eq(mime, CM_STR_LIT("application/pdf"))) return "document.pdf";
+    if (cm_str_view_eq(mime, CM_STR_LIT("text/plain"))) return "document.txt";
+    if (cm_str_view_eq(mime, CM_STR_LIT("text/csv"))) return "document.csv";
+    if (cm_str_view_eq(mime, CM_STR_LIT("application/json"))) return "document.json";
+    if (cm_str_view_eq(mime, CM_STR_LIT("text/markdown"))) return "document.md";
+    if (cm_str_view_eq(mime, CM_STR_LIT("text/html"))) return "document.html";
+    return "file.bin";
+}
+
+cm_str_view_t cm_resolve_tool_name(const cm_chat_request_t *req,
+                                   size_t before_idx,
+                                   cm_str_view_t tool_call_id) {
+    if (req == NULL || req->messages == NULL ||
+        tool_call_id.data == NULL || tool_call_id.len == 0) {
+        return (cm_str_view_t){0};
+    }
+    size_t limit = before_idx < req->message_count ? before_idx : req->message_count;
+    for (size_t i = limit; i > 0; i--) {
+        const cm_message_t *m = &req->messages[i - 1];
+        if (m->role != CM_ROLE_ASSISTANT || m->tool_calls == NULL) continue;
+        for (size_t k = 0; k < m->tool_call_count; k++) {
+            const cm_tool_call_t *tc = &m->tool_calls[k];
+            if (cm_str_view_eq(tc->id, tool_call_id) &&
+                tc->name.data != NULL && tc->name.len > 0) {
+                return tc->name;
+            }
+        }
+    }
+    return (cm_str_view_t){0};
+}
+
+void cm_extract_response_format_meta(cm_str_view_t response_format_json,
+                                     const yyjson_alc *alc,
+                                     char *out_name, size_t name_cap,
+                                     bool *out_has_strict, bool *out_strict) {
+    if (out_name != NULL && name_cap > 0) out_name[0] = '\0';
+    if (out_has_strict != NULL) *out_has_strict = false;
+    if (out_strict != NULL) *out_strict = false;
+    if (response_format_json.data == NULL || response_format_json.len == 0) return;
+
+    yyjson_doc *doc = cm_yy_read_view(response_format_json, alc);
+    if (doc == NULL) return;
+    yyjson_val *root = yyjson_doc_get_root(doc);
+    if (yyjson_is_obj(root)) {
+        const char *tp = yyjson_get_str(yyjson_obj_get(root, "type"));
+        if (tp != NULL && strcmp(tp, "json_schema") == 0) {
+            yyjson_val *js = yyjson_obj_get(root, "json_schema");
+            if (js != NULL && yyjson_is_obj(js)) {
+                yyjson_val *nm = yyjson_obj_get(js, "name");
+                if (out_name != NULL && name_cap > 0 && nm != NULL && yyjson_is_str(nm)) {
+                    const char *s = yyjson_get_str(nm);
+                    size_t slen = yyjson_get_len(nm);
+                    if (s != NULL && slen > 0) {
+                        size_t n = slen < name_cap - 1 ? slen : name_cap - 1;
+                        memcpy(out_name, s, n);
+                        out_name[n] = '\0';
+                    }
+                }
+                yyjson_val *st = yyjson_obj_get(js, "strict");
+                if (st != NULL && yyjson_is_bool(st)) {
+                    if (out_has_strict != NULL) *out_has_strict = true;
+                    if (out_strict != NULL) *out_strict = yyjson_get_bool(st);
+                }
+            }
+        }
+    }
+    yyjson_doc_free(doc);
 }
 
 /** @brief Serialize whitelisted response fields from @p root into @p out's string pool. */

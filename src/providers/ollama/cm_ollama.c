@@ -30,7 +30,9 @@ typedef struct {
     const cm_allocator_t *allocator; /**< Allocator used for yyjson parsing and temporary buffers. */
     yyjson_alc alc;                  /**< yyjson allocator bridged from @p allocator. */
     size_t synth_call_seq;           /**< Monotonic counter for synthetic tool call IDs when omitted. */
+    bool saw_event;                  /**< True once at least one NDJSON chunk was decoded. */
     bool emitted_tool;               /**< True if at least one tool call was emitted in the stream. */
+    bool finish_emitted;             /**< True once CM_EVENT_FINISH has been emitted. */
 } ollama_stream_state_t;
 
 /* -------------------------------------------------------------------------- */
@@ -56,11 +58,24 @@ static cm_str_view_t ol_v(yyjson_val *n) {
  * @param has_tools Whether any tool calls were emitted in the response.
  * @return Mapped finish reason.
  */
+static char *ollama_build_url(const cm_allocator_t *a, cm_str_view_t base,
+                              const char *subpath) {
+    size_t blen = base.data ? base.len : 0;
+    while (blen > 0 && base.data[blen - 1] == '/') blen--;
+    bool has_api = (blen >= 4 && memcmp(base.data + blen - 4, "/api", 4) == 0);
+    cm_str_view_t trimmed = { .data = base.data, .len = blen };
+    if (has_api) {
+        return cm_url_join(a, trimmed, subpath);
+    }
+    char buf[32];
+    snprintf(buf, sizeof(buf), "/api%s", subpath);
+    return cm_url_join(a, trimmed, buf);
+}
+
 static cm_finish_reason_t map_ollama_done(const char *s, bool has_tools) {
+    if (s && strcmp(s, "length") == 0) return CM_FINISH_LENGTH;
     /* Ollama reports done_reason="stop" even when returning tool_calls; prioritize tool presence. */
     if (has_tools) return CM_FINISH_TOOL_CALL;
-    if (!s) return CM_FINISH_STOP;
-    if (strcmp(s, "length") == 0) return CM_FINISH_LENGTH;
     return CM_FINISH_STOP;
 }
 
@@ -99,7 +114,7 @@ static cm_status_t ol_encode_request(
             if (error) error->code = CM_ERR_INVALID_ARGUMENT;
             return CM_ERR_INVALID_ARGUMENT;
         }
-        out->url = cm_url_join(a, op->base_url, "/api/embed");
+        out->url = ollama_build_url(a, op->base_url, "/embed");
         if (!out->url) { if (error) error->code = CM_ERR_NO_MEMORY; return CM_ERR_NO_MEMORY; }
         out->method = (char *)"POST";
         out->allocator = a;
@@ -150,7 +165,7 @@ static cm_status_t ol_encode_request(
         }
         return CM_ERR_UNSUPPORTED;
     }
-    out->url = cm_url_join(a, op->base_url, CM_OLLAMA_CHAT_PATH);
+    out->url = ollama_build_url(a, op->base_url, "/chat");
     if (!out->url) {
         if (error) error->code = CM_ERR_NO_MEMORY;
         return CM_ERR_NO_MEMORY;
@@ -185,6 +200,8 @@ static cm_status_t ol_encode_request(
 
         /* Ollama expects raw base64 strings in a separate message.images[] array alongside text content. */
         size_t text_total = 0;
+        size_t think_total = 0;
+        char *think_buf = NULL;
         yyjson_mut_val *imgs = NULL;
         for (size_t j = 0; j < m->part_count; j++) {
             const cm_content_part_t *p = &m->parts[j];
@@ -197,10 +214,15 @@ static cm_status_t ol_encode_request(
                     yyjson_mut_arr_add_strncpy(doc, imgs, b64, b64_len);
                     a->free_fn(a->ctx, b64);
                 }
+            } else if (m->role == CM_ROLE_ASSISTANT && p->type == CM_PART_THINKING &&
+                       p->as.thinking.text.data && p->as.thinking.text.len > 0) {
+                cm_str_append_n(a, &think_buf, &think_total,
+                                p->as.thinking.text.data, p->as.thinking.text.len);
             }
         }
         char *tbuf = cm_msg_concat_text(a, m, &text_total);
         if (!tbuf) {
+            if (think_buf) a->free_fn(a->ctx, think_buf);
             yyjson_mut_doc_free(doc);
             cm_http_request_free_common(out);
             if (error) error->code = CM_ERR_NO_MEMORY;
@@ -208,11 +230,20 @@ static cm_status_t ol_encode_request(
         }
         yyjson_mut_obj_add_strncpy(doc, mobj, "content", tbuf, text_total);
         a->free_fn(a->ctx, tbuf);
+        if (think_buf) {
+            yyjson_mut_obj_add_strncpy(doc, mobj, "thinking", think_buf, think_total);
+            a->free_fn(a->ctx, think_buf);
+        }
         if (imgs) yyjson_mut_obj_add_val(doc, mobj, "images", imgs);
 
         /* Ollama tool response messages identify the tool via "tool_name" rather than tool_call_id. */
-        if (m->role == CM_ROLE_TOOL && m->name.data && m->name.len > 0) {
-            cm_yy_add_view(doc, mobj, "tool_name", m->name);
+        if (m->role == CM_ROLE_TOOL) {
+            cm_str_view_t tname = (m->name.data && m->name.len > 0)
+                ? m->name
+                : cm_resolve_tool_name(req, i, m->tool_call_id);
+            if (tname.data && tname.len > 0) {
+                cm_yy_add_view(doc, mobj, "tool_name", tname);
+            }
         }
         if (m->role == CM_ROLE_ASSISTANT && m->tool_call_count > 0 && m->tool_calls) {
             yyjson_mut_val *tcs = yyjson_mut_arr(doc);
@@ -243,14 +274,19 @@ static cm_status_t ol_encode_request(
 
     /* Ollama places sampling parameters under "options" (with num_predict for max tokens). */
     const cm_generation_options_t *o = &req->options;
-    bool has_opts = o->has_temperature || o->has_top_p || o->has_max_output_tokens ||
+    bool has_num_predict = o->has_max_output_tokens || op->model_max_output_tokens > 0;
+    bool has_opts = o->has_temperature || o->has_top_p || has_num_predict ||
                     o->has_seed || o->has_frequency_penalty || o->has_presence_penalty ||
                     (o->stop_sequence_count > 0);
     if (has_opts) {
         yyjson_mut_val *opts = yyjson_mut_obj(doc);
         if (o->has_temperature) yyjson_mut_obj_add_real(doc, opts, "temperature", o->temperature);
         if (o->has_top_p) yyjson_mut_obj_add_real(doc, opts, "top_p", o->top_p);
-        if (o->has_max_output_tokens) yyjson_mut_obj_add_int(doc, opts, "num_predict", o->max_output_tokens);
+        if (has_num_predict) {
+            int64_t np = o->has_max_output_tokens
+                ? o->max_output_tokens : op->model_max_output_tokens;
+            yyjson_mut_obj_add_int(doc, opts, "num_predict", np);
+        }
         if (o->has_seed) yyjson_mut_obj_add_uint(doc, opts, "seed", o->seed);
         if (o->has_frequency_penalty) yyjson_mut_obj_add_real(doc, opts, "frequency_penalty", o->frequency_penalty);
         if (o->has_presence_penalty) yyjson_mut_obj_add_real(doc, opts, "presence_penalty", o->presence_penalty);
@@ -507,14 +543,20 @@ static cm_status_t ol_decode_response(
                         yyjson_val *args = yyjson_obj_get(fn, "arguments");
                         if (args && yyjson_is_str(args)) {
                             cm_str_view_t av = ol_v(args);
-                            out->tool_calls[i].arguments_json = cm_result_store_str(out, av.data, av.len);
+                            out->tool_calls[i].arguments_json = (av.data && av.len > 0)
+                                ? cm_result_store_str(out, av.data, av.len)
+                                : cm_result_store_str(out, "{}", 2);
                         } else if (args) {
                             size_t jlen = 0;
                             char *j = yyjson_val_write_opts(args, 0, &alc, &jlen, NULL);
                             if (j) {
                                 out->tool_calls[i].arguments_json = cm_result_store_str(out, j, jlen);
                                 out->allocator->free_fn(out->allocator->ctx, j);
+                            } else {
+                                out->tool_calls[i].arguments_json = cm_result_store_str(out, "{}", 2);
                             }
+                        } else {
+                            out->tool_calls[i].arguments_json = cm_result_store_str(out, "{}", 2);
                         }
                     }
                 }
@@ -602,6 +644,7 @@ static cm_status_t ol_decode_stream_event(
     }
     yyjson_val *root = yyjson_doc_get_root(doc);
     if (!yyjson_is_obj(root)) { yyjson_doc_free(doc); return CM_OK; }
+    st->saw_event = true;
 
     /* Detect mid-stream errors signaled by a string "error" field in an NDJSON chunk. */
     yyjson_val *errv = yyjson_obj_get(root, "error");
@@ -694,12 +737,15 @@ static cm_status_t ol_decode_stream_event(
                 yyjson_doc_free(doc); return CM_ERR_CANCELLED;
             }
         }
-        cm_event_t fev = { .type = CM_EVENT_FINISH };
-        fev.as.finish_reason = map_ollama_done(
-            yyjson_get_str(yyjson_obj_get(root, "done_reason")),
-            st->emitted_tool);
-        if (emit && emit(&fev, emit_ctx) == CM_STREAM_STOP) {
-            yyjson_doc_free(doc); return CM_ERR_CANCELLED;
+        if (!st->finish_emitted) {
+            st->finish_emitted = true;
+            cm_event_t fev = { .type = CM_EVENT_FINISH };
+            fev.as.finish_reason = map_ollama_done(
+                yyjson_get_str(yyjson_obj_get(root, "done_reason")),
+                st->emitted_tool);
+            if (emit && emit(&fev, emit_ctx) == CM_STREAM_STOP) {
+                yyjson_doc_free(doc); return CM_ERR_CANCELLED;
+            }
         }
     }
 
@@ -721,7 +767,16 @@ static cm_status_t ol_stream_state_finish(
     void *adapter_ctx, void *stream_state,
     cm_event_emit_fn emit, void *emit_ctx, cm_error_t *error)
 {
-    (void)adapter_ctx; (void)stream_state; (void)emit; (void)emit_ctx; (void)error;
+    (void)adapter_ctx; (void)error;
+    ollama_stream_state_t *st = (ollama_stream_state_t *)stream_state;
+    if (st && st->saw_event && !st->finish_emitted) {
+        st->finish_emitted = true;
+        cm_event_t fev = { .type = CM_EVENT_FINISH };
+        fev.as.finish_reason = st->emitted_tool ? CM_FINISH_TOOL_CALL : CM_FINISH_STOP;
+        if (emit && emit(&fev, emit_ctx) == CM_STREAM_STOP) {
+            return CM_ERR_CANCELLED;
+        }
+    }
     return CM_OK;
 }
 

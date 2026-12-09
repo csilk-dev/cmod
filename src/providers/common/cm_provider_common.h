@@ -287,6 +287,36 @@ yyjson_mut_val *cm_extract_json_schema(cm_str_view_t response_format_json,
  * @param alc       yyjson allocator for building and serializing the metadata document.
  * @return View pointing inside @p out's pool, or empty view if no keys matched.
  */
+/**
+ * @brief Return a default filename matching a document MIME type (for file uploads).
+ *
+ * @param mime IANA media type view (empty defaults to @c "document.pdf").
+ * @return Static literal filename string.
+ */
+const char *cm_default_filename_for_mime(cm_str_view_t mime);
+
+/**
+ * @brief Resolve the tool/function name for a @c CM_ROLE_TOOL message by matching @p tool_call_id
+ *        against preceding @c CM_ROLE_ASSISTANT tool calls.
+ *
+ * @param req          Chat request containing conversation history.
+ * @param before_idx   Index of the current @c CM_ROLE_TOOL message.
+ * @param tool_call_id Correlating tool call ID to match.
+ * @return Non-owning view of the matched tool name, or empty view if not found.
+ */
+cm_str_view_t cm_resolve_tool_name(const cm_chat_request_t *req,
+                                   size_t before_idx,
+                                   cm_str_view_t tool_call_id);
+
+/**
+ * @brief Extract optional @c json_schema.name and @c json_schema.strict metadata
+ *        from @p response_format_json.
+ */
+void cm_extract_response_format_meta(cm_str_view_t response_format_json,
+                                     const yyjson_alc *alc,
+                                     char *out_name, size_t name_cap,
+                                     bool *out_has_strict, bool *out_strict);
+
 cm_str_view_t cm_result_build_metadata_json(cm_result_t *out,
                                             yyjson_val *root,
                                             const char *const *keys,

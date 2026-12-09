@@ -37,10 +37,15 @@ typedef struct {
         size_t args_len;        /**< Current byte length of @c args. */
         bool has_id;            /**< True once a non-empty @c id chunk was observed. */
         bool started_emitted;   /**< True once @c CM_EVENT_TOOL_CALL_START has been emitted. */
+        bool ready_emitted;     /**< True once @c CM_EVENT_TOOL_CALL_READY has been emitted. */
     } tools[CM_OPENAI_MAX_PARALLEL_TOOLS];
     size_t tool_count;          /**< High-water count of initialized slots in @c tools. */
 
+    bool saw_event;             /**< True once at least one JSON stream chunk was decoded. */
     bool usage_emitted;         /**< Guards against duplicate @c CM_EVENT_USAGE emission. */
+    bool finish_emitted;        /**< Guards against duplicate @c CM_EVENT_FINISH emission. */
+    bool has_pending_finish;    /**< True once a chunk reported @c finish_reason. */
+    cm_finish_reason_t pending_finish_reason; /**< Deferred finish reason emitted after usage. */
     char req_id[256];           /**< Captured response ID from the first SSE chunk carrying @c id. */
     size_t req_id_len;          /**< Byte length of @c req_id. */
 } openai_stream_state_t;
@@ -142,7 +147,7 @@ static bool encode_message(yyjson_mut_doc *doc, yyjson_mut_val *arr,
             if (pt == CM_PART_IMAGE_URL || pt == CM_PART_IMAGE_DATA ||
                 pt == CM_PART_AUDIO_DATA || pt == CM_PART_FILE_DATA) {
                 has_rich_media = true;
-            } else if (pt == CM_PART_TEXT &&
+            } else if ((pt == CM_PART_TEXT || pt == CM_PART_JSON) &&
                        msg->parts[i].as.text.data != NULL) {
                 text_parts++;
             }
@@ -163,7 +168,8 @@ static bool encode_message(yyjson_mut_doc *doc, yyjson_mut_val *arr,
             yyjson_mut_val *carr = yyjson_mut_arr(doc);
             for (size_t i = 0; i < msg->part_count; i++) {
                 const cm_content_part_t *p = &msg->parts[i];
-                if (p->type == CM_PART_TEXT && p->as.text.data != NULL) {
+                if ((p->type == CM_PART_TEXT || p->type == CM_PART_JSON) &&
+                    p->as.text.data != NULL) {
                     yyjson_mut_val *item = yyjson_mut_obj(doc);
                     yyjson_mut_obj_add_strcpy(doc, item, "type", "text");
                     cm_yy_add_view(doc, item, "text", p->as.text);
@@ -217,6 +223,8 @@ static bool encode_message(yyjson_mut_doc *doc, yyjson_mut_val *arr,
                     yyjson_mut_val *item = yyjson_mut_obj(doc);
                     yyjson_mut_val *fo = yyjson_mut_obj(doc);
                     yyjson_mut_obj_add_strcpy(doc, item, "type", "file");
+                    yyjson_mut_obj_add_strcpy(doc, fo, "filename",
+                                              cm_default_filename_for_mime(p->as.media_data.mime_type));
                     yyjson_mut_obj_add_strncpy(doc, fo, "file_data", uri, uri_len);
                     a->free_fn(a->ctx, uri);
                     yyjson_mut_obj_add_val(doc, item, "file", fo);
@@ -386,14 +394,16 @@ static cm_status_t openai_encode_request(
     const cm_generation_options_t *o = &req->options;
     if (o->has_temperature) yyjson_mut_obj_add_real(doc, root, "temperature", o->temperature);
     if (o->has_top_p) yyjson_mut_obj_add_real(doc, root, "top_p", o->top_p);
-    if (o->has_max_output_tokens) {
+    if (o->has_max_output_tokens || op->model_max_output_tokens > 0) {
         /* Skip if user/model provider options explicitly specify max_completion_tokens. */
         bool has_mct = openai_opts_has_key(req->provider_options_json, "max_completion_tokens", &alc) ||
                        openai_opts_has_key(op->model_provider_options_json, "max_completion_tokens", &alc);
         if (!has_mct) {
+            int64_t max_toks = o->has_max_output_tokens
+                ? o->max_output_tokens : op->model_max_output_tokens;
             const char *key = openai_is_reasoning_model(op->remote_model)
                 ? "max_completion_tokens" : "max_tokens";
-            yyjson_mut_obj_add_int(doc, root, key, o->max_output_tokens);
+            yyjson_mut_obj_add_int(doc, root, key, max_toks);
         }
     }
     if (o->has_seed) yyjson_mut_obj_add_uint(doc, root, "seed", o->seed);
@@ -582,6 +592,32 @@ static cm_status_t openai_decode_error(
  * @param f Wire finish reason string (may be NULL).
  * @return Normalized @c cm_finish_reason_t (defaults to @c CM_FINISH_STOP).
  */
+static void parse_openai_usage(yyjson_val *usage, cm_usage_t *u) {
+    if (usage == NULL || !yyjson_is_obj(usage) || u == NULL) return;
+    yyjson_val *pi = yyjson_obj_get(usage, "prompt_tokens");
+    yyjson_val *co = yyjson_obj_get(usage, "completion_tokens");
+    yyjson_val *tt = yyjson_obj_get(usage, "total_tokens");
+    yyjson_val *cd = yyjson_obj_get(usage, "completion_tokens_details");
+    yyjson_val *pd = yyjson_obj_get(usage, "prompt_tokens_details");
+    u->input_tokens = pi ? yyjson_get_uint(pi) : 0;
+    u->output_tokens = co ? yyjson_get_uint(co) : 0;
+    u->total_tokens = tt ? yyjson_get_uint(tt)
+                         : (u->input_tokens + u->output_tokens);
+    if (cd != NULL && yyjson_is_obj(cd)) {
+        yyjson_val *rr = yyjson_obj_get(cd, "reasoning_tokens");
+        if (rr) u->reasoning_tokens = yyjson_get_uint(rr);
+    }
+    if (pd != NULL && yyjson_is_obj(pd)) {
+        yyjson_val *cc = yyjson_obj_get(pd, "cached_tokens");
+        yyjson_val *au = yyjson_obj_get(pd, "audio_tokens");
+        yyjson_val *im = yyjson_obj_get(pd, "image_tokens");
+        if (cc) u->cached_tokens = yyjson_get_uint(cc);
+        if (au) u->audio_tokens = yyjson_get_uint(au);
+        if (im) u->image_tokens = yyjson_get_uint(im);
+    }
+    u->available = true;
+}
+
 static cm_finish_reason_t map_openai_finish(const char *f) {
     if (f == NULL) return CM_FINISH_STOP;
     if (strcmp(f, "length") == 0) return CM_FINISH_LENGTH;
@@ -661,27 +697,7 @@ static cm_status_t openai_decode_response(
     out->provider_metadata_json = cm_result_build_metadata_json(
         out, root, meta_keys, sizeof(meta_keys) / sizeof(meta_keys[0]), &alc);
 
-    yyjson_val *usage = yyjson_obj_get(root, "usage");
-    if (usage != NULL && yyjson_is_obj(usage)) {
-        yyjson_val *pi = yyjson_obj_get(usage, "prompt_tokens");
-        yyjson_val *co = yyjson_obj_get(usage, "completion_tokens");
-        yyjson_val *tt = yyjson_obj_get(usage, "total_tokens");
-        yyjson_val *cd = yyjson_obj_get(usage, "completion_tokens_details");
-        yyjson_val *pd = yyjson_obj_get(usage, "prompt_tokens_details");
-        out->usage.input_tokens = pi ? yyjson_get_uint(pi) : 0;
-        out->usage.output_tokens = co ? yyjson_get_uint(co) : 0;
-        out->usage.total_tokens = tt ? yyjson_get_uint(tt)
-                                  : (out->usage.input_tokens + out->usage.output_tokens);
-        if (cd != NULL) {
-            yyjson_val *rr = yyjson_obj_get(cd, "reasoning_tokens");
-            if (rr) out->usage.reasoning_tokens = yyjson_get_uint(rr);
-        }
-        if (pd != NULL) {
-            yyjson_val *cc = yyjson_obj_get(pd, "cached_tokens");
-            if (cc) out->usage.cached_tokens = yyjson_get_uint(cc);
-        }
-        out->usage.available = true;
-    }
+    parse_openai_usage(yyjson_obj_get(root, "usage"), &out->usage);
 
     yyjson_val *data_arr = yyjson_obj_get(root, "data");
     if (yyjson_is_arr(data_arr)) {
@@ -780,7 +796,9 @@ static cm_status_t openai_decode_response(
                                 cm_str_view_t nm = yy_to_view(yyjson_obj_get(fn, "name"));
                                 cm_str_view_t ar = yy_to_view(yyjson_obj_get(fn, "arguments"));
                                 dst->name = cm_result_store_str(out, nm.data, nm.len);
-                                dst->arguments_json = cm_result_store_str(out, ar.data, ar.len);
+                                dst->arguments_json = (ar.data != NULL && ar.len > 0)
+                                    ? cm_result_store_str(out, ar.data, ar.len)
+                                    : cm_result_store_str(out, "{}", 2);
                             }
                         }
                     }
@@ -889,6 +907,38 @@ static cm_stream_action_t emit_tool_ready(openai_stream_state_t *st, int idx) {
     return st->emit ? st->emit(&ev, st->emit_ctx) : CM_STREAM_CONTINUE;
 }
 
+static cm_status_t flush_pending_tools(openai_stream_state_t *st) {
+    for (size_t i = 0; i < st->tool_count; i++) {
+        if (!st->tools[i].ready_emitted && st->tools[i].name != NULL) {
+            st->tools[i].ready_emitted = true;
+            if (emit_tool_ready(st, (int)i) == CM_STREAM_STOP) {
+                return CM_ERR_CANCELLED;
+            }
+        }
+    }
+    return CM_OK;
+}
+
+static cm_status_t emit_terminal_finish(openai_stream_state_t *st) {
+    cm_status_t trc = flush_pending_tools(st);
+    if (trc != CM_OK) return trc;
+    if (st->saw_event && !st->finish_emitted) {
+        st->finish_emitted = true;
+        cm_event_t ev = {0};
+        ev.type = CM_EVENT_FINISH;
+        if (st->req_id_len > 0) {
+            ev.request_id = (cm_str_view_t){ .data = st->req_id, .len = st->req_id_len };
+        }
+        ev.as.finish_reason = st->has_pending_finish
+            ? st->pending_finish_reason
+            : (st->tool_count > 0 ? CM_FINISH_TOOL_CALL : CM_FINISH_STOP);
+        if (st->emit && st->emit(&ev, st->emit_ctx) == CM_STREAM_STOP) {
+            return CM_ERR_CANCELLED;
+        }
+    }
+    return CM_OK;
+}
+
 /**
  * @brief Decode one SSE @c data frame from an OpenAI Chat Completions stream.
  *
@@ -921,7 +971,7 @@ static cm_status_t openai_decode_stream_event(
 
     /* OpenAI terminates SSE streams with a literal "[DONE]" marker rather than JSON. */
     if (strcmp(sse->data, "[DONE]") == 0) {
-        return CM_OK;
+        return emit_terminal_finish(st);
     }
 
     yyjson_doc *doc = yyjson_read_opts(sse->data, strlen(sse->data), 0, &st->alc, NULL);
@@ -937,6 +987,7 @@ static cm_status_t openai_decode_stream_event(
         yyjson_doc_free(doc);
         return CM_OK;
     }
+    st->saw_event = true;
 
     yyjson_val *err_obj = yyjson_obj_get(root, "error");
     if (err_obj != NULL && !yyjson_is_null(err_obj)) {
@@ -973,27 +1024,14 @@ static cm_status_t openai_decode_stream_event(
 
     yyjson_val *usage = yyjson_obj_get(root, "usage");
     if (usage != NULL && yyjson_is_obj(usage) && !st->usage_emitted) {
+        if (flush_pending_tools(st) != CM_OK) {
+            yyjson_doc_free(doc);
+            return CM_ERR_CANCELLED;
+        }
         cm_event_t ev = {0};
         ev.type = CM_EVENT_USAGE;
         ev.request_id = req_id_v;
-        yyjson_val *pi = yyjson_obj_get(usage, "prompt_tokens");
-        yyjson_val *co = yyjson_obj_get(usage, "completion_tokens");
-        yyjson_val *tt = yyjson_obj_get(usage, "total_tokens");
-        yyjson_val *cd = yyjson_obj_get(usage, "completion_tokens_details");
-        yyjson_val *pd = yyjson_obj_get(usage, "prompt_tokens_details");
-        ev.as.usage.input_tokens = pi ? yyjson_get_uint(pi) : 0;
-        ev.as.usage.output_tokens = co ? yyjson_get_uint(co) : 0;
-        ev.as.usage.total_tokens = tt ? yyjson_get_uint(tt)
-                                  : (ev.as.usage.input_tokens + ev.as.usage.output_tokens);
-        if (cd != NULL) {
-            yyjson_val *rr = yyjson_obj_get(cd, "reasoning_tokens");
-            if (rr) ev.as.usage.reasoning_tokens = yyjson_get_uint(rr);
-        }
-        if (pd != NULL) {
-            yyjson_val *cc = yyjson_obj_get(pd, "cached_tokens");
-            if (cc) ev.as.usage.cached_tokens = yyjson_get_uint(cc);
-        }
-        ev.as.usage.available = true;
+        parse_openai_usage(usage, &ev.as.usage);
         if (emit && emit(&ev, emit_ctx) == CM_STREAM_STOP) {
             yyjson_doc_free(doc);
             return CM_ERR_CANCELLED;
@@ -1105,14 +1143,12 @@ static cm_status_t openai_decode_stream_event(
         }
         yyjson_val *fr = yyjson_obj_get(c0, "finish_reason");
         if (fr != NULL && yyjson_is_str(fr)) {
-            cm_event_t ev = {0};
-            ev.type = CM_EVENT_FINISH;
-            ev.request_id = req_id_v;
-            ev.as.finish_reason = map_openai_finish(yyjson_get_str(fr));
-            if (emit && emit(&ev, emit_ctx) == CM_STREAM_STOP) {
+            if (flush_pending_tools(st) != CM_OK) {
                 yyjson_doc_free(doc);
                 return CM_ERR_CANCELLED;
             }
+            st->has_pending_finish = true;
+            st->pending_finish_reason = map_openai_finish(yyjson_get_str(fr));
         }
     }
 
@@ -1143,14 +1179,7 @@ static cm_status_t openai_stream_state_finish(
     if (st == NULL) return CM_OK;
     st->emit = emit;
     st->emit_ctx = emit_ctx;
-    for (size_t i = 0; i < st->tool_count; i++) {
-        if (st->tools[i].name != NULL) {
-            if (emit_tool_ready(st, (int)i) == CM_STREAM_STOP) {
-                return CM_ERR_CANCELLED;
-            }
-        }
-    }
-    return CM_OK;
+    return emit_terminal_finish(st);
 }
 
 /**

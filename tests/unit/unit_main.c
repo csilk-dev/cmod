@@ -72,6 +72,7 @@ static void poison_free(void *ctx, void *ptr) {
 typedef struct {
     int n;
     char data[MAX_EV][256];
+    char id[MAX_EV][64];
     int has_retry[MAX_EV];
 } ev_sink_t;
 
@@ -82,6 +83,12 @@ static cm_status_t ev_cb(const cm_sse_event_t *e, void *ud) {
         if (len > sizeof(s->data[0]) - 1) len = sizeof(s->data[0]) - 1;
         memcpy(s->data[s->n], e->data, len);
         s->data[s->n][len] = '\0';
+    }
+    if (e->id != NULL && s->n < MAX_EV) {
+        size_t len = strlen(e->id);
+        if (len > sizeof(s->id[0]) - 1) len = sizeof(s->id[0]) - 1;
+        memcpy(s->id[s->n], e->id, len);
+        s->id[s->n][len] = '\0';
     }
     if (s->n < MAX_EV) s->has_retry[s->n] = e->has_retry ? 1 : 0;
     s->n++;
@@ -555,6 +562,48 @@ static int t_dynamic_tables_and_media_caps(void) {
     return (ok && pctx.live_allocs == 0) ? 0 : 1;
 }
 
+static int t_sse_spec_edge_cases(void) {
+    /* 1. UTF-8 BOM stripped even when fed byte-by-byte */
+    cm_sse_parser_t *p = cm_sse_parser_create(NULL, NULL);
+    if (!p) return 1;
+    ev_sink_t sink = {0};
+    const char bom_stream[] = "\xEF\xBB\xBF" "data: hi\n\n";
+    for (size_t i = 0; i < sizeof(bom_stream) - 1; i++) {
+        if (cm_sse_parser_feed(p, &bom_stream[i], 1, ev_cb, &sink) != CM_OK) {
+            cm_sse_parser_destroy(p);
+            return 1;
+        }
+    }
+    int ok = (sink.n == 1 && strcmp(sink.data[0], "hi") == 0);
+    cm_sse_parser_destroy(p);
+
+    /* 2. Non-digit / empty retry ignored; NUL in id ignored */
+    p = cm_sse_parser_create(NULL, NULL);
+    memset(&sink, 0, sizeof(sink));
+    const char bad_fields[] = "retry: 12abc\nretry:\nid: a\0b\ndata: ok\n\n";
+    ok = ok && cm_sse_parser_feed(p, bad_fields, sizeof(bad_fields) - 1, ev_cb, &sink) == CM_OK;
+    ok = ok && sink.n == 1 && sink.has_retry[0] == 0 && sink.id[0][0] == '\0';
+    cm_sse_parser_destroy(p);
+
+    /* 3. event: field exceeding max_event_bytes triggers CM_ERR_PROTOCOL */
+    cm_sse_parser_config_t cfg;
+    cm_sse_parser_config_init(&cfg);
+    cfg.max_event_bytes = 8;
+    p = cm_sse_parser_create(&cfg, NULL);
+    cm_status_t rc = cm_sse_parser_feed(p, "event: too_long_event_name\n\n", 28, ev_cb, &sink);
+    ok = ok && rc == CM_ERR_PROTOCOL;
+    cm_sse_parser_destroy(p);
+    return ok ? 0 : 1;
+}
+
+static int t_retry_policy_alignment(void) {
+    int ok = cm_should_retry(CM_ERR_PROVIDER, 529, true, false) == true &&
+             cm_should_retry(CM_ERR_QUOTA, 429, true, false) == false &&
+             cm_should_retry(CM_ERR_QUOTA, 402, true, false) == false &&
+             cm_should_retry(CM_ERR_RATE_LIMIT, 429, true, false) == true;
+    return ok ? 0 : 1;
+}
+
 int main(void) {
     cm_str_view_t a = CM_STR_LIT("hello");
     cm_str_view_t b = cm_str_from_cstr("hello");
@@ -583,6 +632,8 @@ int main(void) {
         {"capability_checks", t_capability_checks},
         {"retry_after_http_date_and_budget", t_retry_after_http_date_and_budget},
         {"dynamic_tables_and_media_caps", t_dynamic_tables_and_media_caps},
+        {"sse_spec_edge_cases", t_sse_spec_edge_cases},
+        {"retry_policy_alignment", t_retry_policy_alignment},
     };
     for (size_t i = 0; i < sizeof(tests) / sizeof(tests[0]); i++) {
         if (tests[i].fn() != 0) {

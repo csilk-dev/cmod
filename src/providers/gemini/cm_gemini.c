@@ -29,8 +29,10 @@ typedef struct {
     char req_id[256];                /**< Cached responseId captured from the first stream chunk. */
     size_t req_id_len;               /**< Byte length of @p req_id. */
     size_t synth_call_seq;           /**< Monotonic counter for synthetic tool call IDs when omitted. */
+    bool saw_event;                  /**< True once at least one JSON chunk has been decoded. */
     bool emitted_tool;               /**< True if at least one functionCall was emitted in the stream. */
     bool usage_emitted;              /**< True once CM_EVENT_USAGE has been emitted. */
+    bool finish_emitted;             /**< True once CM_EVENT_FINISH has been emitted. */
     cm_usage_t last_usage;           /**< Latest usageMetadata snapshot deferred until finish/EOF. */
 } gemini_stream_state_t;
 
@@ -77,9 +79,11 @@ static char *gemini_build_url(const cm_allocator_t *a, cm_str_view_t base,
     model = strip_models_prefix(model);
     size_t blen = base.data ? base.len : 0;
     while (blen > 0 && base.data[blen - 1] == '/') blen--;
-    /* Avoid duplicating /v1beta if the caller already included it in base_url. */
-    bool has_v1beta = (blen >= 7 && memcmp(base.data + blen - 7, "/v1beta", 7) == 0);
-    const char *prefix = has_v1beta ? "/models/" : "/v1beta/models/";
+    /* Avoid duplicating version prefixes if the caller already included /v1beta, /v1alpha, or /v1. */
+    bool has_ver = (blen >= 7 && memcmp(base.data + blen - 7, "/v1beta", 7) == 0) ||
+                   (blen >= 8 && memcmp(base.data + blen - 8, "/v1alpha", 8) == 0) ||
+                   (blen >= 3 && memcmp(base.data + blen - 3, "/v1", 3) == 0);
+    const char *prefix = has_ver ? "/models/" : "/v1beta/models/";
     size_t plen = strlen(prefix);
     size_t mlen = model.data ? model.len : 0;
     size_t alen = strlen(action);
@@ -145,14 +149,50 @@ static bool is_synth_gemini_id(cm_str_view_t id) {
  * @return Mapped finish reason.
  */
 static cm_finish_reason_t map_gem_finish(const char *s, bool has_tools) {
+    if (s) {
+        if (strcmp(s, "MAX_TOKENS") == 0) return CM_FINISH_LENGTH;
+        if (strcmp(s, "SAFETY") == 0 || strcmp(s, "RECITATION") == 0 ||
+            strcmp(s, "BLOCKLIST") == 0 || strcmp(s, "PROHIBITED_CONTENT") == 0 ||
+            strcmp(s, "SPII") == 0 || strcmp(s, "IMAGE_SAFETY") == 0)
+            return CM_FINISH_CONTENT_FILTER;
+        if (strcmp(s, "MALFORMED_FUNCTION_CALL") == 0) return CM_FINISH_ERROR;
+    }
     /* Gemini reports finishReason="STOP" even for tool calls; prioritize tool call signal. */
     if (has_tools) return CM_FINISH_TOOL_CALL;
-    if (!s) return CM_FINISH_STOP;
-    if (strcmp(s, "MAX_TOKENS") == 0) return CM_FINISH_LENGTH;
-    if (strcmp(s, "SAFETY") == 0 || strcmp(s, "RECITATION") == 0 ||
-        strcmp(s, "BLOCKLIST") == 0 || strcmp(s, "PROHIBITED_CONTENT") == 0)
-        return CM_FINISH_CONTENT_FILTER;
     return CM_FINISH_STOP;
+}
+
+static void parse_gem_usage(yyjson_val *um, cm_usage_t *u) {
+    if (!um || !yyjson_is_obj(um) || !u) return;
+    yyjson_val *pt = yyjson_obj_get(um, "promptTokenCount");
+    yyjson_val *ct = yyjson_obj_get(um, "candidatesTokenCount");
+    yyjson_val *tt = yyjson_obj_get(um, "totalTokenCount");
+    yyjson_val *rt = yyjson_obj_get(um, "thoughtsTokenCount");
+    yyjson_val *cc = yyjson_obj_get(um, "cachedContentTokenCount");
+    u->input_tokens = pt ? yyjson_get_uint(pt) : 0;
+    u->output_tokens = ct ? yyjson_get_uint(ct) : 0;
+    u->total_tokens = tt ? yyjson_get_uint(tt) : (u->input_tokens + u->output_tokens);
+    u->reasoning_tokens = rt ? yyjson_get_uint(rt) : 0;
+    u->cached_tokens = cc ? yyjson_get_uint(cc) : 0;
+    u->image_tokens = 0;
+    u->audio_tokens = 0;
+    u->video_tokens = 0;
+
+    yyjson_val *ptd = yyjson_obj_get(um, "promptTokensDetails");
+    if (ptd && yyjson_is_arr(ptd)) {
+        size_t dn = yyjson_arr_size(ptd);
+        for (size_t i = 0; i < dn; i++) {
+            yyjson_val *item = yyjson_arr_get(ptd, i);
+            if (!item || !yyjson_is_obj(item)) continue;
+            const char *mod = yyjson_get_str(yyjson_obj_get(item, "modality"));
+            uint64_t cnt = yyjson_get_uint(yyjson_obj_get(item, "tokenCount"));
+            if (!mod) continue;
+            if (strcmp(mod, "IMAGE") == 0) u->image_tokens += cnt;
+            else if (strcmp(mod, "AUDIO") == 0) u->audio_tokens += cnt;
+            else if (strcmp(mod, "VIDEO") == 0) u->video_tokens += cnt;
+        }
+    }
+    u->available = true;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -298,7 +338,8 @@ static cm_status_t gem_encode_request(
         /* Extract system/developer messages into Gemini's top-level systemInstruction. */
         if (m->role == CM_ROLE_SYSTEM || m->role == CM_ROLE_DEVELOPER) {
             for (size_t j = 0; j < m->part_count; j++) {
-                if (m->parts[j].type == CM_PART_TEXT && m->parts[j].as.text.data) {
+                if ((m->parts[j].type == CM_PART_TEXT || m->parts[j].type == CM_PART_JSON) &&
+                    m->parts[j].as.text.data) {
                     yyjson_mut_val *p = yyjson_mut_obj(doc);
                     cm_yy_add_view(doc, p, "text", m->parts[j].as.text);
                     yyjson_mut_arr_add_val(sys_parts, p);
@@ -316,10 +357,14 @@ static cm_status_t gem_encode_request(
                 const cm_message_t *tm = &req->messages[i];
                 yyjson_mut_val *po = yyjson_mut_obj(doc);
                 yyjson_mut_val *fr = yyjson_mut_obj(doc);
-                cm_str_view_t fn_name = (tm->name.data && tm->name.len > 0) ? tm->name : tm->tool_call_id;
+                cm_str_view_t resolved_name = (tm->name.data && tm->name.len > 0)
+                    ? tm->name
+                    : cm_resolve_tool_name(req, i, tm->tool_call_id);
+                cm_str_view_t fn_name = (resolved_name.data && resolved_name.len > 0)
+                    ? resolved_name : tm->tool_call_id;
                 cm_yy_add_view(doc, fr, "name", fn_name);
                 /* Only forward non-synthetic tool call IDs so Gemini doesn't reject adapter-generated IDs. */
-                if (tm->name.data && tm->name.len > 0 &&
+                if (resolved_name.data && resolved_name.len > 0 &&
                     tm->tool_call_id.data && tm->tool_call_id.len > 0 &&
                     !is_synth_gemini_id(tm->tool_call_id)) {
                     cm_yy_add_view(doc, fr, "id", tm->tool_call_id);
@@ -360,7 +405,7 @@ static cm_status_t gem_encode_request(
 
         for (size_t j = 0; j < m->part_count; j++) {
             const cm_content_part_t *p = &m->parts[j];
-            if (p->type == CM_PART_TEXT && p->as.text.data) {
+            if ((p->type == CM_PART_TEXT || p->type == CM_PART_JSON) && p->as.text.data) {
                 yyjson_mut_val *po = yyjson_mut_obj(doc);
                 cm_yy_add_view(doc, po, "text", p->as.text);
                 yyjson_mut_arr_add_val(parts, po);
@@ -458,14 +503,19 @@ static cm_status_t gem_encode_request(
     yyjson_mut_obj_add_val(doc, root, "contents", contents);
 
     const cm_generation_options_t *o = &req->options;
-    bool need_gcfg = o->has_temperature || o->has_top_p || o->has_max_output_tokens ||
+    bool has_max_out = o->has_max_output_tokens || op->model_max_output_tokens > 0;
+    bool need_gcfg = o->has_temperature || o->has_top_p || has_max_out ||
                      o->has_seed || (o->stop_sequence_count > 0) ||
                      (req->response_format_json.data && req->response_format_json.len > 0);
     if (need_gcfg) {
         yyjson_mut_val *gc = yyjson_mut_obj(doc);
         if (o->has_temperature) yyjson_mut_obj_add_real(doc, gc, "temperature", o->temperature);
         if (o->has_top_p) yyjson_mut_obj_add_real(doc, gc, "topP", o->top_p);
-        if (o->has_max_output_tokens) yyjson_mut_obj_add_int(doc, gc, "maxOutputTokens", o->max_output_tokens);
+        if (has_max_out) {
+            int64_t max_toks = o->has_max_output_tokens
+                ? o->max_output_tokens : op->model_max_output_tokens;
+            yyjson_mut_obj_add_int(doc, gc, "maxOutputTokens", max_toks);
+        }
         if (o->has_seed) yyjson_mut_obj_add_uint(doc, gc, "seed", o->seed);
         if (o->stop_sequence_count > 0 && o->stop_sequences) {
             yyjson_mut_val *stops = yyjson_mut_arr(doc);
@@ -477,9 +527,11 @@ static cm_status_t gem_encode_request(
         if (req->response_format_json.data && req->response_format_json.len > 0) {
             bool is_json_mode = false;
             yyjson_mut_val *schema = cm_extract_json_schema(req->response_format_json, doc, &alc, &is_json_mode);
-            yyjson_mut_obj_add_strcpy(doc, gc, "responseMimeType", "application/json");
-            if (schema != NULL) {
-                yyjson_mut_obj_add_val(doc, gc, "responseSchema", schema);
+            if (schema != NULL || is_json_mode) {
+                yyjson_mut_obj_add_strcpy(doc, gc, "responseMimeType", "application/json");
+                if (schema != NULL) {
+                    yyjson_mut_obj_add_val(doc, gc, "responseSchema", schema);
+                }
             }
         }
         yyjson_mut_obj_add_val(doc, root, "generationConfig", gc);
@@ -612,6 +664,9 @@ static cm_status_t gem_decode_error(
     size_t msg_len = 0, pcode_len = 0;
     if (doc) {
         yyjson_val *root = yyjson_doc_get_root(doc);
+        if (yyjson_is_arr(root) && yyjson_arr_size(root) > 0) {
+            root = yyjson_arr_get(root, 0);
+        }
         yyjson_val *err = yyjson_is_obj(root) ? yyjson_obj_get(root, "error") : NULL;
         if (err && yyjson_is_obj(err)) {
             cm_str_view_t st = gy_v(yyjson_obj_get(err, "status"));
@@ -686,20 +741,7 @@ static cm_status_t gem_decode_response(
     out->provider_metadata_json = cm_result_build_metadata_json(
         out, root, meta_keys, sizeof(meta_keys) / sizeof(meta_keys[0]), &alc);
 
-    yyjson_val *um = yyjson_obj_get(root, "usageMetadata");
-    if (um && yyjson_is_obj(um)) {
-        yyjson_val *pt = yyjson_obj_get(um, "promptTokenCount");
-        yyjson_val *ct = yyjson_obj_get(um, "candidatesTokenCount");
-        yyjson_val *tt = yyjson_obj_get(um, "totalTokenCount");
-        yyjson_val *rt = yyjson_obj_get(um, "thoughtsTokenCount");
-        yyjson_val *cc = yyjson_obj_get(um, "cachedContentTokenCount");
-        out->usage.input_tokens = pt ? yyjson_get_uint(pt) : 0;
-        out->usage.output_tokens = ct ? yyjson_get_uint(ct) : 0;
-        out->usage.total_tokens = tt ? yyjson_get_uint(tt) : (out->usage.input_tokens + out->usage.output_tokens);
-        out->usage.reasoning_tokens = rt ? yyjson_get_uint(rt) : 0;
-        out->usage.cached_tokens = cc ? yyjson_get_uint(cc) : 0;
-        out->usage.available = true;
-    }
+    parse_gem_usage(yyjson_obj_get(root, "usageMetadata"), &out->usage);
 
     /* Decode single (:embedContent) or batch (:batchEmbedContents) embedding payloads. */
     yyjson_val *single_emb = yyjson_obj_get(root, "embedding");
@@ -809,7 +851,11 @@ static cm_status_t gem_decode_response(
                             if (j) {
                                 out->tool_calls[idx].arguments_json = cm_result_store_str(out, j, jlen);
                                 out->allocator->free_fn(out->allocator->ctx, j);
+                            } else {
+                                out->tool_calls[idx].arguments_json = cm_result_store_str(out, "{}", 2);
                             }
+                        } else {
+                            out->tool_calls[idx].arguments_json = cm_result_store_str(out, "{}", 2);
                         }
                         idx++;
                     }
@@ -903,6 +949,7 @@ static cm_status_t gem_decode_stream_event(
     }
     yyjson_val *root = yyjson_doc_get_root(doc);
     if (!yyjson_is_obj(root)) { yyjson_doc_free(doc); return CM_OK; }
+    st->saw_event = true;
 
     /* Detect mid-stream error payloads emitted inside SSE data frames. */
     yyjson_val *err_obj = yyjson_obj_get(root, "error");
@@ -934,21 +981,7 @@ static cm_status_t gem_decode_stream_event(
         ? (cm_str_view_t){ .data = st->req_id, .len = st->req_id_len } : (cm_str_view_t){0};
 
     /* Cache the latest usageMetadata; emitted once finishReason arrives or at stream EOF. */
-    yyjson_val *um_root = yyjson_obj_get(root, "usageMetadata");
-    if (um_root && yyjson_is_obj(um_root)) {
-        yyjson_val *pt = yyjson_obj_get(um_root, "promptTokenCount");
-        yyjson_val *ct = yyjson_obj_get(um_root, "candidatesTokenCount");
-        yyjson_val *tt = yyjson_obj_get(um_root, "totalTokenCount");
-        yyjson_val *rt = yyjson_obj_get(um_root, "thoughtsTokenCount");
-        yyjson_val *cc = yyjson_obj_get(um_root, "cachedContentTokenCount");
-        st->last_usage.input_tokens = pt ? yyjson_get_uint(pt) : 0;
-        st->last_usage.output_tokens = ct ? yyjson_get_uint(ct) : 0;
-        st->last_usage.total_tokens = tt ? yyjson_get_uint(tt)
-            : (st->last_usage.input_tokens + st->last_usage.output_tokens);
-        st->last_usage.reasoning_tokens = rt ? yyjson_get_uint(rt) : 0;
-        st->last_usage.cached_tokens = cc ? yyjson_get_uint(cc) : 0;
-        st->last_usage.available = true;
-    }
+    parse_gem_usage(yyjson_obj_get(root, "usageMetadata"), &st->last_usage);
 
     yyjson_val *cands = yyjson_obj_get(root, "candidates");
     if (yyjson_is_arr(cands) && yyjson_arr_size(cands) > 0) {
@@ -1019,7 +1052,7 @@ static cm_status_t gem_decode_stream_event(
             }
         }
         const char *fr = yyjson_get_str(yyjson_obj_get(c0, "finishReason"));
-        if (fr && fr[0] != '\0') {
+        if (fr && fr[0] != '\0' && !st->finish_emitted) {
             if (st->last_usage.available && !st->usage_emitted) {
                 cm_event_t uev = { .type = CM_EVENT_USAGE, .request_id = req_id_v };
                 uev.as.usage = st->last_usage;
@@ -1028,8 +1061,27 @@ static cm_status_t gem_decode_stream_event(
                     yyjson_doc_free(doc); return CM_ERR_CANCELLED;
                 }
             }
+            st->finish_emitted = true;
             cm_event_t fev = { .type = CM_EVENT_FINISH, .request_id = req_id_v };
             fev.as.finish_reason = map_gem_finish(fr, st->emitted_tool);
+            if (emit && emit(&fev, emit_ctx) == CM_STREAM_STOP) {
+                yyjson_doc_free(doc); return CM_ERR_CANCELLED;
+            }
+        }
+    } else if (!st->finish_emitted) {
+        yyjson_val *pf = yyjson_obj_get(root, "promptFeedback");
+        if (pf && yyjson_is_obj(pf) && yyjson_obj_get(pf, "blockReason") != NULL) {
+            if (st->last_usage.available && !st->usage_emitted) {
+                cm_event_t uev = { .type = CM_EVENT_USAGE, .request_id = req_id_v };
+                uev.as.usage = st->last_usage;
+                st->usage_emitted = true;
+                if (emit && emit(&uev, emit_ctx) == CM_STREAM_STOP) {
+                    yyjson_doc_free(doc); return CM_ERR_CANCELLED;
+                }
+            }
+            st->finish_emitted = true;
+            cm_event_t fev = { .type = CM_EVENT_FINISH, .request_id = req_id_v };
+            fev.as.finish_reason = CM_FINISH_CONTENT_FILTER;
             if (emit && emit(&fev, emit_ctx) == CM_STREAM_STOP) {
                 yyjson_doc_free(doc); return CM_ERR_CANCELLED;
             }
@@ -1057,13 +1109,21 @@ static cm_status_t gem_stream_state_finish(
     (void)adapter_ctx; (void)error;
     gemini_stream_state_t *st = (gemini_stream_state_t *)stream_state;
     if (!st) return CM_OK;
+    cm_str_view_t req_id_v = st->req_id_len > 0
+        ? (cm_str_view_t){ .data = st->req_id, .len = st->req_id_len } : (cm_str_view_t){0};
     if (st->last_usage.available && !st->usage_emitted) {
-        cm_str_view_t req_id_v = st->req_id_len > 0
-            ? (cm_str_view_t){ .data = st->req_id, .len = st->req_id_len } : (cm_str_view_t){0};
         cm_event_t uev = { .type = CM_EVENT_USAGE, .request_id = req_id_v };
         uev.as.usage = st->last_usage;
         st->usage_emitted = true;
         if (emit && emit(&uev, emit_ctx) == CM_STREAM_STOP) {
+            return CM_ERR_CANCELLED;
+        }
+    }
+    if (st->saw_event && !st->finish_emitted) {
+        st->finish_emitted = true;
+        cm_event_t fev = { .type = CM_EVENT_FINISH, .request_id = req_id_v };
+        fev.as.finish_reason = st->emitted_tool ? CM_FINISH_TOOL_CALL : CM_FINISH_STOP;
+        if (emit && emit(&fev, emit_ctx) == CM_STREAM_STOP) {
             return CM_ERR_CANCELLED;
         }
     }

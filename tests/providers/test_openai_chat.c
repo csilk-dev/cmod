@@ -190,10 +190,13 @@ typedef struct {
     bool got_ready;
     bool got_finish;
     bool got_usage;
+    int event_order[8];
+    int event_count;
 } stream_acc_t;
 
 static cm_stream_action_t on_ev(const cm_event_t *ev, void *ud) {
     stream_acc_t *a = (stream_acc_t *)ud;
+    if (a->event_count < 8) a->event_order[a->event_count++] = (int)ev->type;
     if (ev->type == CM_EVENT_TEXT_DELTA) strncat(a->text, ev->as.text.data, ev->as.text.len);
     if (ev->type == CM_EVENT_THINKING_DELTA) strncat(a->thinking, ev->as.text.data, ev->as.text.len);
     if (ev->type == CM_EVENT_TOOL_CALL_READY) {
@@ -237,6 +240,14 @@ static int test_openai_stream_events(void) {
              acc.got_ready && acc.got_finish && acc.got_usage &&
              strcmp(acc.tool_name, "calc") == 0 &&
              strcmp(acc.tool_args, "{\"a\":1}") == 0;
+    /* Verify canonical ordering: TOOL_CALL_READY -> USAGE -> FINISH */
+    int idx_ready = -1, idx_usage = -1, idx_finish = -1;
+    for (int i = 0; i < acc.event_count; i++) {
+        if (acc.event_order[i] == CM_EVENT_TOOL_CALL_READY) idx_ready = i;
+        if (acc.event_order[i] == CM_EVENT_USAGE) idx_usage = i;
+        if (acc.event_order[i] == CM_EVENT_FINISH) idx_finish = i;
+    }
+    ok = ok && idx_ready >= 0 && idx_usage > idx_ready && idx_finish > idx_usage;
     return (ok && pctx.live == 0) ? 0 : 1;
 }
 
@@ -444,6 +455,65 @@ static int test_openai_multimodal_file_audio(void) {
     return (ok && pctx.live == 0) ? 0 : 1;
 }
 
+static int test_openai_protocol_alignment_v2(void) {
+    p_ctx_t pctx = {0};
+    cm_allocator_t alloc = { &pctx, p_malloc, p_realloc, p_free };
+    const cm_protocol_adapter_vtable_t *v = cm_adapter_lookup(CM_PROTOCOL_OPENAI_CHAT);
+    cm_error_t err; cm_error_init(&err, &alloc);
+    int ok = 1;
+
+    /* 1. CM_PART_JSON + CM_PART_FILE_DATA filename + model_max_output_tokens fallback */
+    cm_content_part_t parts[2];
+    cm_content_part_init(&parts[0], CM_PART_JSON);
+    parts[0].as.text = CM_STR_LIT("{\"k\":1}");
+    cm_content_part_init(&parts[1], CM_PART_FILE_DATA);
+    parts[1].as.media_data.mime_type = CM_STR_LIT("application/pdf");
+    parts[1].as.media_data.bytes = (cm_bytes_view_t){ (const uint8_t *)"PDF", 3 };
+    cm_message_t msg; cm_message_init(&msg, CM_ROLE_USER);
+    msg.parts = parts; msg.part_count = 2;
+    cm_chat_request_t req; cm_chat_request_init(&req);
+    req.messages = &msg; req.message_count = 1;
+    cm_operation_t op = {
+        .op_type = CM_OP_CHAT, .chat_request = &req,
+        .base_url = CM_STR_LIT("https://api.openai.com/v1"),
+        .remote_model = CM_STR_LIT("gpt-4o"),
+        .model_max_output_tokens = 2048,
+        .allocator = &alloc,
+    };
+    cm_http_request_t hreq;
+    if (v->encode_request(NULL, &op, NULL, &hreq, &err) != CM_OK) return 1;
+    yyjson_doc *doc = yyjson_read(hreq.body, hreq.body_len, 0);
+    ok = ok && doc != NULL;
+    if (doc) {
+        yyjson_val *root = yyjson_doc_get_root(doc);
+        ok = ok && yyjson_get_int(yyjson_obj_get(root, "max_tokens")) == 2048;
+        yyjson_val *carr = yyjson_obj_get(yyjson_arr_get(yyjson_obj_get(root, "messages"), 0), "content");
+        yyjson_val *p0 = yyjson_arr_get(carr, 0), *p1 = yyjson_arr_get(carr, 1);
+        ok = ok && strcmp(yyjson_get_str(yyjson_obj_get(p0, "type")), "text") == 0 &&
+             strcmp(yyjson_get_str(yyjson_obj_get(p0, "text")), "{\"k\":1}") == 0 &&
+             strcmp(yyjson_get_str(yyjson_obj_get(yyjson_obj_get(p1, "file"), "filename")), "document.pdf") == 0;
+        yyjson_doc_free(doc);
+    }
+    v->free_http_request(NULL, &hreq);
+
+    /* 2. prompt_tokens_details.audio_tokens / image_tokens + empty arguments default "{}" */
+    const char *rb =
+        "{\"id\":\"c_mm\",\"choices\":[{\"finish_reason\":\"tool_calls\","
+        "\"message\":{\"tool_calls\":[{\"id\":\"t1\",\"type\":\"function\",\"function\":{\"name\":\"ping\"}}]}}],"
+        "\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":2,"
+        "\"prompt_tokens_details\":{\"cached_tokens\":1,\"audio_tokens\":3,\"image_tokens\":4}}}";
+    cm_http_response_t hr = { .http_status = 200, .body = rb, .body_len = strlen(rb) };
+    cm_result_t res = {0};
+    if (v->decode_response(NULL, &hr, &res, &alloc, &err) != CM_OK) return 1;
+    ok = ok && res.usage.audio_tokens == 3 && res.usage.image_tokens == 4 &&
+         res.usage.total_tokens == 12 && res.tool_call_count == 1 &&
+         strcmp(res.tool_calls[0].arguments_json.data, "{}") == 0;
+    cm_result_free(&res);
+
+    cm_error_cleanup(&err);
+    return (ok && pctx.live == 0) ? 0 : 1;
+}
+
 int main(void) {
     if (test_openai_encode_fixes() != 0) { fprintf(stderr, "openai_encode failed\n"); return 1; }
     if (test_openai_decode_and_error() != 0) { fprintf(stderr, "openai_decode failed\n"); return 1; }
@@ -451,6 +521,7 @@ int main(void) {
     if (test_openai_official_alignment() != 0) { fprintf(stderr, "openai_alignment failed\n"); return 1; }
     if (test_openai_edge_cases() != 0) { fprintf(stderr, "openai_edge_cases failed\n"); return 1; }
     if (test_openai_multimodal_file_audio() != 0) { fprintf(stderr, "openai_multimodal_file_audio failed\n"); return 1; }
+    if (test_openai_protocol_alignment_v2() != 0) { fprintf(stderr, "openai_protocol_alignment_v2 failed\n"); return 1; }
     printf("test_openai_chat: all checks passed\n");
     return 0;
 }

@@ -31,6 +31,7 @@ struct cm_sse_parser {
     char *data_field; size_t data_len; /**< Current event data buffer and length. */
     char *id_field;   size_t id_len;   /**< Persistent last-event-id buffer and length. */
     int   retry_val;  bool has_retry;  /**< Parsed retry delay (ms) and presence flag. */
+    bool  checked_bom;                 /**< True once leading UTF-8 BOM check has completed. */
 
     const cm_allocator_t *allocator; /**< Resolved allocator for all internal buffers. */
 };
@@ -63,7 +64,10 @@ static bool sse_grow_buf(cm_sse_parser_t *p, size_t add_len) {
     size_t needed = p->buf_len + add_len;
     if (needed <= p->buf_cap) return true;
     size_t cap = p->buf_cap ? p->buf_cap : 256;
-    while (cap < needed) cap *= 2;
+    while (cap < needed) {
+        if (cap > SIZE_MAX / 2) { cap = needed; break; }
+        cap *= 2;
+    }
     /* Clamp growth to max_buffer_bytes when a buffer limit is configured. */
     if (p->config.max_buffer_bytes > 0 && cap > p->config.max_buffer_bytes) {
         cap = p->config.max_buffer_bytes;
@@ -191,27 +195,39 @@ static bool sse_process_field(cm_sse_parser_t *p, const char *line, size_t len) 
         f[total] = '\0';
         p->data_len = total;
     } else if (field_len == 5 && memcmp(field, "event", 5) == 0) {
+        if (p->config.max_event_bytes > 0 && value_len > p->config.max_event_bytes) {
+            return false;
+        }
         char *f = sse_field_grow(p, &p->ev_field, value_len);
         if (f == NULL) return false;
         if (value_len > 0) memcpy(f, value, value_len);
         f[value_len] = '\0';
         p->ev_len = value_len;
     } else if (field_len == 2 && memcmp(field, "id", 2) == 0) {
+        if (p->config.max_event_bytes > 0 && value_len > p->config.max_event_bytes) {
+            return false;
+        }
+        if (memchr(value, '\0', value_len) != NULL) {
+            return true; /* Per WHATWG SSE spec, ignore id fields containing NUL. */
+        }
         char *f = sse_field_grow(p, &p->id_field, value_len);
         if (f == NULL) return false;
         if (value_len > 0) memcpy(f, value, value_len);
         f[value_len] = '\0';
         p->id_len = value_len;
     } else if (field_len == 5 && memcmp(field, "retry", 5) == 0) {
+        if (value_len == 0) return true;
         int v = 0;
-        bool overflow = false;
+        bool valid = true;
         for (size_t i = 0; i < value_len; i++) {
-            if (value[i] < '0' || value[i] > '9') break;
-            if (v > (INT_MAX - 9) / 10) { overflow = true; break; }
+            if (value[i] < '0' || value[i] > '9') { valid = false; break; }
+            if (v > (INT_MAX - 9) / 10) { valid = false; break; }
             v = v * 10 + (value[i] - '0');
         }
-        p->retry_val = overflow ? 0 : v; /* Treat integer overflow as invalid (0 ms). */
-        p->has_retry = !overflow;
+        if (valid) {
+            p->retry_val = v;
+            p->has_retry = true;
+        }
     }
     /* Ignore unknown SSE fields. */
     return true;
@@ -339,6 +355,22 @@ cm_status_t cm_sse_parser_feed(cm_sse_parser_t *parser,
         parser->buf_len += len;
     }
 
+    if (!parser->checked_bom && parser->buf_len > parser->buf_read) {
+        size_t avail = parser->buf_len - parser->buf_read;
+        const unsigned char *u = (const unsigned char *)(parser->buf + parser->buf_read);
+        if (u[0] != 0xEF) {
+            parser->checked_bom = true;
+        } else if (avail >= 3) {
+            if (u[1] == 0xBB && u[2] == 0xBF) {
+                parser->buf_read += 3;
+            }
+            parser->checked_bom = true;
+        } else {
+            /* Wait for remaining BOM bytes if stream starts with 0xEF. */
+            return CM_OK;
+        }
+    }
+
     /* Consume complete lines and dispatch on blank lines.
      * Maintain a persistent buf_read cursor and compact only at >=50% consumed
      * for amortized O(n) scanning across fragmented network chunks. */
@@ -380,6 +412,14 @@ cm_status_t cm_sse_parser_feed(cm_sse_parser_t *parser,
 cm_status_t cm_sse_parser_flush(cm_sse_parser_t *parser,
                                 cm_sse_callback_fn callback, void *userdata) {
     if (parser == NULL) return CM_ERR_INVALID_ARGUMENT;
+    if (!parser->checked_bom) {
+        size_t avail = parser->buf_len - parser->buf_read;
+        const unsigned char *u = (const unsigned char *)(parser->buf + parser->buf_read);
+        if (avail >= 3 && u[0] == 0xEF && u[1] == 0xBB && u[2] == 0xBF) {
+            parser->buf_read += 3;
+        }
+        parser->checked_bom = true;
+    }
     /* Consume any remaining lines with at_eof = true (including a final line
      * lacking a trailing newline), then dispatch any accumulated event. */
     while (parser->buf_read < parser->buf_len) {

@@ -82,6 +82,7 @@ static bool cm_is_retryable_http(long http_status) {
         case 502:
         case 503:
         case 504:
+        case 529: /* Anthropic overloaded_error */
             return true;
         default:
             return false;
@@ -133,6 +134,9 @@ bool cm_should_retry(cm_status_t code, long http_status, bool sent, bool streame
     /* Once streaming payload tokens/events have been emitted, do not replay the request */
     if (streamed) return false;
 
+    /* Account quota / billing exhaustion cannot recover via short-term retries */
+    if (code == CM_ERR_QUOTA) return false;
+
     /* Request never left the client: network/TLS/connect failures are safe to retry */
     if (!sent) {
         switch (code) {
@@ -145,14 +149,13 @@ bool cm_should_retry(cm_status_t code, long http_status, bool sent, bool streame
         }
     }
 
-    /* Request was sent: only explicit 408/429 or transient 5xx responses are retryable */
+    /* Request was sent: only explicit 408/429 or transient 5xx/529 responses are retryable */
     if (cm_is_retryable_http(http_status)) {
         return true;
     }
 
     switch (code) {
         case CM_ERR_RATE_LIMIT:
-        case CM_ERR_QUOTA:
             return true;
         default:
             return false;
