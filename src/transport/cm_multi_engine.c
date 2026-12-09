@@ -202,7 +202,7 @@ static void xfer_clear_hdrs(cm_multi_xfer_t *x) {
  */
 static void xfer_reset_buffers(cm_multi_xfer_t *x) {
     const cm_allocator_t *a = x->engine->allocator;
-    if (x->headers) { curl_slist_free_all(x->headers); x->headers = NULL; }
+    if (x->headers) { cm_transport_free_headers(x->headers); x->headers = NULL; }
     if (x->post_body) { a->free_fn(a->ctx, x->post_body); x->post_body = NULL; }
     if (x->ca_dup) { a->free_fn(a->ctx, x->ca_dup); x->ca_dup = NULL; }
     if (x->proxy_dup) { a->free_fn(a->ctx, x->proxy_dup); x->proxy_dup = NULL; }
@@ -313,8 +313,8 @@ static size_t multi_write_cb(char *ptr, size_t size, size_t nmemb, void *ud) {
         x->checked_http = true;
         long code = 0;
         curl_easy_getinfo(x->easy, CURLINFO_RESPONSE_CODE, &code);
-        if (code >= 400) {
-            /* Non-2xx/3xx streaming response: switch to bounded error body capture. */
+        if (code >= 300) {
+            /* Non-2xx streaming response: switch to bounded error body capture. */
             x->is_error_body = true;
             x->max_bytes = CM_MULTI_STREAM_ERR_MAX;
         }
@@ -607,7 +607,7 @@ static void drain_multi_messages(cm_multi_engine_t *e) {
         } else if (rc != CURLE_OK) {
             status = cm_transport_map_curl_error(rc, &sent);
             cerr = curl_easy_strerror(rc);
-        } else if (http_status >= 400) {
+        } else if (http_status >= 300) {
             status = cm_status_from_http(http_status);
         } else {
             status = CM_OK;
@@ -665,12 +665,12 @@ static cm_status_t setup_easy_for_xfer(cm_multi_engine_t *e, cm_multi_xfer_t *x,
     if (req->method && strcmp(req->method, "POST") == 0) {
         curl_easy_setopt(h, CURLOPT_POST, 1L);
         curl_easy_setopt(h, CURLOPT_POSTFIELDS, x->post_body ? x->post_body : "");
-        curl_easy_setopt(h, CURLOPT_POSTFIELDSIZE, (long)req->body_len);
+        curl_easy_setopt(h, CURLOPT_POSTFIELDSIZE_LARGE, (curl_off_t)req->body_len);
     } else if (req->method) {
         curl_easy_setopt(h, CURLOPT_CUSTOMREQUEST, req->method);
         if (x->post_body && req->body_len > 0) {
             curl_easy_setopt(h, CURLOPT_POSTFIELDS, x->post_body);
-            curl_easy_setopt(h, CURLOPT_POSTFIELDSIZE, (long)req->body_len);
+            curl_easy_setopt(h, CURLOPT_POSTFIELDSIZE_LARGE, (curl_off_t)req->body_len);
         }
     }
     curl_easy_setopt(h, CURLOPT_WRITEFUNCTION, multi_write_cb);

@@ -109,7 +109,7 @@ cm_status_t cm_transport_perform_stream(
  * @brief Map an HTTP status code to a unified cm_status_t error code.
  *
  * @param http_status HTTP response status code.
- * @return CM_OK for < 400, or mapped CM_ERR_* status for 4xx/5xx responses.
+ * @return CM_OK for < 300, or mapped CM_ERR_* status for 3xx/4xx/5xx responses.
  */
 cm_status_t cm_status_from_http(long http_status);
 
@@ -122,10 +122,20 @@ cm_status_t cm_status_from_http(long http_status);
  *
  * @param req Optional HTTP request containing adapter-injected headers.
  * @param ep  Optional endpoint config whose extra_headers_json object entries are appended.
- * @return Newly allocated curl_slist owned by the caller (free with curl_slist_free_all), or NULL.
+ * @return Newly allocated curl_slist owned by the caller (free with cm_transport_free_headers), or NULL.
  */
 struct curl_slist *cm_transport_build_headers(const cm_http_request_t *req,
                                               const cm_endpoint_config_t *ep);
+
+/**
+ * @brief Scrub and free a libcurl header slist created by cm_transport_build_headers().
+ *
+ * Securely zeroes each header string via cm_secure_zero() before calling
+ * curl_slist_free_all() so ephemeral API keys do not linger in freed heap memory.
+ *
+ * @param list Header list to scrub and release (safe no-op if NULL).
+ */
+void cm_transport_free_headers(struct curl_slist *list);
 
 /**
  * @brief Parse the Retry-After response header into milliseconds.

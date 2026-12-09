@@ -57,6 +57,15 @@ if(CMODEL_ENABLE_TSAN)
     add_link_options(-fsanitize=thread)
 endif()
 
+include(CheckSymbolExists)
+set(_cm_saved_req_flags "${CMAKE_REQUIRED_FLAGS}")
+if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
+    set(CMAKE_REQUIRED_FLAGS "${CMAKE_REQUIRED_FLAGS} -std=c23")
+endif()
+check_symbol_exists(memset_explicit "string.h" CMODEL_HAVE_MEMSET_EXPLICIT)
+check_symbol_exists(explicit_bzero "string.h" CMODEL_HAVE_EXPLICIT_BZERO)
+set(CMAKE_REQUIRED_FLAGS "${_cm_saved_req_flags}")
+
 find_package(CURL REQUIRED)
 find_package(yyjson REQUIRED CONFIG)
 find_package(Threads REQUIRED)
@@ -141,6 +150,12 @@ if(CMODEL_BUILD_OLLAMA)
 endif()
 
 set(CMODEL_PRIVATE_DEFS)
+if(CMODEL_HAVE_MEMSET_EXPLICIT)
+    list(APPEND CMODEL_PRIVATE_DEFS CMODEL_HAVE_MEMSET_EXPLICIT=1)
+endif()
+if(CMODEL_HAVE_EXPLICIT_BZERO)
+    list(APPEND CMODEL_PRIVATE_DEFS CMODEL_HAVE_EXPLICIT_BZERO=1)
+endif()
 set(CMODEL_PRIVATE_INCLUDES
     src/core src/error src/utils src/transport src/stream src/provider src/providers/common
 )

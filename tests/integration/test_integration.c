@@ -980,6 +980,119 @@ static int test_poison_client_e2e(cm_mock_server_t *srv) {
 }
 #endif
 
+static int test_transport_hardening(cm_mock_server_t *srv) {
+    uint16_t port = cm_mock_server_port(srv);
+    char url_v1[128];
+    snprintf(url_v1, sizeof(url_v1), "http://127.0.0.1:%u/v1", port);
+
+    cm_error_t err;
+    cm_error_init(&err, NULL);
+    cm_client_t *c = cm_client_create(NULL, &err);
+    if (!c) return 1;
+
+    cm_endpoint_config_t ep_def;
+    cm_endpoint_config_init(&ep_def);
+    ep_def.id = CM_STR_LIT("def");
+    ep_def.protocol = CM_PROTOCOL_OPENAI_CHAT;
+    ep_def.base_url = cm_str_from_cstr(url_v1);
+    ep_def.credential_provider = cred_provider;
+    if (cm_client_add_endpoint(c, &ep_def, &err) != CM_OK) return 1;
+
+    cm_endpoint_config_t ep_redir;
+    cm_endpoint_config_init(&ep_redir);
+    ep_redir.id = CM_STR_LIT("redir");
+    ep_redir.protocol = CM_PROTOCOL_OPENAI_CHAT;
+    ep_redir.base_url = cm_str_from_cstr(url_v1);
+    ep_redir.credential_provider = cred_provider;
+    ep_redir.follow_redirects = true;
+    if (cm_client_add_endpoint(c, &ep_redir, &err) != CM_OK) return 1;
+
+    struct { const char *id; const char *ep; } mods[] = {
+        { "redirect-302", "def" },
+        { "check-accept-encoding", "def" },
+        { "redirect-307", "redir" },
+    };
+    for (size_t i = 0; i < sizeof(mods) / sizeof(mods[0]); i++) {
+        cm_model_config_t m;
+        cm_model_config_init(&m);
+        m.id = cm_str_from_cstr(mods[i].id);
+        m.endpoint_id = cm_str_from_cstr(mods[i].ep);
+        m.remote_model = m.id;
+        m.capabilities.known = CM_CAP_CHAT | CM_CAP_STREAM;
+        m.capabilities.supported = CM_CAP_CHAT | CM_CAP_STREAM;
+        if (cm_client_add_model(c, &m, &err) != CM_OK) return 1;
+    }
+    if (cm_client_start(c, &err) != CM_OK) return 1;
+
+    int ok = 1;
+    cm_content_part_t p; cm_content_part_init(&p, CM_PART_TEXT);
+    p.as.text = CM_STR_LIT("hardening");
+    cm_message_t msg; cm_message_init(&msg, CM_ROLE_USER);
+    msg.parts = &p; msg.part_count = 1;
+    cm_chat_request_t req; cm_chat_request_init(&req);
+    req.messages = &msg; req.message_count = 1;
+
+    /* 1. Default endpoint blocks 302 redirects (sync chat, sync stream, async poll). */
+    req.model_id = CM_STR_LIT("redirect-302");
+    cm_chat_response_t *resp = NULL;
+    cm_mock_server_reset_counts(srv);
+    cm_error_reset(&err);
+    cm_status_t rc = cm_chat(c, &req, NULL, &resp, &err);
+    ok = ok && rc == CM_ERR_HTTP && resp == NULL && err.http_status == 302 &&
+         cm_mock_server_request_count(srv) == 1;
+
+    sync_stream_acc_t sacc = {0};
+    cm_mock_server_reset_counts(srv);
+    cm_error_reset(&err);
+    rc = cm_chat_stream(c, &req, NULL, on_sync_ev, &sacc, &err);
+    ok = ok && rc == CM_ERR_HTTP && err.http_status == 302 &&
+         cm_mock_server_request_count(srv) == 1;
+
+    async_res_t ar = {0};
+    cm_mock_server_reset_counts(srv);
+    cm_error_reset(&err);
+    if (cm_chat_async(c, &req, on_async_chat_done, &ar, NULL, &err) != CM_OK) return 1;
+    for (;;) {
+        int active = 0;
+        if (cm_client_poll(c, 200, &active, &err) != CM_OK) { ok = 0; break; }
+        if (active == 0) break;
+    }
+    ok = ok && ar.done_count == 1 && ar.status == CM_ERR_HTTP &&
+         cm_mock_server_request_count(srv) == 1;
+
+    /* 2. Accept-Encoding enabled for buffered requests and omitted for streams. */
+    req.model_id = CM_STR_LIT("check-accept-encoding");
+    cm_error_reset(&err);
+    rc = cm_chat(c, &req, NULL, &resp, &err);
+    ok = ok && rc == CM_OK && resp != NULL &&
+         cm_chat_response_get_message(resp) != NULL &&
+         cm_str_view_eq(cm_chat_response_get_message(resp)->parts[0].as.text,
+                        CM_STR_LIT("enc ok"));
+    cm_chat_response_destroy(resp);
+    resp = NULL;
+
+    memset(&sacc, 0, sizeof(sacc));
+    cm_error_reset(&err);
+    rc = cm_chat_stream(c, &req, NULL, on_sync_ev, &sacc, &err);
+    ok = ok && rc == CM_OK && strcmp(sacc.text, "no enc") == 0;
+
+    /* 3. Opt-in endpoint follows 307 POST redirect cleanly. */
+    req.model_id = CM_STR_LIT("redirect-307");
+    cm_mock_server_reset_counts(srv);
+    cm_error_reset(&err);
+    rc = cm_chat(c, &req, NULL, &resp, &err);
+    ok = ok && rc == CM_OK && resp != NULL &&
+         cm_chat_response_get_message(resp) != NULL &&
+         cm_str_view_eq(cm_chat_response_get_message(resp)->parts[0].as.text,
+                        CM_STR_LIT("redirected ok")) &&
+         cm_mock_server_request_count(srv) == 2;
+    cm_chat_response_destroy(resp);
+
+    cm_error_cleanup(&err);
+    cm_client_destroy(c);
+    return ok ? 0 : 1;
+}
+
 int main(void) {
     cm_mock_server_t *srv = cm_mock_server_start();
     if (!srv) return 1;
@@ -988,6 +1101,7 @@ int main(void) {
 
     int rc = test_sync_e2e(srv, c);
     if (rc == 0) rc = test_standalone_poll(srv);
+    if (rc == 0) rc = test_transport_hardening(srv);
 #if defined(CMOD_HAVE_LIBUV) && CMOD_HAVE_LIBUV
     if (rc == 0) rc = test_async_libuv(srv, c);
     if (rc == 0) rc = test_poison_client_e2e(srv);

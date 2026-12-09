@@ -8,6 +8,7 @@
 #include "cm_provider_common.h"
 #include "cm_error_internal.h"
 #include "cm_transport.h"
+#include "cm_credential.h"
 #include <string.h>
 #include <ctype.h>
 
@@ -254,7 +255,7 @@ static bool is_sensitive_header(const char *h) {
     return false;
 }
 
-/** @brief Scrub auth headers via @c memset_explicit and release all memory in @p req. */
+/** @brief Scrub auth headers via @c cm_secure_zero and release all memory in @p req. */
 void cm_http_request_free_common(cm_http_request_t *req) {
     if (req == NULL) return;
     const cm_allocator_t *a = cm_resolve_allocator(req->allocator);
@@ -274,7 +275,7 @@ void cm_http_request_free_common(cm_http_request_t *req) {
             if (req->headers[i] != NULL) {
                 if (is_sensitive_header(req->headers[i])) {
                     size_t hlen = strlen(req->headers[i]);
-                    memset_explicit(req->headers[i], 0, hlen);
+                    cm_secure_zero(req->headers[i], hlen);
                 }
                 a->free_fn(a->ctx, req->headers[i]);
             }

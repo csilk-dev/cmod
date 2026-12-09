@@ -15,7 +15,7 @@
  *     request->lock + atomic ref_count.
  *   - Requests are deep-copied into request-owned arenas so caller stack frames need not
  *     outlive submission; credentials are fetched per attempt and scrubbed immediately
- *     with memset_explicit() after HTTP request encoding.
+ *     with cm_secure_zero() after HTTP request encoding.
  */
 #include "cm_client.h"
 #include "cm_client_internal.h"
@@ -23,6 +23,7 @@
 #include "cm_multi_engine.h"
 #include "cm_stream_framer.h"
 #include "cm_error_internal.h"
+#include "cm_credential.h"
 #include <string.h>
 #include <pthread.h>
 #include <stdatomic.h>
@@ -324,7 +325,7 @@ static cm_status_t async_encode_current(cm_request_t *req, cm_http_request_t *ht
                                                 sizeof(secret), &secret_len, err);
     if (rc != CM_OK) {
         /* Scrub secret stack buffer even if credential_provider partially wrote to it */
-        memset_explicit(secret, 0, sizeof(secret));
+        cm_secure_zero(secret, sizeof(secret));
         return rc;
     }
     cm_credential_t cred = { .raw_secret = secret, .raw_secret_len = secret_len };
@@ -342,7 +343,7 @@ static cm_status_t async_encode_current(cm_request_t *req, cm_http_request_t *ht
     };
     rc = req->target.adapter->encode_request(NULL, &op, &cred, http_req, err);
     /* Immediately erase raw credential bytes after encoding headers/URL */
-    memset_explicit(secret, 0, sizeof(secret));
+    cm_secure_zero(secret, sizeof(secret));
     return rc;
 }
 
@@ -551,8 +552,12 @@ static void on_multi_done(cm_multi_xfer_t *xfer,
             cm_error_set_message(&err, "stream stopped by callback");
         } else if (curl_err_msg) {
             cm_error_set_message(&err, curl_err_msg);
+        } else if (http_status >= 300) {
+            char msg[128];
+            snprintf(msg, sizeof(msg), "HTTP %ld", http_status);
+            cm_error_set_message(&err, msg);
         }
-        if (http_status >= 400 && req->target.adapter->decode_error) {
+        if (http_status >= 300 && req->target.adapter->decode_error) {
             req->target.adapter->decode_error(NULL, http_resp, &err);
         }
     }

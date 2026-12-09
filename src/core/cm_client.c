@@ -240,9 +240,16 @@ cm_status_t cm_client_add_endpoint(
         }
         return CM_ERR_INVALID_ARGUMENT;
     }
-    if (config->id.data == NULL || config->id.len == 0 ||
-        config->base_url.data == NULL || config->base_url.len == 0 ||
-        config->protocol == CM_PROTOCOL_UNKNOWN) {
+    cm_endpoint_config_t copy;
+    cm_endpoint_config_init(&copy);
+    size_t copy_sz = (config->struct_size > 0 && config->struct_size < sizeof(*config))
+        ? (size_t)config->struct_size : sizeof(*config);
+    memcpy(&copy, config, copy_sz);
+    copy.struct_size = (uint32_t)sizeof(cm_endpoint_config_t);
+
+    if (copy.id.data == NULL || copy.id.len == 0 ||
+        copy.base_url.data == NULL || copy.base_url.len == 0 ||
+        copy.protocol == CM_PROTOCOL_UNKNOWN) {
         if (error != NULL) {
             error->code = CM_ERR_INVALID_ARGUMENT;
             cm_error_set_message(error, "endpoint id, base_url, or protocol is invalid");
@@ -251,7 +258,7 @@ cm_status_t cm_client_add_endpoint(
     }
     for (size_t i = 0; i < client->endpoint_count; i++) {
         if (client->endpoints[i].occupied &&
-            cm_str_view_eq(client->endpoints[i].config.id, config->id)) {
+            cm_str_view_eq(client->endpoints[i].config.id, copy.id)) {
             if (error != NULL) {
                 error->code = CM_ERR_INVALID_ARGUMENT;
                 cm_error_set_message(error, "endpoint ID already exists");
@@ -270,12 +277,11 @@ cm_status_t cm_client_add_endpoint(
         }
         return CM_ERR_NO_MEMORY;
     }
-    cm_endpoint_config_t copy = *config;
-    if (!client_dup_view(client, &copy.id, config->id) ||
-        !client_dup_view(client, &copy.base_url, config->base_url) ||
-        !client_dup_view(client, &copy.ca_bundle_path, config->ca_bundle_path) ||
-        !client_dup_view(client, &copy.proxy_url, config->proxy_url) ||
-        !client_dup_view(client, &copy.extra_headers_json, config->extra_headers_json)) {
+    if (!client_dup_view(client, &copy.id, copy.id) ||
+        !client_dup_view(client, &copy.base_url, copy.base_url) ||
+        !client_dup_view(client, &copy.ca_bundle_path, copy.ca_bundle_path) ||
+        !client_dup_view(client, &copy.proxy_url, copy.proxy_url) ||
+        !client_dup_view(client, &copy.extra_headers_json, copy.extra_headers_json)) {
         if (error != NULL) {
             error->code = CM_ERR_NO_MEMORY;
             cm_error_set_message(error, "failed to copy endpoint config strings");
@@ -895,13 +901,13 @@ cm_status_t cm_client_exec_sync(
             }
             if (rc == CM_OK || !retryable || attempt + 1 >= policy.max_attempts || !within_budget) {
                 /* Scrub credential buffer immediately once no further encode attempts will run */
-                memset_explicit(secret, 0, sizeof(secret));
+                cm_secure_zero(secret, sizeof(secret));
 
                 if (rc == CM_OK) {
                     memset(out_result, 0, sizeof(*out_result));
                     rc = r.adapter->decode_response(NULL, &tres.resp, out_result,
                                                     client->allocator, error);
-                } else if (tres.http_status >= 400 && r.adapter->decode_error != NULL) {
+                } else if (tres.http_status >= 300 && r.adapter->decode_error != NULL) {
                     r.adapter->decode_error(NULL, &tres.resp, error);
                 }
                 if (error != NULL && tres.retry_after_ms > 0) {
@@ -926,7 +932,7 @@ cm_status_t cm_client_exec_sync(
     }
 
 cleanup_secret:
-    memset_explicit(secret, 0, sizeof(secret));
+    cm_secure_zero(secret, sizeof(secret));
     return rc;
 }
 
@@ -1101,7 +1107,7 @@ cm_status_t cm_chat_stream(
             cm_event_t ev = {0};
             ev.type = CM_EVENT_START;
             if (emit_trampoline(&ev, &wrap0) == CM_STREAM_STOP) {
-                memset_explicit(secret, 0, sizeof(secret));
+                cm_secure_zero(secret, sizeof(secret));
                 if (error != NULL) {
                     error->code = CM_ERR_CANCELLED;
                     cm_error_set_message(error, "stopped at START event");
@@ -1118,7 +1124,7 @@ cm_status_t cm_chat_stream(
             rc = r.adapter->encode_request(NULL, &op, &cred, &http_req, error);
             if (rc != CM_OK) {
                 r.adapter->free_http_request(NULL, &http_req);
-                memset_explicit(secret, 0, sizeof(secret));
+                cm_secure_zero(secret, sizeof(secret));
                 return rc;
             }
 
@@ -1129,7 +1135,7 @@ cm_status_t cm_chat_stream(
             cm_stream_framer_t *framer = cm_stream_framer_create(&fc, error);
             if (framer == NULL) {
                 r.adapter->free_http_request(NULL, &http_req);
-                memset_explicit(secret, 0, sizeof(secret));
+                cm_secure_zero(secret, sizeof(secret));
                 return error ? error->code : CM_ERR_NO_MEMORY;
             }
 
@@ -1139,7 +1145,7 @@ cm_status_t cm_chat_stream(
             if (rc != CM_OK) {
                 cm_stream_framer_destroy(framer);
                 r.adapter->free_http_request(NULL, &http_req);
-                memset_explicit(secret, 0, sizeof(secret));
+                cm_secure_zero(secret, sizeof(secret));
                 return rc;
             }
 
@@ -1179,7 +1185,7 @@ cm_status_t cm_chat_stream(
                 r.adapter->free_http_request(NULL, &http_req);
                 if (error != NULL) cm_error_reset(error);
                 if (cancel_token && cm_cancel_token_is_cancelled(cancel_token)) {
-                    memset_explicit(secret, 0, sizeof(secret));
+                    cm_secure_zero(secret, sizeof(secret));
                     if (error != NULL) {
                         error->code = CM_ERR_CANCELLED;
                         cm_error_set_message(error, "cancelled during stream retry backoff");
@@ -1191,12 +1197,12 @@ cm_status_t cm_chat_stream(
             }
 
             /* Final attempt reached or streaming output began: scrub credential stack buffer */
-            memset_explicit(secret, 0, sizeof(secret));
+            cm_secure_zero(secret, sizeof(secret));
 
             if (rc == CM_OK && !wrap.stop) {
                 rc = r.adapter->stream_state_finish(NULL, stream_state,
                                                     emit_trampoline, &wrap, error);
-            } else if (http_status >= 400 && r.adapter->decode_error != NULL) {
+            } else if (http_status >= 300 && r.adapter->decode_error != NULL) {
                 r.adapter->decode_error(NULL, &err_resp.resp, error);
                 if (error != NULL && err_resp.retry_after_ms > 0) {
                     error->retry_after_ms = err_resp.retry_after_ms;
@@ -1224,12 +1230,12 @@ cm_status_t cm_chat_stream(
             }
             return rc;
         }
-        memset_explicit(secret, 0, sizeof(secret));
+        cm_secure_zero(secret, sizeof(secret));
         return rc;
     }
 
 cleanup_secret:
-    memset_explicit(secret, 0, sizeof(secret));
+    cm_secure_zero(secret, sizeof(secret));
     return rc;
 }
 

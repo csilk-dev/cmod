@@ -152,7 +152,7 @@ char *cm_base64_encode(const cm_allocator_t *a, const void *data, size_t len, si
 /**
  * @brief Scrub sensitive authorization headers and free all memory in @p req.
  *
- * Zeroes sensitive header values via @c memset_explicit before freeing.
+ * Zeroes sensitive header values via @c cm_secure_zero before freeing.
  * Requires every entry in @c req->headers to be heap-allocated via @c req->allocator.
  *
  * @param req HTTP request to release (safe to pass NULL).

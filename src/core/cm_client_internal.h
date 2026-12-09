@@ -109,7 +109,7 @@ cm_retry_policy_t cm_client_retry_policy(const cm_client_t *client);
 /**
  * @brief Fetch the raw credential secret for an endpoint into a caller-supplied buffer.
  *
- * Callers must scrub @p buf with @c memset_explicit() immediately after encoding the
+ * Callers must scrub @p buf with @c cm_secure_zero() immediately after encoding the
  * request headers/query parameters.
  *
  * @param endpoint Endpoint configuration containing the optional credential provider.

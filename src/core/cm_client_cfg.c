@@ -26,6 +26,7 @@ void cm_endpoint_config_init(cm_endpoint_config_t *config) {
     config->request_timeout_ms = 120000;
     config->stream_idle_timeout_ms = 45000;
     config->verify_tls = true;
+    config->follow_redirects = false;
     /* credential_provider defaults to NULL (no authentication header injected) */
 }
 

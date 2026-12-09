@@ -336,8 +336,42 @@ static int t_http_status_map(void) {
              cm_status_from_http(429) == CM_ERR_RATE_LIMIT &&
              cm_status_from_http(503) == CM_ERR_PROVIDER &&
              cm_status_from_http(200) == CM_OK &&
+             cm_status_from_http(204) == CM_OK &&
+             cm_status_from_http(301) == CM_ERR_HTTP &&
+             cm_status_from_http(302) == CM_ERR_HTTP &&
+             cm_status_from_http(307) == CM_ERR_HTTP &&
              cm_status_from_http(404) == CM_ERR_HTTP;
     return ok ? 0 : 1;
+}
+
+static int t_secure_zero_and_endpoint_abi(void) {
+    unsigned char buf[64];
+    for (size_t i = 0; i < sizeof(buf); i++) buf[i] = (unsigned char)(i + 1);
+    cm_secure_zero(buf, sizeof(buf));
+    for (size_t i = 0; i < sizeof(buf); i++) {
+        if (buf[i] != 0) return 1;
+    }
+    cm_secure_zero(NULL, 8);
+    cm_secure_zero(buf, 0);
+
+    cm_endpoint_config_t ep;
+    cm_endpoint_config_init(&ep);
+    if (ep.follow_redirects != false) return 1;
+
+    /* Simulate a legacy caller whose struct_size omits follow_redirects. */
+    ep.id = CM_STR_LIT("legacy-ep");
+    ep.base_url = CM_STR_LIT("http://127.0.0.1:1");
+    ep.follow_redirects = true;
+    ep.struct_size = (uint32_t)offsetof(cm_endpoint_config_t, follow_redirects);
+
+    cm_client_t *c = cm_client_create(NULL, NULL);
+    if (c == NULL) return 1;
+    cm_error_t err;
+    cm_error_init(&err, NULL);
+    cm_status_t rc = cm_client_add_endpoint(c, &ep, &err);
+    cm_error_cleanup(&err);
+    cm_client_destroy(c);
+    return rc == CM_OK ? 0 : 1;
 }
 
 static cm_status_t overflow_cred_fn(void *ud, cm_str_view_t ep,
@@ -544,6 +578,7 @@ int main(void) {
         {"response_deep_copy_and_result_chunks", t_response_deep_copy_and_result_chunks},
         {"client_config_deep_copy", t_client_config_deep_copy},
         {"http_status_map", t_http_status_map},
+        {"secure_zero_and_endpoint_abi", t_secure_zero_and_endpoint_abi},
         {"error_allocator_and_credential_guard", t_error_allocator_and_credential_guard},
         {"capability_checks", t_capability_checks},
         {"retry_after_http_date_and_budget", t_retry_after_http_date_and_budget},

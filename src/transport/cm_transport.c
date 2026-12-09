@@ -11,6 +11,7 @@
  */
 #include "cm_transport.h"
 #include "cm_curl_pool.h"
+#include "cm_credential.h"
 #include <curl/curl.h>
 #include <yyjson.h>
 #include <string.h>
@@ -212,7 +213,7 @@ static size_t write_stream_cb(char *ptr, size_t size, size_t nmemb, void *ud) {
         if (c->handle != NULL) {
             curl_easy_getinfo(c->handle, CURLINFO_RESPONSE_CODE, &code);
         }
-        if (code >= 400) {
+        if (code >= 300) {
             /* Switch from SSE streaming to bounded error-body capture. */
             c->stream_is_error_body = true;
             c->max_bytes = CM_STREAM_ERR_BODY_MAX;
@@ -283,6 +284,25 @@ static int xferinfo_cb(void *ud, curl_off_t dltotal, curl_off_t dlnow,
 void cm_transport_apply_endpoint_opts(CURL *h, const cm_endpoint_config_t *ep,
                                       bool stream, const cm_allocator_t *a,
                                       char **out_ca_dup, char **out_proxy_dup) {
+    if (h == NULL) return;
+    curl_easy_setopt(h, CURLOPT_NOSIGNAL, 1L);
+#if LIBCURL_VERSION_NUM >= 0x075500
+    curl_easy_setopt(h, CURLOPT_PROTOCOLS_STR, "http,https");
+    curl_easy_setopt(h, CURLOPT_REDIR_PROTOCOLS_STR, "http,https");
+#else
+    curl_easy_setopt(h, CURLOPT_PROTOCOLS, (long)(CURLPROTO_HTTP | CURLPROTO_HTTPS));
+    curl_easy_setopt(h, CURLOPT_REDIR_PROTOCOLS, (long)(CURLPROTO_HTTP | CURLPROTO_HTTPS));
+#endif
+    if (!stream) {
+        /* Request automatic gzip/deflate/br/zstd decompression for buffered payloads only. */
+        curl_easy_setopt(h, CURLOPT_ACCEPT_ENCODING, "");
+    }
+    if (ep != NULL && ep->follow_redirects) {
+        curl_easy_setopt(h, CURLOPT_FOLLOWLOCATION, 1L);
+        curl_easy_setopt(h, CURLOPT_MAXREDIRS, 5L);
+    } else {
+        curl_easy_setopt(h, CURLOPT_FOLLOWLOCATION, 0L);
+    }
     if (ep == NULL) return;
     if (ep->connect_timeout_ms > 0)
         curl_easy_setopt(h, CURLOPT_CONNECTTIMEOUT_MS, (long)ep->connect_timeout_ms);
@@ -318,8 +338,6 @@ void cm_transport_apply_endpoint_opts(CURL *h, const cm_endpoint_config_t *ep,
             curl_easy_setopt(h, CURLOPT_PROXY, dup);
         }
     }
-    curl_easy_setopt(h, CURLOPT_FOLLOWLOCATION, 1L);
-    curl_easy_setopt(h, CURLOPT_MAXREDIRS, 5L);
 }
 
 /**
@@ -353,12 +371,12 @@ static void setup_request_method_and_url(CURL *h, const cm_http_request_t *req,
     if (req->method != NULL && strcmp(req->method, "POST") == 0) {
         curl_easy_setopt(h, CURLOPT_POST, 1L);
         curl_easy_setopt(h, CURLOPT_POSTFIELDS, req->body ? req->body : "");
-        curl_easy_setopt(h, CURLOPT_POSTFIELDSIZE, (long)req->body_len);
+        curl_easy_setopt(h, CURLOPT_POSTFIELDSIZE_LARGE, (curl_off_t)req->body_len);
     } else if (req->method != NULL) {
         curl_easy_setopt(h, CURLOPT_CUSTOMREQUEST, req->method);
         if (req->body != NULL && req->body_len > 0) {
             curl_easy_setopt(h, CURLOPT_POSTFIELDS, req->body);
-            curl_easy_setopt(h, CURLOPT_POSTFIELDSIZE, (long)req->body_len);
+            curl_easy_setopt(h, CURLOPT_POSTFIELDSIZE_LARGE, (curl_off_t)req->body_len);
         }
     }
 }
@@ -447,6 +465,15 @@ struct curl_slist *cm_transport_build_headers(const cm_http_request_t *req,
         yyjson_doc_free(doc);
     }
     return list;
+}
+
+void cm_transport_free_headers(struct curl_slist *list) {
+    for (struct curl_slist *node = list; node != NULL; node = node->next) {
+        if (node->data != NULL) {
+            cm_secure_zero(node->data, strlen(node->data));
+        }
+    }
+    curl_slist_free_all(list);
 }
 
 /**
@@ -608,7 +635,7 @@ cm_status_t cm_status_from_http(long http_status) {
         case 400: case 422: return CM_ERR_PROTOCOL;
         default:
             if (http_status >= 500) return CM_ERR_PROVIDER;
-            if (http_status >= 400) return CM_ERR_HTTP;
+            if (http_status >= 300) return CM_ERR_HTTP;
             return CM_OK;
     }
 }
@@ -684,7 +711,7 @@ cm_status_t cm_transport_perform(
             error->code = status;
             cm_error_set_message(error, curl_easy_strerror(rc));
         }
-    } else if (out->http_status >= 400) {
+    } else if (out->http_status >= 300) {
         status = cm_status_from_http(out->http_status);
         if (error != NULL) {
             error->code = status;
@@ -697,7 +724,7 @@ cm_status_t cm_transport_perform(
         status = CM_OK;
     }
 
-    if (status == CM_OK || out->http_status >= 400) {
+    if (status == CM_OK || out->http_status >= 300) {
         out->body_buf = ctx.buf;
         out->body_cap = ctx.cap;
         out->resp.body = ctx.buf;
@@ -716,7 +743,7 @@ cm_status_t cm_transport_perform(
 
 void cm_transport_result_free(cm_transport_result_t *r) {
     if (r == NULL) return;
-    if (r->header_list) curl_slist_free_all(r->header_list);
+    if (r->header_list) cm_transport_free_headers(r->header_list);
     const cm_allocator_t *a = (r->allocator != NULL)
         ? r->allocator : cm_default_allocator();
     if (r->body_buf) a->free_fn(a->ctx, r->body_buf);
@@ -805,7 +832,7 @@ cm_status_t cm_transport_perform_stream(
             error->code = status;
             cm_error_set_message(error, curl_easy_strerror(rc));
         }
-    } else if (http_status >= 400) {
+    } else if (http_status >= 300) {
         status = cm_status_from_http(http_status);
         if (error != NULL) {
             error->code = status;
@@ -821,7 +848,7 @@ cm_status_t cm_transport_perform_stream(
         if (frc != CM_OK) status = frc;
     }
 
-    if (out_err_resp != NULL && http_status >= 400) {
+    if (out_err_resp != NULL && http_status >= 300) {
         /* Transfer ownership of captured error body and headers to out_err_resp. */
         out_err_resp->allocator = fa;
         out_err_resp->http_status = http_status;
@@ -843,7 +870,7 @@ cm_status_t cm_transport_perform_stream(
         fa->free_fn(fa->ctx, ctx.buf);
     }
 
-    curl_slist_free_all(headers);
+    cm_transport_free_headers(headers);
     fa->free_fn(fa->ctx, ctx.ca_path_dup);
     fa->free_fn(fa->ctx, ctx.proxy_dup);
     cm_curl_pool_return(p, h);

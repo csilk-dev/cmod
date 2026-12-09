@@ -57,9 +57,9 @@ flowchart TB
 | 公共 API | `include/cmodel/*.h` | C11/C++11 兼容声明、数据类型、生命周期、Chat/Stream/Embedding/Async/UV 接口 | 已完整 |
 | Core 客户端与编排 | `src/core/cm_client.c`, `cm_client_cfg.c`, `cm_orchestration.c` | 端点/模型注册与冻结、能力校验、凭证获取与擦除、同步重试、流式调度 | 已完整 |
 | Core 模型与响应 | `cm_message.c`, `cm_request.c`, `cm_tools.c`, `cm_response.c`, `cm_cancel.c` | 结构体初始化、不透明响应存储/销毁、原子取消令牌 | 已完整 |
-| Embedding / Rerank | `src/core/cm_embedding.c` | 同步 Embedding/Rerank API、统一重试管线、响应访问器 | 已完整 |
-| 异步 API | `src/core/cm_async.c` | 异步请求生命周期、深拷贝隔离、引用计数、非阻塞重试、跨线程取消 | 已完整 |
-| 错误与工具 | `src/error/cm_error.c`, `src/utils/cm_allocator.c`, `cm_credential.c`, `cm_str_view.c` | 可清理错误存储、默认分配器、凭证回调桥接、视图比较 | 已完整 |
+| Embedding / Rerank | `src/core/cm_embedding.c` | 同步与异步 Embedding/Rerank API、统一重试管线、响应访问器 | 已完整 |
+| 异步 API | `src/core/cm_async.c` | 异步 Chat/Stream/Embedding/Rerank 生命周期、深拷贝隔离、引用计数、非阻塞重试、跨线程取消 | 已完整 |
+| 错误与工具 | `src/error/cm_error.c`, `src/utils/cm_allocator.c`, `cm_credential.c`, `cm_str_view.c` | 可清理错误存储、默认分配器、凭证回调桥接、跨平台 `cm_secure_zero()` 擦除、视图比较 | 已完整 |
 | Provider 抽象层 | `src/provider/cm_adapter.h`, `cm_adapter.c` | `cm_protocol_adapter_vtable_t`（abi v3）、线程安全静态注册表、`cm_result_t` 存储池 | 已完整 |
 | OpenAI Chat 适配器 | `src/providers/openai_chat/cm_openai_chat.c` | OpenAI Chat Completions 编码/解码、流式增量、并行工具累积、思考模型识别 | 已完整 |
 | OpenAI Responses 适配器 | `src/providers/openai_responses/cm_openai_responses.c` | OpenAI Responses API 编码/解码、SSE 流式 | 已完整 |
@@ -69,9 +69,9 @@ flowchart TB
 | Ollama 适配器 | `src/providers/ollama/cm_ollama.c` | Ollama NDJSON 流式、无凭证选项、done: true 结束标识 | 已完整 |
 | 适配器共享层 | `src/providers/common/cm_provider_common.c/.h` | yyjson_alc 桥接、URL 安全拼接、视图长度安全拷贝、provider_options 合并 | 已完整 |
 | Stream Engine | `src/stream/cm_sse_parser.c`, `cm_stream_framer.c` | SSE/NDJSON 分帧、EOF flush、O(n) 读偏移压实、尺寸限制 | 已完整 |
-| Transport & 连接池 | `src/transport/cm_transport.c`, `cm_curl_pool.c`, `cm_multi_engine.c` | easy/multi handle 池、CURLSH 锁回调、同步/流式执行、Retry-After 解析、异步引擎 | 已完整 |
+| Transport & 连接池 | `src/transport/cm_transport.c`, `cm_curl_pool.c`, `cm_multi_engine.c` | easy/multi handle 池、CURLSH 锁回调、`CURLOPT_NOSIGNAL`/协议白名单/重定向默认关闭与按需开启、非流式自动压缩、Retry-After 解析、异步引擎 | 已完整 |
 | libuv 适配模块 | `adapters/libuv/cm_uv.c` | uv_poll_t/uv_timer_t/uv_async_t 桥接、curl_multi socket/timer 翻译 | 已完整 |
-| 示例与测试 | `examples/`, `tests/` | 5 个示例、单元/兼容/提供商/集成/并发/基准/模糊测试 | 已完整 |
+| 示例与测试 | `examples/`, `tests/` | 6 个示例（含独立 `cm_client_poll` 异步流式/Embedding/Rerank 示例）、单元/兼容/提供商/集成/并发/基准/模糊测试 | 已完整 |
 
 ### 1.3 已实现能力矩阵
 
@@ -125,7 +125,7 @@ flowchart TB
    `cm_client_start()` 后端点/模型表只读冻结，无锁查找。同步接口多线程并发安全；异步引擎单事件循环线程亲和性；跨线程仅通过原子标记 + 唤醒机制投递取消。
 
 5. **红线 5 — 凭证最小暴露与强制擦除**  
-   原始密钥仅存在于短期栈缓冲，编码后立即 `memset_explicit` 擦除。重试期间不保留长期明文副本，严禁写入日志、`cm_error_t.raw_error_json` 或响应元数据。
+   原始密钥仅存在于短期栈缓冲，编码及释放请求头后立即通过跨平台 `cm_secure_zero()` 擦除。重试期间不保留长期明文副本，严禁写入日志、`cm_error_t.raw_error_json` 或响应元数据。
 
 6. **红线 6 — 禁止 Core/Transport 绕过 Vtable 感知协议差异**  
    所有协议差异（Chat/Embedding/Rerank、错误解析、流式分帧 SSE/NDJSON）必须通过 `cm_protocol_adapter_vtable_t` 交互。Core/Transport 中不得出现 `if (protocol == ...)` 分支判断。
@@ -140,10 +140,10 @@ flowchart TB
 |:---|:---|:---|:---|
 | 中 | **嵌入式/资源受限环境裁剪** | 提供更细粒度的构建选项（如仅嵌入 OpenAI Chat，禁用所有多模态部分），减少二进制体积 | `CMakeLists.txt` |
 | 中 | **流式响应背压与速率限制** | 在 SSE/NDJSON 解析层增加可配置的背压策略，避免高速 token 输出下内存缓冲无限制增长 | `src/stream/cm_stream_framer.c` |
-| 中 | **异步 Embedding/Rerank** | 当前异步 API 主要覆盖 Chat，可将 `cm_embeddings_async`/`cm_rerank_async` 与引擎完全打通 | `src/core/cm_async.c` |
 | 低 | **公共头访问器对齐** | `cm_embedding.h` 访问器已与 `cm_response.h` 模式对齐，可考虑补充 `get_provider_metadata` 等访问器保持一致性 | `include/cmodel/cm_embedding.h` |
 | 低 | **性能基准回归** | 在 CI 中加入 `tests/benchmark/` 的性能回归检查，防止帧解码/JSON 编码性能退化 | `.github/workflows/ci.yml` |
-| 低 | **文档示例补充** | 补充 `cm_chat_stream_async`、`cm_embeddings`、`cm_rerank` 的完整示例代码 | `examples/` |
+
+> **近期已完成项（v1.1.x）**：异步 Embedding/Rerank（`cm_embeddings_async` / `cm_rerank_async`）、独立 `cm_client_poll` 多任务示例（`examples/async_poll.c`）、跨平台 `cm_secure_zero()` 擦除封装，以及 libcurl 传输安全加固（`CURLOPT_NOSIGNAL`、`http/https` 协议限制、默认禁用 3xx 重定向与 opt-in `follow_redirects`、非流式 `Accept-Encoding` 自动解压、`CURLOPT_POSTFIELDSIZE_LARGE`）。
 
 ---
 

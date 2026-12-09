@@ -77,7 +77,16 @@ static void handle_client(cm_mock_server_t *srv, int cfd) {
     bool has_auth = strstr(buf, "Authorization: Bearer sk-live") != NULL ||
                     strstr(buf, "authorization: Bearer sk-live") != NULL;
 
-    if (strncmp(buf, "POST /v1/embeddings", 19) == 0) {
+    if (strncmp(buf, "POST /redirect-target", 21) == 0) {
+        if (!has_auth) {
+            send_json(cfd, 401, "Unauthorized", "",
+                      "{\"error\":{\"message\":\"missing auth on redirect target\",\"code\":\"unauthorized\"}}");
+        } else {
+            send_json(cfd, 200, "OK", "",
+                      "{\"id\":\"redir_ok\",\"choices\":[{\"finish_reason\":\"stop\","
+                      "\"message\":{\"content\":\"redirected ok\"}}]}");
+        }
+    } else if (strncmp(buf, "POST /v1/embeddings", 19) == 0) {
         send_json(cfd, 200, "OK", "",
                   "{\"data\":[{\"index\":0,\"embedding\":[0.25,0.75]}],"
                   "\"usage\":{\"prompt_tokens\":2,\"total_tokens\":2}}");
@@ -241,6 +250,38 @@ static void handle_client(cm_mock_server_t *srv, int cfd) {
             nanosleep(&ts, NULL);
             const char *ping = ": keepalive\n\n";
             if (send(cfd, ping, strlen(ping), MSG_NOSIGNAL) <= 0) break;
+        }
+    } else if (strstr(body, "\"redirect-302\"") != NULL) {
+        send_json(cfd, 302, "Found",
+                  "Location: /redirect-target\r\n",
+                  "{\"redirect\":true}");
+    } else if (strstr(body, "\"redirect-307\"") != NULL) {
+        send_json(cfd, 307, "Temporary Redirect",
+                  "Location: /redirect-target\r\n",
+                  "{\"redirect\":true}");
+    } else if (strstr(body, "\"check-accept-encoding\"") != NULL) {
+        bool has_ae = (strstr(buf, "Accept-Encoding:") != NULL ||
+                       strstr(buf, "accept-encoding:") != NULL);
+        if (strstr(body, "\"stream\":true") != NULL) {
+            if (has_ae) {
+                send_json(cfd, 400, "Bad Request", "",
+                          "{\"error\":{\"message\":\"unexpected Accept-Encoding on stream\",\"code\":\"bad_ae\"}}");
+            } else {
+                const char *hdr =
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+                send_all(cfd, hdr, strlen(hdr));
+                const char *evs =
+                    "data: {\"id\":\"ae1\",\"choices\":[{\"delta\":{\"content\":\"no enc\"},\"finish_reason\":\"stop\"}]}\n\n"
+                    "data: [DONE]\n\n";
+                send_all(cfd, evs, strlen(evs));
+            }
+        } else if (!has_ae) {
+            send_json(cfd, 400, "Bad Request", "",
+                      "{\"error\":{\"message\":\"missing Accept-Encoding\",\"code\":\"missing_ae\"}}");
+        } else {
+            send_json(cfd, 200, "OK", "",
+                      "{\"id\":\"ae_ok\",\"choices\":[{\"finish_reason\":\"stop\","
+                      "\"message\":{\"content\":\"enc ok\"}}]}");
         }
     } else if (strstr(body, "\"stream\":true") != NULL) {
         const char *hdr =

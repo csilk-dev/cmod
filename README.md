@@ -93,8 +93,9 @@ cc app.c $(pkg-config --cflags --libs cmodel-uv) -o app
    - `cm_chat_response_t`, `cm_embedding_response_t`, and `cm_rerank_response_t` are opaque handles; views/pointers returned by getters borrow from the response handle and remain valid until `*_destroy()`.
    - `cm_error_t` should be initialized on the stack with `cm_error_init()` and released with `cm_error_cleanup()`.
    - When a custom `cm_allocator_t` is configured, all internal allocations (including `yyjson_alc`, framers, request encoding, and response storage) flow exclusively through that allocator.
-3. **Credential Hygiene**:
-   - Secrets are fetched on demand via `cm_credential_provider_fn` and immediately scrubbed with `memset_explicit` after protocol header/URL injection; credentials are never persisted in `cm_error_t.raw_error_json` or provider response metadata.
+3. **Credential Hygiene & Transport Hardening**:
+   - Secrets are fetched on demand via `cm_credential_provider_fn` and immediately scrubbed via cross-platform `cm_secure_zero()` (`memset_explicit` / `memset_s` / `explicit_bzero` / `SecureZeroMemory` / volatile fallback) after protocol header/URL injection, as well as when freeing libcurl request header lists; credentials are never persisted in `cm_error_t.raw_error_json` or provider response metadata.
+   - Transport handles configure `CURLOPT_NOSIGNAL`, restrict protocols and redirect targets to `http`/`https`, disable HTTP 3xx redirect following by default (`cm_endpoint_config_t.follow_redirects = false` to avoid cross-origin header leakage and POST-to-GET downgrades), and enable automatic response decompression (`CURLOPT_ACCEPT_ENCODING = ""`) for non-streaming calls.
 
 ---
 
@@ -105,6 +106,7 @@ cc app.c $(pkg-config --cflags --libs cmodel-uv) -o app
   - `cm_example_stream`: Streaming chat deltas (text + thinking)
   - `cm_example_tools`: Tool declarations and tool-call response handling
   - `cm_example_embedding_rerank`: Text embedding and reranking
+  - `cm_example_async_poll`: Standalone `cm_client_poll` async streaming chat, embedding, and rerank (zero `libuv` dependency)
   - `cm_example_async_uv`: `libuv` async chat (`CMODEL_WITH_LIBUV=ON`)
 - **Test Suites** (`tests/`):
   - `unit/`: Core types, error handling, cancel tokens, SSE/NDJSON framers, transport/adapter white-box tests, and dynamic table / retry budget tests

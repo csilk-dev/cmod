@@ -16,7 +16,7 @@
  * - `cm_request_cancel()` and `cm_request_destroy()` are thread-safe via
  *   atomic reference counting and immediately wake the active poll/uv loop.
  * - Credentials are fetched on demand per attempt via `cm_credential_provider_fn`
- *   and scrubbed immediately with `memset_explicit` after request encoding.
+ *   and scrubbed immediately with `cm_secure_zero` / `memset_explicit` after request encoding.
  *
  * @note Strictly compatible with ISO C11 and C++11 (`extern "C"`).
  */
@@ -159,8 +159,8 @@ CM_API void cm_client_config_init(cm_client_config_t *config);
  *
  * Called before encoding each request (including async retries). The SDK
  * writes the returned secret into an ephemeral stack buffer, injects it into
- * the protocol-appropriate HTTP header or URL, and scrubs the buffer with
- * `memset_explicit` immediately afterward.
+ * the protocol-appropriate HTTP header or URL, and scrubs the buffer securely
+ * (`cm_secure_zero` / `memset_explicit`) immediately afterward.
  *
  * @param userdata    Opaque pointer from `cm_endpoint_config_t.credential_userdata`.
  * @param endpoint_id Identifier of the endpoint requesting credentials.
@@ -198,6 +198,7 @@ typedef struct {
     cm_str_view_t ca_bundle_path;               /**< Optional filesystem path to custom CA certificate bundle. */
     cm_str_view_t proxy_url;                    /**< Optional HTTP/SOCKS proxy URL. */
     cm_str_view_t extra_headers_json;           /**< Optional JSON object of extra HTTP headers (`{"Header": "Value"}`). */
+    bool follow_redirects;                      /**< Follow HTTP 3xx redirects (defaults to `false` to prevent cross-origin credential header leakage and POST-to-GET downgrades). */
 } cm_endpoint_config_t;
 
 /**
@@ -206,7 +207,7 @@ typedef struct {
  * Sets `struct_size` to `sizeof(cm_endpoint_config_t)`, `protocol` to
  * `CM_PROTOCOL_OPENAI_CHAT`, `connect_timeout_ms` to `5000`,
  * `request_timeout_ms` to `120000`, `stream_idle_timeout_ms` to `45000`,
- * and `verify_tls` to `true`.
+ * `verify_tls` to `true`, and `follow_redirects` to `false`.
  *
  * @param config Endpoint configuration struct to initialize; safe no-op if `NULL`.
  */
